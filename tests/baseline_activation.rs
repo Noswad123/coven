@@ -1,6 +1,9 @@
-//! Real Python/native SDK activation and recovery. Fault injection, deterministic
+//! Historical Python inputs/native SDK activation. Fault injection, deterministic
 //! IDs and syscall ordering belong to core units, not public integration hooks.
 #![cfg(unix)]
+
+#[path = "support/integration_authority_activation.rs"]
+mod historical;
 
 use coven::{
     ledger::{self, ActivationDurability, ArchiveDurability, ImportProgress},
@@ -76,63 +79,6 @@ fn inventory(root: &Path) -> BTreeMap<PathBuf, Entry> {
 
 fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap()
-}
-fn python(executable: &Path, root: &Path) -> Command {
-    let project = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut command = Command::new(executable);
-    command
-        .arg(project.join("tests/_baseline_activation.py"))
-        .arg("--root")
-        .arg(root)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("PYTHONINTMAXSTRDIGITS", "4300")
-        .env("COVEN_MULTIPLEXER", "")
-        .current_dir(project);
-    command
-}
-fn run(command: &mut Command) -> Vec<u8> {
-    // File-backed output cannot deadlock on a full pipe. Every subprocess is
-    // bounded by the enclosing process-group watchdog as well as this deadline.
-    let mut stdout = tempfile::tempfile().unwrap();
-    let mut stderr = tempfile::tempfile().unwrap();
-    let mut child = OwnedChild(
-        Some(
-            command
-                .stdout(Stdio::from(stdout.try_clone().unwrap()))
-                .stderr(Stdio::from(stderr.try_clone().unwrap()))
-                .spawn()
-                .unwrap(),
-        ),
-        false,
-    );
-    let deadline = Instant::now() + Duration::from_secs(40);
-    let status = loop {
-        if let Some(status) = child.0.as_mut().unwrap().try_wait().unwrap() {
-            break status;
-        }
-        assert!(Instant::now() < deadline, "subprocess timeout: {command:?}");
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    child.0.take();
-    stdout.seek(SeekFrom::Start(0)).unwrap();
-    stderr.seek(SeekFrom::Start(0)).unwrap();
-    let (mut out, mut err) = (Vec::new(), String::new());
-    stdout.read_to_end(&mut out).unwrap();
-    stderr.read_to_string(&mut err).unwrap();
-    assert!(
-        status.success(),
-        "{command:?}: {status}\n{}\n{err}",
-        String::from_utf8_lossy(&out)
-    );
-    out
-}
-fn lock_state(python_exe: &Path, root: &Path, expected: &str) {
-    assert_eq!(
-        String::from_utf8(run(python(python_exe, root).arg("--try-lock")))
-            .unwrap()
-            .trim(),
-        expected
-    );
 }
 fn wait_file(path: &Path) {
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -370,7 +316,34 @@ fn native_activation_probe() {
     drop(guard);
 }
 
-fn lock_pairs(root: &Path, python_exe: &Path, summary: &Value) {
+#[test]
+#[ignore = "self-exec independent libc contender; invoked by corpus parent"]
+fn native_activation_contender() {
+    historical::contender("activation");
+}
+
+fn contender(workspace: &Path, ipc: &Path, name: &str, stage: &str) -> OwnedChild {
+    OwnedChild(
+        Some(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "native_activation_contender",
+                    "--nocapture",
+                ])
+                .env("COVEN_AUTHORITY_CONTENDER_ROOT", workspace)
+                .env("COVEN_AUTHORITY_CONTENDER_IPC", ipc)
+                .env("COVEN_AUTHORITY_CONTENDER_TOKEN", name)
+                .env("COVEN_AUTHORITY_CONTENDER_STAGE", stage)
+                .spawn()
+                .unwrap(),
+        ),
+        false,
+    )
+}
+
+fn lock_pairs(root: &Path, corpus: &historical::Corpus) {
     let mut count = 0;
     for (name, action, expected, operation) in [
         (
@@ -387,24 +360,19 @@ fn lock_pairs(root: &Path, python_exe: &Path, summary: &Value) {
             "resume",
         ),
     ] {
-        let workspace = Path::new(text(&summary["locks"], name));
-        let ipc = root.join(format!("ipc-python-first-{name}"));
+        let fixture = corpus.locks.iter().find(|case| case.name == name).unwrap();
+        assert_eq!(fixture.action, action);
+        let workspace = root.join(format!("lock-{name}"));
+        corpus.install(&workspace, &fixture.input);
+        let workspace = workspace.as_path();
+        let ipc = root.join(format!("ipc-libc-first-{name}"));
         fs::create_dir(&ipc).unwrap();
         let lock = workspace.join("state/.workspace.lock");
         let original = fs::metadata(&lock).unwrap();
-        let mut writer = OwnedChild(
-            Some(
-                python(python_exe, workspace)
-                    .arg("--hold")
-                    .arg(&ipc)
-                    .arg("--action")
-                    .arg(action)
-                    .spawn()
-                    .unwrap(),
-            ),
-            false,
-        );
-        wait_file(&ipc.join("ready"));
+        let protocol = historical::correlation(workspace, name);
+        let mut writer = contender(workspace, &ipc, name, "forward");
+        historical::signal(&ipc, "ready", &protocol);
+        historical::lock_state(workspace, "busy");
         let mut native = OwnedChild(
             Some(
                 Command::new(std::env::current_exe().unwrap())
@@ -421,42 +389,29 @@ fn lock_pairs(root: &Path, python_exe: &Path, summary: &Value) {
         std::thread::sleep(Duration::from_millis(150));
         assert!(
             !ipc.join("checked").exists(),
-            "native bypassed Python flock"
+            "native bypassed independent libc flock"
         );
         fs::write(ipc.join("release"), b"").unwrap();
         reap(&mut writer);
         wait_file(&ipc.join("checked"));
         assert_eq!(fs::read_to_string(ipc.join("checked")).unwrap(), expected);
-        lock_state(python_exe, workspace, "busy");
-        // In the reverse lock order a real Python preparation must also wait.
+        historical::signal(&ipc, "mutated", &protocol);
+        historical::lock_state(workspace, "busy");
+        // Reverse order is a second live process, not a frozen lock outcome.
         let reverse = root.join(format!("ipc-native-first-{name}"));
         fs::create_dir(&reverse).unwrap();
-        let mut writer = OwnedChild(
-            Some(
-                python(python_exe, workspace)
-                    .arg("--hold")
-                    .arg(&reverse)
-                    .arg("--action")
-                    .arg(if expected == "ok" {
-                        "prepare-current"
-                    } else {
-                        "cancel"
-                    })
-                    .spawn()
-                    .unwrap(),
-            ),
-            false,
-        );
-        wait_file(&reverse.join("waiting-python"));
+        let mut writer = contender(workspace, &reverse, name, "reverse");
+        historical::signal(&reverse, "waiting", &protocol);
+        historical::signal(&reverse, "busy", &protocol);
         std::thread::sleep(Duration::from_millis(150));
         assert!(
             !reverse.join("ready").exists(),
-            "Python bypassed native flock"
+            "independent libc contender bypassed native flock"
         );
         let snapshot = inventory(workspace);
         fs::write(ipc.join("release-native"), b"").unwrap();
         reap(&mut native);
-        wait_file(&reverse.join("ready"));
+        historical::signal(&reverse, "ready", &protocol);
         assert_eq!(
             inventory(workspace),
             snapshot,
@@ -464,10 +419,59 @@ fn lock_pairs(root: &Path, python_exe: &Path, summary: &Value) {
         );
         fs::write(reverse.join("release"), b"").unwrap();
         reap(&mut writer);
+        historical::signal(&reverse, "mutated", &protocol);
+        let after_reverse = inventory(workspace);
+        let guard = WorkspaceGuard::existing(workspace, Duration::ZERO).unwrap();
+        assert_eq!(
+            coven::execution::guard_authority_change(workspace, &guard).unwrap(),
+            coven::execution::ReservationCheck::ActiveConfirmedClear
+        );
+        guard.validate_for(workspace).unwrap();
+        historical::lock_state(workspace, "busy");
+        drop(guard);
+        assert_eq!(inventory(workspace), after_reverse);
         if expected == "ok" {
-            assert!(reverse.join("stale-binding").exists());
+            // The inherited enrollment is still bound to a snapshot after real
+            // SDK activation. Exercise public preparation against current ledger
+            // identity, with configuration supplied only in this fixture window.
+            fs::write(
+                workspace.join("coven.json"),
+                b"{\"name\":\"test\",\"agents\":[\"worker\"]}\n",
+            )
+            .unwrap();
+            let intent = reverse.join("intent.json");
+            fs::write(&intent, b"{\"schema_version\":1,\"kind\":\"task-intent\",\"task_id\":\"a\",\"owner\":\"worker\",\"acceptance_criteria\":[{\"id\":\"check\",\"text\":\"local acceptance\"}]}").unwrap();
+            let report = coven::execution::history(workspace).unwrap();
+            let execution_revision = historical::text(&report, "revision");
+            let selected = ledger::read(workspace).unwrap().unwrap();
+            let before = inventory(workspace);
+            let error = coven::execution::prepare_arguments(
+                &[workspace.to_owned(), PathBuf::from("a")],
+                coven::execution::PreparationInput::Intent(&intent),
+                coven::execution::WriteOptions {
+                    expected_execution_revision: execution_revision,
+                    expected_tasks_revision: Some(selected.revision()),
+                    request_id: "current-source-prepare",
+                    json: true,
+                },
+            )
+            .err()
+            .expect("activation must not automatically rebind enrollment");
+            assert_eq!(error.code(), "execution_enrollment_source_mismatch");
+            assert_eq!(inventory(workspace), before);
         }
-        lock_state(python_exe, workspace, "clear");
+        historical::lock_state(workspace, "clear");
+        // An acquired independent owner must also release on process death.
+        let death = root.join(format!("ipc-death-{name}"));
+        fs::create_dir(&death).unwrap();
+        let mut doomed = contender(workspace, &death, name, "reverse");
+        historical::signal(&death, "ready", &protocol);
+        historical::lock_state(workspace, "busy");
+        let snapshot = inventory(workspace);
+        doomed.0.as_mut().unwrap().kill().unwrap();
+        doomed.0.take().unwrap().wait().unwrap();
+        historical::lock_state(workspace, "clear");
+        assert_eq!(inventory(workspace), snapshot);
         let current = fs::metadata(lock).unwrap();
         assert_eq!(
             (original.dev(), original.ino()),
@@ -476,7 +480,9 @@ fn lock_pairs(root: &Path, python_exe: &Path, summary: &Value) {
         count += 2;
     }
     assert_eq!(count, 6);
-    println!("activation locks: 3 Python-first + 3 native-first pairs");
+    println!(
+        "activation locks: 3 independent-libc-first + 3 native-first pairs; legacy Python qualification historical"
+    );
 }
 
 #[test]
@@ -485,9 +491,9 @@ fn python_baseline_activation_corpus() {
     let root = match std::env::var_os(CHILD_ROOT) {
         Some(root) => PathBuf::from(root),
         None => {
-            let temporary = tempfile::tempdir().unwrap();
-            let mut stdout = tempfile::tempfile().unwrap();
-            let mut stderr = tempfile::tempfile().unwrap();
+            let temporary = historical::tempdir();
+            let mut stdout = tempfile::tempfile_in(temporary.path()).unwrap();
+            let mut stderr = tempfile::tempfile_in(temporary.path()).unwrap();
             let mut child = OwnedChild(
                 Some(
                     Command::new(std::env::current_exe().unwrap())
@@ -497,6 +503,10 @@ fn python_baseline_activation_corpus() {
                             "--nocapture",
                         ])
                         .env(CHILD_ROOT, temporary.path())
+                        .env("TMPDIR", temporary.path())
+                        .env("PATH", temporary.path().join("no-programs"))
+                        .env("PYTHONPATH", temporary.path().join("no-python"))
+                        .env("COVEN_MULTIPLEXER", "")
                         .process_group(0)
                         .stdout(Stdio::from(stdout.try_clone().unwrap()))
                         .stderr(Stdio::from(stderr.try_clone().unwrap()))
@@ -528,38 +538,18 @@ fn python_baseline_activation_corpus() {
             return;
         }
     };
-    let output = run(Command::new("python3").args(["-c", "import sys; print(sys.executable)"]));
-    let python_exe = PathBuf::from(String::from_utf8(output).unwrap().trim());
-    assert!(python_exe.is_absolute());
-    // This dedicated single-test process has no executable search path. Python
-    // fixtures use the separately captured absolute interpreter, never a native
-    // fallback. No providers, runtime programs or native CLI are invoked.
-    let empty_path = root.join("empty-path");
-    fs::create_dir(&empty_path).unwrap();
-    unsafe {
-        std::env::set_var("PATH", &empty_path);
-    }
-    let output = run(&mut python(&python_exe, &root));
+    let corpus = historical::Corpus::load("activation");
     let mut counts = BTreeMap::<String, usize>::new();
-    let mut summary = None;
-    for line in output
-        .split(|b| *b == b'\n')
-        .filter(|line| !line.is_empty())
-    {
-        let case: Value = serde_json::from_slice(line).unwrap();
-        if text(&case, "kind") == "summary" {
-            assert!(summary.replace(case).is_none());
-            continue;
-        }
-        assert!(summary.is_none());
-        assert_eq!(text(&case, "kind"), "case");
-        let workspace = Path::new(text(&case, "path"));
+    for case in &corpus.rows {
+        let fixture = root.join(&case.id);
+        corpus.install(&fixture, &case.input);
+        let workspace = fixture.as_path();
         assert!(workspace.starts_with(&root));
-        let label = text(&case, "label");
-        let expected = text(&case, "expected");
-        let operation = text(&case, "operation");
+        let label = case.request.label.as_str();
+        let expected = case.request.expected.as_str();
+        let operation = case.request.operation.as_deref().unwrap();
         let before = inventory(workspace);
-        if case["wrapped"].as_bool().unwrap() {
+        if case.request.wrapped.unwrap() {
             // These sources fit the native value/record profile themselves.
             // Only embedding them in the baseline/envelope exceeds a bound.
             let raw = fs::read(workspace.join("state/tasks.json")).unwrap();
@@ -593,9 +583,9 @@ fn python_baseline_activation_corpus() {
             }
         } else {
             let result = if operation == "resume" {
-                ledger::resume_import(workspace, text(&case, "token"), &guard)
+                ledger::resume_import(workspace, case.request.token.as_deref().unwrap(), &guard)
             } else {
-                ledger::import_tasks(workspace, text(&case, "token"), &guard)
+                ledger::import_tasks(workspace, case.request.token.as_deref().unwrap(), &guard)
             };
             match result {
                 Ok(report) => {
@@ -665,51 +655,65 @@ fn python_baseline_activation_corpus() {
             archived.as_deref(),
         );
         guard.validate_for(workspace).unwrap();
-        lock_state(&python_exe, workspace, "busy");
+        historical::lock_state(workspace, "busy");
         drop(guard);
-        lock_state(&python_exe, workspace, "clear");
+        historical::lock_state(workspace, "clear");
         check_transition(&before, &inventory(workspace), added, archived.as_deref());
         if let Some(revision) = revision {
             let snapshot = inventory(workspace);
-            let mut verify = python(&python_exe, workspace);
-            verify.arg("--verify");
-            if operation == "import" {
-                verify.arg("--canonical");
-            }
+            assert_eq!(case.python_readback_verified, Some(true));
+            let ids = corpus.check_activation(workspace, case, None);
             assert_eq!(
-                String::from_utf8(run(&mut verify)).unwrap().trim(),
+                corpus.check_view(
+                    workspace,
+                    case.view.as_ref().unwrap(),
+                    ids.as_ref().map(|(w, e)| (w.as_str(), e.as_str()))
+                ),
                 revision,
                 "{label}"
             );
-            assert_eq!(inventory(workspace), snapshot, "Python read wrote: {label}");
-            if case["roundtrip"].as_bool().unwrap() {
-                // Explicit Python mutation window after native outcome checks:
-                // native import -> Python resume -> Python add/assign -> Rust read.
-                assert_eq!(
-                    String::from_utf8(run(python(&python_exe, workspace).arg("--python-resume")))
-                        .unwrap()
-                        .trim(),
-                    revision
+            assert_eq!(inventory(workspace), snapshot, "native read wrote: {label}");
+            if case.request.roundtrip.unwrap() {
+                // Current SDK import -> SDK resume, plus independent native
+                // readback of the fully captured historical mixed-writer tail.
+                fs::remove_file(workspace.join(ledger::MARKER)).unwrap();
+                let pending = inventory(workspace);
+                let guard = WorkspaceGuard::existing(workspace, Duration::ZERO).unwrap();
+                let report = ledger::resume_import(
+                    workspace,
+                    case.request.token.as_deref().unwrap(),
+                    &guard,
+                )
+                .unwrap();
+                assert_eq!(report.durability(), ActivationDurability::Confirmed);
+                assert_eq!(report.view().revision(), revision);
+                guard.validate_for(workspace).unwrap();
+                historical::lock_state(workspace, "busy");
+                drop(guard);
+                historical::lock_state(workspace, "clear");
+                check_transition(
+                    &pending,
+                    &inventory(workspace),
+                    BTreeSet::from([PathBuf::from(ledger::MARKER)]),
+                    None,
                 );
-                let output = run(python(&python_exe, workspace).arg("--followup"));
-                let snapshot = inventory(workspace);
-                assert_eq!(
-                    ledger::read(workspace).unwrap().unwrap().revision(),
-                    String::from_utf8(output).unwrap().trim()
-                );
-                assert_eq!(inventory(workspace), snapshot);
+                corpus.check_activation(workspace, case, None);
+                let historical = root.join(format!("historical-followup-{}", case.id));
+                let roundtrip = case.roundtrip.as_ref().unwrap();
+                corpus.install(&historical, &roundtrip.input);
+                let snapshot = inventory(&historical);
+                corpus.check_view(&historical, &roundtrip.view, None);
+                assert_eq!(inventory(&historical), snapshot);
             }
+        } else if expected == "ok" {
+            corpus.check_activation(workspace, case, archived.as_deref());
+        } else {
+            corpus.assert_tree(workspace, &case.input);
         }
-        *counts
-            .entry(text(&case, "category").to_owned())
-            .or_default() += 1;
+        *counts.entry(case.request.category.clone()).or_default() += 1;
     }
-    let summary = summary.unwrap();
-    let expected_counts: BTreeMap<String, usize> =
-        serde_json::from_value(summary["counts"].clone()).unwrap();
-    assert_eq!(counts, expected_counts);
+    assert_eq!(counts, corpus.counts);
     let total = counts.values().sum::<usize>();
-    assert_eq!(summary["total"].as_u64().unwrap(), total as u64);
     assert_eq!(total, 133, "pin corpus coverage independently of generator");
     assert_eq!(
         counts,
@@ -726,5 +730,5 @@ fn python_baseline_activation_corpus() {
         ])
     );
     println!("baseline activation parity: {total} cases, {counts:?}");
-    lock_pairs(&root, &python_exe, &summary);
+    lock_pairs(&root, &corpus);
 }

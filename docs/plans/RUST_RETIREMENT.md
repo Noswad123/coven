@@ -238,18 +238,26 @@ checkout and extracted package. The subsequent
 [group-command storage batch](../changelog/2026-11-27-python-retirement-group-command-storage.md)
 preserved all three raw-storage/hash/revision/binding comparisons and verified all
 six group-command tests without Python in checkout and extracted package.
-The subsequent [source dependency-layer closeout](../changelog/2026-11-27-python-retirement-source-layer.md)
-closes all 34 remaining runner-backed source sites in 25 callers, deleting seven
-automatic helpers and one regeneration-only helper. Current source inventory is
-five independent Python comparisons and three independent helpers, with zero
-runner-dependent source callers/helpers. The affected closure passed 371 normal /
-369 Python-absent tests in checkout and extracted package; this is scoped Linux
-evidence, not a full-suite or current Python-interoperability claim. Next is the
-26-target runner-backed integration layer; two independent integration targets,
-all 25 runner modules and tracked bytecode remain. Original status stays
-90 mapped / 851 unresolved. The [removal plan](PYTHON_REMOVAL.md) defines shared
-layer gates and later historical-audit/deletion obligations; lexical counts do not
-cover every variable executable or generated script.
+The [source closeout](../changelog/2026-11-27-python-retirement-source-layer.md) and
+[parent-approved integration closeout](../changelog/2026-11-27-python-retirement-integration-layer.md)
+close both Cargo legacy-dependency layers: zero runner-backed source consumers or
+integration targets. All 26 former integration targets are native and their 26 old
+parent harnesses are deleted; Python integration targets fell 28 → 2. Five independent
+source comparisons, three source helpers and two independent integration targets
+remain under existing Python policy. All 25 runner modules, tracked bytecode and
+original Python tests are unchanged. Cumulative removal is 83 counted sites plus
+one separately reported variable site, and 49 helpers including one regeneration-only
+helper without invocation credit. The Linux layer gate passed all 26 targets normally
+and strongly (41 top-level passes, 14 parent-exercised auxiliary entries), 587 distinct
+source units and two package tests in both checkout and extracted package, plus 53
+audit-tool tests; repeated trees are not additive. No full-suite, independent-target,
+macOS/MSRV, release or provider qualification is implied. Original status remains
+941 / 90 mapped / 851 unresolved, helper history 4 active / 1 retired / 5 total,
+with no mapping credit. Phase 3 in the [removal plan](PYTHON_REMOVAL.md) is historical
+audit cutover: grouped contract/legacy-only dispositions with native evidence,
+explicit original Python API/compatibility and development-recipe review, preserving
+frozen identities/source hashes before runner deletion—not immediate deletion because
+Cargo no longer calls it, nor 851 alleged missing features or per-method microtasks.
 These tools are development-only; relocating/deleting the oracle is not coverage.
 
 The current active-oracle pin has a separate hash-linked, independently reviewed

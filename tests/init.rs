@@ -1,22 +1,34 @@
-//! Real CLI init acceptance. Private fault injection belongs to service/bootstrap units.
+//! Native CLI init acceptance. Private faults stay in service/bootstrap units.
+#[cfg(unix)]
+#[path = "support/integration_workspace_init.rs"]
+mod integration_workspace_init;
+#[cfg(unix)]
+#[path = "support/integration_workspace_init_refresh.rs"]
+mod integration_workspace_init_refresh;
 #[test]
 #[cfg(unix)]
 fn initial_workspace_cli_parity() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let output = std::process::Command::new("python3")
-        .arg(root.join("tests/_init_parity.py"))
-        .arg("--binary")
-        .arg(env!("CARGO_BIN_EXE_coven"))
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("PYTHONINTMAXSTRDIGITS", "4300")
-        .current_dir(root)
-        .output()
-        .expect("start init parity corpus");
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    println!("{}", String::from_utf8_lossy(&output.stdout));
+    integration_workspace_init::run();
+}
+
+/// Self-exec fixture only; the existing parent exercises all three modes.
+#[test]
+#[cfg(unix)]
+#[ignore]
+fn native_init_barrier_probe() {
+    integration_workspace_init::probe();
+}
+
+#[test]
+#[cfg(unix)]
+fn command_deadline_covers_inherited_pipes() {
+    integration_workspace_init_refresh::descendant_pipe_regression();
+}
+
+/// Inert self-exec fixture: exits its leader while a child holds both pipes.
+#[test]
+#[cfg(unix)]
+#[ignore]
+fn native_inherited_pipe_probe() {
+    integration_workspace_init_refresh::descendant_pipe_probe();
 }

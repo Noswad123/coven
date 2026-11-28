@@ -23,11 +23,11 @@ bytes; explicitly disposition Python-only contracts rather than deleting tests.
 1. **Source-test dependency layer — closed.** All 34 remaining runner-backed
    constructor sites across 25 source callers are closed; independent Python
    comparisons are outside this acceptance.
-2. **Integration native-fixture / CLI-workflow layer — next.** Close the 26
-   runner-backed targets as a layer, with focused inventory groups for workspace,
-   actions, ledger, execution, checkpoints and observations. These targets are not
-   presumed trivial or interchangeable.
-3. **Historical-evidence audit cutover and runner deletion — later.** Resolve or
+2. **Integration native-fixture / CLI-workflow layer — closed.** All 26 former
+   runner-backed targets are native; all 26 old parent harnesses are deleted.
+   Source and integration Cargo legacy-dependency layers are now closed together.
+3. **Historical-evidence audit cutover — next, before runner deletion.** Review
+   original Python API/compatibility obligations and development recipes, resolve or
    explicitly disposition all 941 original obligations, transition the audit's
    live-source requirements, then satisfy runner-deletion and platform gates.
 
@@ -42,8 +42,8 @@ bytes; explicitly disposition Python-only contracts rather than deleting tests.
 | Runner-dependent or mixed source caller files | 40 | **0** |
 | Source-local Python files | 25 | **3** |
 | Runner-dependent source-local Python files | 21 | **0** |
-| Python-launching integration targets | 29 | **28** |
-| Runner-backed integration targets | 27 | **26** |
+| Python-launching integration targets | 29 | **2** |
+| Runner-backed integration targets | 27 | **0** |
 | Legacy runner modules / tracked bytecode files | 25 / 1 | **25 / 1** |
 | Independent helper registry: active / retired / historical | 5 / 0 / 5 | **4 / 1 / 5** |
 
@@ -227,19 +227,44 @@ for preserved concurrency contracts, package corrections and qualification limit
 
 Cumulatively, **23 + 34 = 57 counted source/integration invocation sites** and one
 known variable-executable site have been removed. **15 + 8 = 23 helpers** were
-deleted, including one regeneration-only helper with no invocation credit. No whole
-`runner/` module is yet deletable: integration parents still import it.
+deleted, including one regeneration-only helper with no invocation credit. At that
+source-layer closeout, integration parents still imported `runner/`.
+
+### Integration dependency layer — 2026-11-27
+
+The [parent-approved review](../../tests/retirement/reviews/integration_dependency_layer.json)
+closes all **26 former runner-backed integration targets**, deleting all 26 old
+`tests/_*.py` harnesses; only `tests/_compat_values.py` remains (the checkpoint
+helper retired earlier). Integration Python targets fell **28 → 2**, runner-backed
+**26 → 0**. Five independent source comparisons and three source helpers are unchanged;
+the two independent integration targets are `workers_readiness_native` and
+`value_compatibility`. These five plus two comparisons still require Python under
+existing policy; neither independent integration target ran in this gate.
+
+Cumulative removal is **57 + 26 = 83 counted source/integration sites**, plus one
+known variable-executable site reported separately; **23 + 26 = 49 helpers** deleted
+includes the regeneration-only helper, without call-site credit. All 25 runner
+modules, one tracked `.pyc` and original `test_*.py` files remain unchanged.
+Original status stays **941 / 90 mapped / 851 unresolved**, with independent helper
+history **4 active / 1 retired / 5 total**: no mapping credit or deletion readiness.
+
+All 26 targets passed normally and strongly isolated: **41 top-level passes, zero
+failed**, with 14 auxiliary entries exercised by parents, not extra feature counts.
+The shared gate also ran **587 distinct source units (580 + 7 inspection-owner
+fault tests)** in checkout and fresh source package, two package tests in both trees,
+and 53 audit-tool tests. See the [single integration closeout](../changelog/2026-11-27-python-retirement-integration-layer.md)
+for provenance, checkout-only evidence cost, runtime-absence controls and Linux limits.
 
 ## Next layer
 
-Inventory the **26 runner-backed integration targets** by the workflow groups above,
-including parent harnesses, generated producers, CLI setup and transitive imports.
-Replace dependencies with native fixtures or independently captured evidence while
-retaining original assertions, complete expected bytes, no-effect guards, fault
-ordering and races. Keep explicit Python-only dispositions and genuine gaps visible.
-The two independent integration targets remain separate: all 28 Python-launching
-targets are unchanged by source-layer closure. Dependency removal and accepted
-original-method mappings remain separate measures of progress.
+Phase 3 is **historical-evidence audit cutover**, not immediate runner deletion.
+Group contract-level native evidence and legacy-only dispositions; do not turn 851
+unresolved reviews into per-method microtasks or call them 851 missing features.
+Explicitly review original Python API/compatibility obligations and development
+recipes (including original-test Python execution in `just check`). Preserve frozen
+original identities, source hashes and capture provenance while designing the
+auditor's historical-evidence transition. Cargo having no legacy calls does not
+discharge those obligations or authorize deletion of the 25 runner modules.
 
 ## Required deletion gates
 

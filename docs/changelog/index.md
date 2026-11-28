@@ -10,6 +10,8 @@
 
 ## Maintenance and retirement
 
+- [2026-11-27 — Integration dependency-layer closeout](2026-11-27-python-retirement-integration-layer.md)
+  — all 26 former runner-backed targets native; both Cargo legacy-dependency layers closed, historical-audit cutover next.
 - [2026-11-27 — Source-test dependency-layer closeout](2026-11-27-python-retirement-source-layer.md)
   — all 34 remaining runner-backed source sites closed; shared checkout/package gate, integration layer next.
 - [2026-11-27 — Fresh group-command binding/storage oracle removal](2026-11-27-python-retirement-group-command-storage.md)

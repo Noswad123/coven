@@ -174,6 +174,34 @@ are unchanged. The 26 runner-backed integration targets and original Python test
 remain. See the [layer record](../../docs/changelog/2026-11-27-python-retirement-source-layer.md)
 and [phased plan](../../docs/plans/PYTHON_REMOVAL.md), not per-helper gate records.
 
+## Integration dependency-layer closeout — 2026-11-27
+
+The [parent-approved record](reviews/integration_dependency_layer.json) closes all
+26 former runner-backed Cargo integration targets and deletes their 26 old parent
+harnesses. Only `tests/_compat_values.py` remains among `tests/_*.py`; checkpoint
+retired earlier. Python integration targets fell **28 → 2**, runner-backed **26 → 0**.
+Together with source closure this removes 83 counted sites, plus one variable site
+reported separately, and 49 helpers including one regeneration-only (no site credit).
+Five independent source comparisons and two independent integration targets still
+require Python under existing policy; the latter two did not run in this gate.
+
+All 26 passed normally and strongly: **41 top-level passes / zero failed**, 14
+parent-exercised auxiliary entries, not extra features. **587 distinct source units
+(580 + 7 actually executed inspection-owner fault tests)** and two package tests
+passed in both checkout and fresh extracted package; repeated trees are not additive.
+All 53 audit-tool tests passed after two stale negative fixtures were replaced with
+synthetic transitive imports; core auditor and exact C-classification assertions
+were not weakened. Ordinary audit passed; completion exited 1 solely for 851.
+
+No mapping credit: **941 / 90 mapped / 851 unresolved**, helper registry **4 active /
+1 retired / 5 total**, runner modules/bytecode and original Python files unchanged.
+The [single dated closeout](../../docs/changelog/2026-11-27-python-retirement-integration-layer.md)
+records source pins, 51 checkout-only evidence files (~187.26 MiB), package exclusion,
+Linux isolation and qualification limits. Phase 3 in the
+[plan](../../docs/plans/PYTHON_REMOVAL.md) groups native contract evidence and legacy-only
+dispositions, including original Python API/compatibility and development recipes,
+before historical-audit cutover and runner deletion; frozen IDs/source hashes remain.
+
 ## Remaining Scope
 
 The Python helper inventory includes `tests/_*.py` and source-local oracles, but

@@ -1,22 +1,21 @@
+#[cfg(unix)]
+#[path = "support/integration_tasks_collection.rs"]
+mod integration_tasks_collection;
+#[cfg(unix)]
+#[path = "support/integration_tasks_process.rs"]
+mod integration_tasks_process;
+
 #[test]
 #[cfg(unix)]
 fn native_and_python_capture_identical_evidence_under_shared_flock() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let result = std::process::Command::new("python3")
-        .arg(root.join("tests/_collection_parity.py"))
-        .arg("--binary")
-        .arg(env!("CARGO_BIN_EXE_coven"))
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("PYTHONINTMAXSTRDIGITS", "4300")
-        .env("COVEN_MULTIPLEXER", "")
-        .current_dir(root)
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
-    println!("{}", String::from_utf8_lossy(&result.stdout));
+    integration_tasks_collection::run(std::path::Path::new(env!("CARGO_BIN_EXE_coven")));
+}
+
+// Self-exec entry is inert unless the parent supplies its owned fixture root.
+#[test]
+#[cfg(unix)]
+fn native_collection_publication_probe() {
+    if let Some(root) = std::env::var_os("COVEN_COLLECTION_PROBE") {
+        integration_tasks_collection::probe(std::path::Path::new(&root));
+    }
 }

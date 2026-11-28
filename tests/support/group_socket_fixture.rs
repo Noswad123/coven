@@ -1,4 +1,4 @@
-//! Inert, disposable public-API peer. Compiled directly with pinned rustc, std only.
+//! Inert, disposable public-API peer. Also usable by the native parent's self-exec probe.
 //! No discovery, runtime, provider, shell, or child process functionality.
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -94,7 +94,9 @@ fn serve(mut stream: UnixStream, root: PathBuf, log: Arc<Mutex<fs::File>>) {
         }
     };
     let reply = if mode == "error" {
-        format!("{{\"id\":{id},\"error\":{{\"code\":\"annotation_stale_revision\",\"message\":\"PRIVATE_FIXTURE_ERROR\"}}}}\n")
+        format!(
+            "{{\"id\":{id},\"error\":{{\"code\":\"annotation_stale_revision\",\"message\":\"PRIVATE_FIXTURE_ERROR\"}}}}\n"
+        )
     } else {
         let id = if mode == "wrong-id" {
             "\"not-the-request\""
@@ -114,7 +116,7 @@ fn serve(mut stream: UnixStream, root: PathBuf, log: Arc<Mutex<fs::File>>) {
     }
 }
 
-fn main() {
+pub fn run() {
     let home = PathBuf::from(std::env::var_os("HOME").expect("private HOME"));
     let root = home.join("peer");
     assert_eq!(
@@ -142,4 +144,9 @@ fn main() {
         let log = log.clone();
         std::thread::spawn(move || serve(stream, root, log));
     }
+}
+
+#[allow(dead_code)]
+fn main() {
+    run();
 }

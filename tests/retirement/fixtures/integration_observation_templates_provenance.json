@@ -1,0 +1,74 @@
+{
+  "acceptance_scenario_count": 0,
+  "business_logic_patches": [],
+  "capture_tool_sha256": "a1a7b798908edc2fd9f00d1987ea52a82f1ba3f71f7b26d04395a920988cc3cd",
+  "corpus_sha256": "b998c7068c655e3cedbb2193b0acc4570b4996b03f0eb33afa56b675111bfab2",
+  "dynamic_bindings": [
+    {
+      "disposition": "expected-side leaf binding only; not yet replayed",
+      "input": "/integration-observation/selected-folder",
+      "leaves": [
+        "selected_folder",
+        "resolved_folder"
+      ],
+      "template_id": "djinn-persisted-observed"
+    }
+  ],
+  "historical_commit": "a6ab8bfa27a069e21bb6126c1a40f453b5dae252",
+  "interpreter": {
+    "bytecode": false,
+    "isolated": true,
+    "sha256": "44fdcdf23cd94aece60aec10b92b15a0e1cf4561e710985eaa53b362a03db48e",
+    "version": "3.14.8 (main, Oct 13 2026, 10:33:10) [GCC 16.2.1 20260810]"
+  },
+  "metadata_fixes": [],
+  "remaining": "All three Python parents and their full scenario/effect/race matrices remain active and unconverted.",
+  "repeat_capture_equal": true,
+  "runner_source_count": 25,
+  "schema_version": 1,
+  "source_count": 36,
+  "source_sha256": {
+    "runner/actions.py": "0f44f26a9394644b8d54c09052ff71019dac4bf8d84a8cd5423e7f24b87562c4",
+    "runner/checkpoints.py": "6d9af7842ed2d82dc72219115ff750fa79596254c2d5ae871f59b8d83ef2a8dc",
+    "runner/coven.py": "b245ba00b0881b897266bfc4c9142c8086dda172c8ccef619b5d2958adfd4a87",
+    "runner/djinn_live_observation.py": "bf84c4e3d059a05024196bdd0e073926facbc3acce0994f84f8ec4219847fc26",
+    "runner/djinn_observation.py": "1d15eab602ca410e373ed469e0bc6096c5ae235144f846ad8eb17ea82620005e",
+    "runner/execution_v2.py": "54564669ce53b2c45abfe21b0d03f8b173c9b83f2d0c9914dd7ae395c1127c1f",
+    "runner/group_live.py": "9ed44ccac38f70b0c30a56226cb7966367f6027334a7e827f32c03c6516764a9",
+    "runner/group_publisher.py": "fa55c5eaac55e841e8bbde1ec31ac4ad60b905be41753982ce3d556c3bd3e9f8",
+    "runner/groups.py": "4fdc58e7f30a6632602b7318cc826fb33e48c01def3f414bfc7976612ad8be4c",
+    "runner/handoffs.py": "071f43dada166b04cd7357c3b6b6721fe5125f2446430acef93f25dfb46bbbeb",
+    "runner/interactive_sessions.py": "057f1d52f84b416f7cba6e755a917aa36b94a81e4073cde72d1addaea73b1bf6",
+    "runner/kitsune_observation.py": "6cac964ed97c024bcec591fb9ab4778a822f962dc3178a513fa416a6daa0d658",
+    "runner/kitsune_process_observation.py": "a4de0a77d2aa658bd91db16b5a63b23ff137cf271c20590d6d399db9203eb89d",
+    "runner/launch.py": "7a6fb3a162840f3b656e8af3f3d8d3316d9a0e1421f65f429051405b6bdc12c0",
+    "runner/records.py": "eb0b96a440cbc6b2acde77b488dacfb6358145f5ca75801b4d2ecc41c124e4ca",
+    "runner/repositories.py": "0ba80554f97e2bf2429677d575001df7f4adbf6309c6a2316153cd2854a61776",
+    "runner/session_inspection.py": "2216c4f707a01bda94ac113387817735c69a097c8679cbf465587838255329e2",
+    "runner/session_prompts.py": "9b54d016ea53860a2e5fedd66de86ea1ff10754b3be5606e9793b008d8f1f216",
+    "runner/session_views.py": "4d807c5fa70f4ab06cd379290f8ab2c313ff94f81b4b77f99e9b82fe91ad644a",
+    "runner/session_watch.py": "5d9f9fc48758d7e5e79f439b689a781503a8630aa5b4f64e9f44d3c520c89443",
+    "runner/storage.py": "36e4687d27b8dac03951fce5bbad51f69001f7b2d43046b9630c6405b42f02ad",
+    "runner/task_attempts.py": "ca8f5bee13f75d88ca6a8296ed4b8b221700b8d3c33366bff8d4bb26f609f358",
+    "runner/task_graphs.py": "2b501af9548d602a8a8075fe0d124612cc6c78e1d45a1e447aaf7210b51e9468",
+    "runner/task_ledger.py": "9b10149548c47ca120a8d2040b0784104c67d1101192d973fbc0fdecf61aaa02",
+    "runner/workers.py": "0a8d694fc7ceb19d69ae6803873e1aab51978e5d6d913b3241ea4602ceed7efb",
+    "tests/_group_observation_parity.py": "c41de119a13cfebedfe4d77b8bcd688b654210fc5b008386dd6d10a4f11668b1",
+    "tests/_process_integrations_parity.py": "57d376d4416a818efb239d6fb40bbdc52eb7300438621d9b3f02c85eac4b94bc",
+    "tests/_rust_parity.py": "bce1a2948a000d6c985abcc59276d2dc4e76f91fea7909052e7a0570b20bd322",
+    "tests/group_observation_workflow.rs": "87a98b4cc29db9b6e72a974ac2bf1f63c34c0ad5dfa2040788446f8c8235aa7b",
+    "tests/native_parity.rs": "9716f28f4cce823d5452b47e357e484f19c00c395a12fa3c382ebc5d2851d37c",
+    "tests/process_integrations.rs": "5159b480f11a87cf2fa32322adb33a4b0c8342084a2a8a34f8354dec3fb02584",
+    "tests/support/group_socket_fixture.rs": "5393d4dbd29763eb7476b3de5617fb536ccda66279478a0a65050daf9d1c29d4",
+    "tests/support/process_integrations_producer.rs": "e250bdd6f5f9deb1cf85655645822ee4c31ad4af4c49bf4bd38b046d4e59363a",
+    "tests/test_djinn_live_observation.py": "105228cc8c8d0e64411502dbd999a380d343bc9146acb2d3231b591881a8ddf4",
+    "tests/test_djinn_observation.py": "690ba61ba151a2dcea2a0b22522f33dbc487f5023bc82487e3a313439354c38b",
+    "tests/test_group_publisher.py": "26b615690374fb8ed3516bf903a038503e509fbfcf97b23666859104caa417c1"
+  },
+  "template_count": 3,
+  "template_ids": [
+    "group-inventory-two",
+    "djinn-live-busy",
+    "djinn-persisted-observed"
+  ]
+}

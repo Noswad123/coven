@@ -1,0 +1,155 @@
+{
+  "schema_version": 2,
+  "historical_commit": "a6ab8bfa27a069e21bb6126c1a40f453b5dae252",
+  "inventory": "integration_execution_inventory.json",
+  "inventory_sha256": "98a4599ae62da6d3c3a5cb0f08b052abc3b3a6886096130632e8b229257ec98f",
+  "native_retirement_credit": false,
+  "disposition": "The initial hash-only inventory is HISTORICAL before-state characterization, not reconstructible native goldens or retirement credit. CURRENT native parent wiring is recorded separately below; static wiring checks do not certify native runtime results.",
+  "historical_before": {
+    "native_parent_drivers_converted": 0,
+    "all_original_python_gates_active": true,
+    "unconverted_at_capture": [
+      {
+        "driver": "_execution_parity.py",
+        "parent_test": "python_execution_authority_history_and_refusal_parity",
+        "observed_check_calls_per_repeat": 120,
+        "scope": "At initial capture, every recorded workspace name, occurrence, accepted/unsupported flag and no_python variant was unconverted. No low-case substitution.",
+        "categories": {"parity": 36, "corruption_refusals": 70, "native_profile_refusals": 14}
+      },
+      {
+        "driver": "_execution_v2_parity.py",
+        "parent_test": "python_execution_v2_authority_history_and_refusal_parity",
+        "observed_check_calls_per_repeat": 175,
+        "scope": "At initial capture, every recorded workspace name, occurrence, profile flag, diagnostic and no_python variant was unconverted, including legacy/v2 replay, graph uniqueness and ignored-source matrices.",
+        "categories": {"parity": 56, "corruption_refusals": 117, "native_profile_refusals": 2}
+      },
+      {
+        "driver": "_execution_inspection_parity.py",
+        "parent_test": "python_execution_inspection_cli_parity",
+        "observed_cli_cases_per_repeat": 534,
+        "historical_private_seams_per_repeat": 5,
+        "scope": "At initial capture, all five routes, presentations, source/authority/coordination matrices, parser priorities and resource profiles were unconverted.",
+        "native_only_uncaptured_branch": {
+          "function": "parser_cases",
+          "historical_lines": [612, 629],
+          "activity": "authoring_no_effects_guards",
+          "literal_route_count": 8,
+          "routes": ["execution enable", "execution enroll", "execution upgrade", "execution recover --confirm-authority", "task attempt prepare", "task attempt cancel", "task graph propose", "task graph decide"],
+          "disposition": "Not executed by the initial oracle-only capture; that historical inventory did not qualify native CLI execution or no-effects assertions."
+        }
+      },
+      {
+        "driver": "_execution_maintenance_parity.py",
+        "parent_test": "python_execution_maintenance_cli_parity",
+        "observed_cli_cases_per_repeat": 210,
+        "historical_summary_activities_per_repeat": 229,
+        "scope": "At initial capture, every named CLI case, full effect assertion, cross-workflow step, private characterization, twelve race runs and process-death activity was unconverted.",
+        "process_entries": ["cli_command", "races", "process_death"],
+        "race_scenarios": ["CAS", "same-key", "key-conflict", "add", "assign", "import"],
+        "race_schema_labels": ["v1", "v2"],
+        "race_disposition": "Historical children were executed, not frozen as native race outcomes. The initial capture did not qualify native CLI/OS contenders or both lock orders."
+      },
+      {
+        "driver": "_execution_lifecycle_parity.py",
+        "parent_test": "temporary_python_execution_lifecycle_cli_parity",
+        "observed_cli_calls_per_repeat": 127,
+        "historical_summary_activities_per_repeat": 140,
+        "scope": "At initial capture, every original CLI ordinal/argv/call-site identity and all six authoring routes were unconverted, including fresh intent/graph flows, receipt replay, selected-file validation, source-free revocation, rebind and refusal/headroom contracts.",
+        "process_entries": ["python_cli", "ORACLE_CHILD", "races"],
+        "race_scenarios": ["CAS", "same-key", "key-conflict", "assignment", "import", "proposal"],
+        "race_disposition": "Six actual historical shared-lock races ran in each repeat. This is not native race qualification and does not establish both winning orders.",
+        "native_only_uncaptured_branch": {
+          "function": "growth_headroom",
+          "historical_lines": [516, 517],
+          "profile": "unsupported_execution_escape_capacity",
+          "disposition": "Native CLI refusal was not executed by the initial oracle-only capture."
+        }
+      }
+    ]
+  },
+  "current_native": {
+    "native_parent_drivers_converted": 5,
+    "all_retained_public_parents_native": true,
+    "remaining_parent_driver_conversions": [],
+    "validation_scope": "CURRENT source wiring only. Complete component corpora/provenance and the coordinator's shared native gate, not this initial inventory, establish runtime qualification.",
+    "parents": [
+      {
+        "driver": "_execution_parity.py",
+        "rust_parent": "tests/execution_authority.rs",
+        "parent_test": "python_execution_authority_history_and_refusal_parity",
+        "support_file": "tests/support/integration_execution_authority.rs",
+        "module": "integration_execution_authority",
+        "native_entry": "run",
+        "native_call": "integration_execution_authority::run(\"authority\", \"python_execution_authority_history_and_refusal_parity\")",
+        "ignored_contender_auxiliaries": []
+      },
+      {
+        "driver": "_execution_v2_parity.py",
+        "rust_parent": "tests/execution_v2_authority.rs",
+        "parent_test": "python_execution_v2_authority_history_and_refusal_parity",
+        "support_file": "tests/support/integration_execution_authority.rs",
+        "module": "integration_execution_authority",
+        "native_entry": "run",
+        "native_call": "integration_execution_authority::run(\"v2\", \"python_execution_v2_authority_history_and_refusal_parity\")",
+        "ignored_contender_auxiliaries": []
+      },
+      {
+        "driver": "_execution_inspection_parity.py",
+        "rust_parent": "tests/execution_inspection.rs",
+        "parent_test": "python_execution_inspection_cli_parity",
+        "support_file": "tests/support/integration_execution_inspection.rs",
+        "module": "integration_execution_inspection",
+        "native_entry": "run",
+        "native_call": "integration_execution_inspection::run()",
+        "ignored_contender_auxiliaries": []
+      },
+      {
+        "driver": "_execution_maintenance_parity.py",
+        "rust_parent": "tests/execution_maintenance.rs",
+        "parent_test": "python_execution_maintenance_cli_parity",
+        "support_file": "tests/support/integration_execution_maintenance.rs",
+        "module": "maintenance",
+        "native_entry": "run",
+        "native_call": "maintenance::run(env!(\"CARGO_BIN_EXE_coven\"))",
+        "ignored_contender_auxiliaries": [
+          {
+            "test": "maintenance_independent_os_contender",
+            "native_entry": "os_contender",
+            "native_call": "maintenance::os_contender()",
+            "disposition": "Ignored by default only as an auxiliary entry; the maintenance parent explicitly self-executes it with --ignored --exact."
+          }
+        ]
+      },
+      {
+        "driver": "_execution_lifecycle_parity.py",
+        "rust_parent": "tests/execution_lifecycle.rs",
+        "parent_test": "temporary_python_execution_lifecycle_cli_parity",
+        "support_file": "tests/support/integration_execution_lifecycle.rs",
+        "module": "integration_execution_lifecycle",
+        "native_entry": "run_parent",
+        "native_call": "integration_execution_lifecycle::run_parent()",
+        "ignored_contender_auxiliaries": [
+          {
+            "test": "lifecycle_independent_lock_probe",
+            "native_entry": "independent_lock_probe",
+            "native_call": "integration_execution_lifecycle::independent_lock_probe()",
+            "disposition": "Ignored by default only as an auxiliary entry; the lifecycle parent explicitly self-executes it with --ignored --exact."
+          }
+        ]
+      }
+    ]
+  },
+  "historical_private_characterization": {
+    "inspection": ["second-read-outside-catch", "disabled-under-lock", "coordination-reclassify", "fresh-raw-not-loaded-projection", "invalid-filter-still-captures-source"],
+    "maintenance": ["oracle/archive-postrename-sync-exit1", "oracle/uncertainty/1", "oracle/uncertainty/2"],
+    "lifecycle": ["selected_file: oracle_read_before_mutator", "growth_headroom: oracle-growth-characterization"],
+    "disposition": "Historical-only cross-language characterization. Independent native owner fault/state-machine gates are still prerequisites, not certified by these observations."
+  },
+  "validation_prerequisites": [
+    "Capture regeneration: explicit bytecode-free Git archive of the pinned commit, Python 3.14.8 -I -B, clean environment, verified disk-backed TMPDIR, no live-runner fallback.",
+    "Retirement evidence belongs to the complete component corpora/provenance and native gates, not the initial hash-only inventory.",
+    "The coordinator's native gate must exercise the five retained public parents, their parent-launched ignored contender auxiliaries, and corresponding native owner fault/state-machine tests.",
+    "This status/checker update performs only focused standard-library static/hash checks; it makes no native compilation or runtime-success claim.",
+    "Coordinator-owned archive cleanup must close inverse imports before removing retained helpers; this record does not delete helpers."
+  ]
+}

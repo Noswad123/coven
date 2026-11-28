@@ -1,23 +1,27 @@
-//! Temporary parent-side Python differential oracle. Every acceptance command is
-//! the Cargo-built native binary; Python is never on the native child's PATH.
+//! Full native CLI workflow against independently captured historical results.
+#[cfg(unix)]
+#[path = "support/integration_observation_group.rs"]
+mod fixture;
+#[cfg(unix)]
+#[path = "support/group_socket_fixture.rs"]
+mod peer;
+
+#[test]
+#[cfg(unix)]
+#[ignore = "self-exec private inert socket peer; exercised by the workflow parent"]
+fn integration_observation_group_peer() {
+    peer::run();
+}
+
+#[test]
+#[cfg(unix)]
+#[ignore = "self-exec descendant-held-pipe guard; exercised by the workflow parent"]
+fn integration_observation_group_pipe_probe() {
+    fixture::pipe_probe();
+}
+
 #[test]
 #[cfg(unix)]
 fn native_group_observation_workflow() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let output = std::process::Command::new("python3")
-        .arg("-B")
-        .arg(root.join("tests/_group_observation_parity.py"))
-        .arg("--binary")
-        .arg(env!("CARGO_BIN_EXE_coven"))
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .current_dir(root)
-        .output()
-        .expect("temporary parent-side group oracle");
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    println!("{}", String::from_utf8_lossy(&output.stdout));
+    fixture::run(std::path::Path::new(env!("CARGO_BIN_EXE_coven")));
 }

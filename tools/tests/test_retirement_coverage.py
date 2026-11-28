@@ -464,10 +464,21 @@ class RetirementCoverageTests(unittest.TestCase):
                 self.assertEqual(coverage.rust_tests(coverage.ROOT, path).count(function), 1)
 
     def test_indirect_runner_imports_are_not_independent(self):
+        # Live integration harnesses can be retired without removing this AST
+        # contract. Never execute any of these deliberately poisonous sources.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "tests").mkdir()
+            (root / "runner").mkdir()
+            (root / "runner/coven.py").write_text("raise RuntimeError('must not execute')\n")
+            (root / "tests/helper.py").write_text("from runner import coven\n")
+            (root / "tests/indirect_from.py").write_text("from helper import action\n")
+            (root / "tests/indirect_alias.py").write_text("import helper as fixture\n")
+            synthetic = coverage.python_inventory(root)
+            for name in ["tests/indirect_from.py", "tests/indirect_alias.py"]:
+                self.assertFalse(synthetic[name]["direct_runner_imports"])
+                self.assertEqual(synthetic[name]["runner_dependencies"], ["runner/coven.py"])
         inventory = self.report["python_inventory"]
-        for name in ["tests/_legacy_lifecycle_parity.py", "tests/_checkpoint_guidance_parity.py"]:
-            self.assertFalse(inventory[name]["direct_runner_imports"])
-            self.assertIn("runner/coven.py", inventory[name]["runner_dependencies"])
         for name in self.manifest["independent_python"]:
             self.assertEqual(inventory[name]["runner_dependencies"], [])
             self.assertEqual(inventory[name]["external_imports"], [])
@@ -610,9 +621,23 @@ class RetirementCoverageTests(unittest.TestCase):
             self.assertEqual(accepted["statuses"], {"mapped": 1})
 
     def test_c_cannot_be_declared_for_a_transitively_runner_dependent_file(self):
-        manifest = copy.deepcopy(self.manifest)
-        manifest["independent_python"].append("tests/_legacy_lifecycle_parity.py")
-        self.assertTrue(any("C file is not independently" in error for error in coverage.audit(coverage.ROOT, manifest)["errors"]))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "tests").mkdir()
+            (root / "runner").mkdir()
+            (root / "runner/coven.py").write_text("raise RuntimeError('must not execute')\n")
+            (root / "tests/helper.py").write_text("from runner import coven\n")
+            (root / "tests/indirect.py").write_text("from helper import action\n")
+            manifest = {
+                "schema_version": 1, "provenance": {}, "files": [],
+                "original_method_count": 0,
+                "category_counts": dict.fromkeys(coverage.CATEGORIES, 0),
+                "candidate_mappings": {}, "reviews": {},
+                "independent_python": ["tests/indirect.py"],
+                "native_integration_inventory": [],
+            }
+            self.assertEqual(coverage.audit(root, manifest)["errors"],
+                             ["C file is not independently stdlib-only: tests/indirect.py"])
 
     def test_ast_closure_handles_cycles_aliases_and_child_scripts_without_execution(self):
         with tempfile.TemporaryDirectory() as directory:

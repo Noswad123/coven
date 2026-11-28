@@ -1,9 +1,12 @@
-//! Python generates authority; native receipt tests use only the library API.
+//! Pinned Python histories; receipt execution uses only the native library API.
 #![cfg(unix)]
+
+#[path = "support/integration_authority_receipts.rs"]
+mod historical;
 
 use coven::{
     ledger::{self, RequestBinding, RequestKey},
-    values::{self, Profile, Value},
+    values::Value,
 };
 use std::{
     collections::BTreeMap,
@@ -86,15 +89,19 @@ fn python_history_receipts_full_replay_validation_and_read_only_lookup() {
         Some(root) => PathBuf::from(root),
         None => {
             // Parent ownership ensures even a killed FIFO reader leaves no fixtures.
-            let temporary = tempfile::tempdir().unwrap();
-            let mut stdout = tempfile::tempfile().unwrap();
-            let mut stderr = tempfile::tempfile().unwrap();
+            let temporary = historical::tempdir();
+            let mut stdout = tempfile::tempfile_in(temporary.path()).unwrap();
+            let mut stderr = tempfile::tempfile_in(temporary.path()).unwrap();
             let mut child = CorpusChild(Some(
                 Command::new(std::env::current_exe().unwrap())
                     .arg("--exact")
                     .arg("python_history_receipts_full_replay_validation_and_read_only_lookup")
                     .arg("--nocapture")
                     .env(CHILD_ROOT, temporary.path())
+                    .env("TMPDIR", temporary.path())
+                    .env("PATH", temporary.path().join("no-programs"))
+                    .env("PYTHONPATH", temporary.path().join("no-python"))
+                    .env("COVEN_MULTIPLEXER", "")
                     .process_group(0)
                     // Files cannot saturate a pipe if an assertion dumps a large
                     // inventory. The successful child prints only test counts.
@@ -113,7 +120,7 @@ fn python_history_receipts_full_replay_validation_and_read_only_lookup() {
                 }
                 std::thread::sleep(Duration::from_millis(25));
             };
-            // On timeout, kill the isolated group (including Python), then reap
+            // On timeout, kill the isolated group, then reap
             // before reading diagnostics or letting the parent drop the root.
             drop(child);
             stdout.seek(SeekFrom::Start(0)).unwrap();
@@ -132,39 +139,12 @@ fn python_history_receipts_full_replay_validation_and_read_only_lookup() {
             return;
         }
     };
-    let project = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let output = Command::new("python3")
-        .arg(project.join("tests/_receipt_parity.py"))
-        .arg("--root")
-        .arg(&root)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("PYTHONINTMAXSTRDIGITS", "4300")
-        .env("COVEN_MULTIPLEXER", "")
-        .current_dir(project)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let cases = historical::install(&root);
     let mut counts = BTreeMap::<String, usize>::new();
-    let mut summary = None;
-    for line in output
-        .stdout
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.is_empty())
-    {
-        // No serde_json::Value: extension integers and signed floats are authority.
-        let case = values::parse(line, Profile::Authority).unwrap();
-        if text(&case, "kind") == "summary" {
-            assert!(summary.replace(case).is_none());
-            continue;
-        }
-        assert!(summary.is_none(), "cases must precede summary");
+    for case in cases {
         assert_eq!(text(&case, "kind"), "case");
-        let path = Path::new(text(&case, "path"));
+        let workspace = root.join(text(&case, "workspace"));
+        let path = workspace.as_path();
         assert!(path.starts_with(&root));
         let status = text(&case, "status");
         let label = text(&case, "label");
@@ -222,10 +202,10 @@ fn python_history_receipts_full_replay_validation_and_read_only_lookup() {
                         assert_eq!(status, "result");
                         let receipt = receipt.unwrap_or_else(|error| panic!("{label}: {error:?}"));
                         let actual = receipt.map_or(Value::Null, |receipt| receipt.to_value());
-                        let expected = field(&case, "expected").canonical().unwrap();
+                        let expected = text(&case, "canonical").as_bytes();
                         assert_eq!(
+                            field(&case, "expected").canonical().unwrap(),
                             expected,
-                            text(&case, "canonical").as_bytes(),
                             "Python canonical oracle: {label}"
                         );
                         assert_eq!(actual.canonical().unwrap(), expected, "{label}");
@@ -284,42 +264,9 @@ fn python_history_receipts_full_replay_validation_and_read_only_lookup() {
         );
         *counts.entry(status.to_owned()).or_default() += 1;
     }
-    let summary = summary.expect("Python must emit case counts");
-    for (status, count) in &counts {
-        assert_eq!(
-            field(field(&summary, "counts"), status)
-                .canonical()
-                .unwrap(),
-            count.to_string().as_bytes()
-        );
-    }
-    assert_eq!(
-        field(&summary, "counts")
-            .as_object()
-            .unwrap()
-            .entries()
-            .len(),
-        counts.len()
-    );
     let total = counts.values().sum::<usize>();
-    assert_eq!(
-        field(&summary, "total").canonical().unwrap(),
-        total.to_string().as_bytes()
-    );
-    assert!(
-        (50..=100).contains(&total),
-        "keep the parity corpus bounded: {total}"
-    );
-    for status in [
-        "result",
-        "conflict",
-        "invalid_key",
-        "invalid_binding",
-        "no_authority",
-        "read_error",
-    ] {
-        assert!(counts.contains_key(status), "missing category: {status}");
-    }
+    assert_eq!(total, 95);
+    assert_eq!(counts, historical::counts());
     println!("receipt parity: {total} cases, {counts:?}");
 }
 

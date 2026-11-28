@@ -76,8 +76,11 @@ dependencies or arrange a custom runtime loader.
 ## What the checks establish
 
 Formatting checks source; Clippy checks all Cargo targets; Rust tests exercise
-native units/integrations and may invoke development oracle fixtures. Python
-discovery retains the legacy assertions separately. Node tests use synthetic
+native units/integrations without the legacy runner. Five independent stdlib source
+comparisons and two independent integration fixtures still require Python; see the
+[removal plan](../plans/PYTHON_REMOVAL.md) for that boundary. Python discovery retains
+the original legacy assertions separately, and `just check` still includes that
+suite. Node tests use synthetic
 client fixtures, not live APIs or native agent sessions. A passing aggregate is
 not browser, phone, authentication, deployment or provider-activation acceptance.
 Use the separate [browser acceptance checklist](../../clients/web/README.md#browser-acceptance)

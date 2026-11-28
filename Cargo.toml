@@ -33,6 +33,10 @@ include = [
     "/examples/**/*.md",
     "/tests/retirement/fixtures/*.json",
     "/tests/retirement/reviews/*.json",
+    # Integration drivers and their large historical corpora are checkout-only.
+    # Source-package unit tests use the retained non-integration fixtures above.
+    "!/tests/retirement/fixtures/integration_*.json",
+    "!/tests/retirement/reviews/integration_dependency_layer.json",
     # Rust unit-test modules import these fixtures at compile time.
     "/tests/support/interactive_session_server.rs",
     "/tests/support/session_prompt_fixture.rs",

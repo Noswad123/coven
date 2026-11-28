@@ -59,6 +59,75 @@ fn native_source_package_boundary() {
         }
     }
     assert_eq!(callers, independent_callers);
+    // Cargo integration drivers are deliberately checkout-only. Require their
+    // full manifest when checking a Git checkout, not in an extracted crate.
+    if root.join(".git").exists() {
+        for target in [
+            "agent_directory_isolation",
+            "workspace_commands",
+            "init",
+            "state_refresh",
+            "legacy_lifecycle_workflow",
+            "runtime_launch_workflow",
+            "action_authority",
+            "baseline_activation",
+            "authority_confirmation",
+            "ledger_authority",
+            "ledger_receipts",
+            "execution_authority",
+            "execution_v2_authority",
+            "execution_lifecycle",
+            "execution_maintenance",
+            "execution_inspection",
+            "task_snapshots",
+            "task_writers",
+            "checkpoint_guidance",
+            "checkpoint_workspace",
+            "replacement_writers",
+            "collection_writers",
+            "workspace_locks",
+            "group_observation_workflow",
+            "process_integrations",
+            "native_parity",
+        ] {
+            assert!(
+                root.join(format!("tests/{target}.rs")).is_file(),
+                "missing native integration target: {target}"
+            );
+        }
+        let mut integration_callers = BTreeSet::new();
+        for entry in std::fs::read_dir(root.join("tests")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|v| v.to_str()) != Some("rs") {
+                continue;
+            }
+            let compact: String = std::fs::read_to_string(&path)
+                .unwrap()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            let sites = compact.matches("Command::new(\"python3\")").count()
+                + compact.matches("Command::new(\"python\")").count();
+            if sites != 0 {
+                assert_eq!(
+                    sites,
+                    1,
+                    "unexpected integration Python sites: {}",
+                    path.display()
+                );
+                integration_callers
+                    .insert(path.file_name().unwrap().to_string_lossy().into_owned());
+            }
+        }
+        assert_eq!(
+            integration_callers,
+            BTreeSet::from([
+                "workers_readiness_native.rs".to_owned(),
+                "value_compatibility.rs".to_owned(),
+            ]),
+            "only the two independent integration Python contracts remain"
+        );
+    }
     assert_eq!(
         files
             .iter()
@@ -97,6 +166,32 @@ fn native_source_package_boundary() {
         "src/workspace_assets/oracle.py",
         "src/workspace_assets/init_oracle.py",
         "tests/_checkpoint_parity.py",
+        "tests/_action_parity.py",
+        "tests/_agent_directory_isolation.py",
+        "tests/_authority_confirmation.py",
+        "tests/_baseline_activation.py",
+        "tests/_checkpoint_guidance_parity.py",
+        "tests/_checkpoint_workspace_parity.py",
+        "tests/_collection_parity.py",
+        "tests/_execution_parity.py",
+        "tests/_execution_v2_parity.py",
+        "tests/_execution_inspection_parity.py",
+        "tests/_execution_maintenance_parity.py",
+        "tests/_execution_lifecycle_parity.py",
+        "tests/_group_observation_parity.py",
+        "tests/_init_parity.py",
+        "tests/_ledger_parity.py",
+        "tests/_legacy_lifecycle_parity.py",
+        "tests/_process_integrations_parity.py",
+        "tests/_receipt_parity.py",
+        "tests/_rust_parity.py",
+        "tests/_runtime_launch_parity.py",
+        "tests/_state_refresh_parity.py",
+        "tests/_task_snapshot_parity.py",
+        "tests/_task_writer_parity.py",
+        "tests/_workspace_commands_parity.py",
+        "tests/_lock_parity.py",
+        "tests/_replacement_writers.py",
     ] {
         assert!(
             !root.join(retired).exists(),
@@ -108,6 +203,11 @@ fn native_source_package_boundary() {
         );
     }
     for file in &files {
+        assert!(
+            !file.starts_with("tests/retirement/fixtures/integration_")
+                && *file != "tests/retirement/reviews/integration_dependency_layer.json",
+            "checkout-only integration evidence shipped: {file}"
+        );
         assert!(
             !file.starts_with("tools/"),
             "development harness shipped: {file}"

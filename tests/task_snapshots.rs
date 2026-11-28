@@ -21,25 +21,12 @@ fn typed_records_keep_extensions_status_and_absent_fields() {
     }
 }
 
+#[cfg(unix)]
+#[path = "support/integration_tasks_snapshots.rs"]
+mod integration_tasks_snapshots;
+
 #[test]
 #[cfg(unix)]
 fn snapshot_cli_preflight_authority_and_no_write_parity() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let result = std::process::Command::new("python3")
-        .arg(root.join("tests/_task_snapshot_parity.py"))
-        .arg("--binary")
-        .arg(env!("CARGO_BIN_EXE_coven"))
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("COVEN_MULTIPLEXER", "")
-        .env("PYTHONINTMAXSTRDIGITS", "4300")
-        .current_dir(root)
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
-    println!("{}", String::from_utf8_lossy(&result.stdout));
+    integration_tasks_snapshots::run(env!("CARGO_BIN_EXE_coven"));
 }

@@ -137,6 +137,10 @@ validation is Linux-only with no hostile namespace guarantee.
 
 ### Completed locally vs External checklist
 
+The release/install totals below are historical migration evidence, not a fresh
+all-command gate; current dependency cleanup is tracked in the
+[removal plan](../docs/plans/PYTHON_REMOVAL.md).
+
 An agent verified the extracted source-package release build and staged native
 install's help, blank/demo init and refresh with cleared environment/empty PATH.
 Independent entrypoint (5), package (2) and install (9) tests pass and cover runtime
@@ -150,9 +154,11 @@ install/upgrade have not run, and the formula remains an unpromoted candidate.
 Native production cutover does not close non-UTF-8/finite-cap policy or authorize
 source-oracle deletion, source push or merge. The full 941-test Python-oracle suite
 requires the checkout and development Python tooling, not the installed product
-or a standalone Cargo source package. The 67 mapped / 874 unresolved source-audit
-IDs gate oracle-removal cleanup, not 874 product features.
-No changes have been committed, pushed or merged.
+or a standalone Cargo source package. The current source audit is **90 mapped /
+851 unresolved**; unresolved IDs gate retirement review, not 851 missing product
+features. Both Cargo legacy-runner dependency layers are now closed, but independent
+Python comparisons and the original Python suite remain. Historical acceptance
+does not authorize new commits, pushes or merges.
 
 ## Related files
 
@@ -163,7 +169,8 @@ No changes have been committed, pushed or merged.
 - `src/workspace_assets.rs`, `src/workspace_assets/init.rs`: pure templates and embeds.
 - `src/example_assets.rs`, `src/example_assets/tests.rs`: root selection and bounded custom loading.
 - `tests/example_assets_workflow.rs`, `tests/native_install.rs`: independent asset and staged relocation coverage.
-- `tests/init.rs`, `tests/_init_parity.py`: CLI parity and explicit native deviations.
+- `tests/init.rs`, `tests/support/integration_workspace_init.rs`: native CLI coverage
+  and independently captured historical expectations, including explicit profiles.
 - `runner/coven.py`: retained development-only Python directory-loading oracle.
 - [../packaging/README.md](../packaging/README.md): source vs installed payload and
   staged install into a new prefix whose trusted parent already exists.
