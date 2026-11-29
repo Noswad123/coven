@@ -51,6 +51,9 @@ pub mod kitsune_observation;
 mod launch;
 pub mod lead;
 pub mod ledger;
+#[cfg(test)]
+#[path = "group_live/tests/frozen.rs"]
+mod live_observation_test_fixture;
 mod logs;
 pub mod native_extensions;
 mod observation_socket;
@@ -61,6 +64,8 @@ pub mod opencode_extension;
 mod output;
 pub mod pi_extension;
 mod platform;
+#[cfg(test)]
+mod presentation_test_fixture;
 #[cfg(unix)]
 mod private_access;
 mod process;
@@ -85,6 +90,9 @@ pub mod storage;
 mod strict_json;
 mod task_admission;
 mod task_delivery;
+#[cfg(all(test, unix))]
+#[path = "task_mutation/tests/contender.rs"]
+mod task_lock_test_fixture;
 pub mod task_mutation;
 mod task_time;
 pub mod tasks;

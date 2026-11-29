@@ -172,9 +172,13 @@ impl Schedule {
         self.due
             .iter()
             .copied()
-            .chain(self.pending.iter().enumerate().filter_map(|(i, pending)| {
-                pending.then(|| self.last_accel[i].map_or_else(Instant::now, |at| at + INTERVAL))
-            }))
+            .chain(
+                self.pending
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, pending)| **pending)
+                    .map(|(i, _)| self.last_accel[i].map_or_else(Instant::now, |at| at + INTERVAL)),
+            )
             .min()
     }
 }

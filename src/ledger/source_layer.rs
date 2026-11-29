@@ -1,5 +1,4 @@
 //! Private, inert historical inputs shared only by the owned test modules.
-#![allow(dead_code)] // Each owning test module uses a different subset.
 
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
@@ -67,8 +66,7 @@ pub(super) fn assert_view(id: &str, view: &crate::ledger::View) {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|file| file["path"].as_str().unwrap().ends_with(".frame"))
-        .last()
+        .rfind(|file| file["path"].as_str().unwrap().ends_with(".frame"))
         .unwrap();
     let raw = bytes(head);
     let envelope = crate::values::parse(&raw, crate::values::Profile::Authority).unwrap();

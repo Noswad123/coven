@@ -6,11 +6,14 @@ use crate::observation_socket::{Delivery, Failure};
 use crate::shared_native::Connection;
 use std::collections::HashMap;
 
+#[cfg(test)]
+type CollectedListPause = Arc<(Mutex<(bool, bool)>, Condvar)>;
+
 #[derive(Default)]
 pub(super) struct State {
     principals: HashMap<String, Principal>,
     #[cfg(test)]
-    pub(super) collected_list_pause: Option<Arc<(Mutex<(bool, bool)>, Condvar)>>,
+    pub(super) collected_list_pause: Option<CollectedListPause>,
 }
 #[derive(Default)]
 struct Principal {

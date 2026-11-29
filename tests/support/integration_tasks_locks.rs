@@ -9,6 +9,7 @@
 //! - 62-63: independent reacquisition after release preserves lock identity.
 //! - 64-74: native owner killed/reaped, independent reacquisition preserves inode.
 //! - All owned children have unwind cleanup; checks now include device + inode.
+//!
 //! Current contender calls libc::flock, never production WorkspaceGuard.
 //! No race outcome or stdout is frozen; the Python helper remains archival.
 use super::integration_tasks_process::{Probe, announce, independent_lock, tempdir};

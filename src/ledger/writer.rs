@@ -266,8 +266,7 @@ pub(crate) fn event_fields(view: &View) -> Result<Value> {
 }
 
 #[cfg(test)]
-#[path = "source_layer.rs"]
-mod source_layer;
+use super::source_layer;
 
 #[cfg(test)]
 mod tests {

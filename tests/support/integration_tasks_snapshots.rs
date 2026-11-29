@@ -10,7 +10,8 @@ use std::{
     fs::{self, Permissions},
     io::{Read, Seek, SeekFrom},
     os::unix::{
-        ffi::OsStrExt, fs::MetadataExt, fs::PermissionsExt, fs::symlink, process::CommandExt,
+        ffi::OsStrExt, fs::FileTypeExt, fs::MetadataExt, fs::PermissionsExt, fs::symlink,
+        process::CommandExt,
     },
     path::{Component, Path, PathBuf},
     process::{Child, Command, ExitStatus},
@@ -515,7 +516,7 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Node> {
         } else if info.is_file() {
             fs::read(path).unwrap()
         } else {
-            assert!(info.is_dir() || info.mode() & libc::S_IFMT as u32 == libc::S_IFIFO as u32);
+            assert!(info.is_dir() || info.file_type().is_fifo());
             Vec::new()
         };
         result.insert(

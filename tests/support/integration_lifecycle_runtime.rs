@@ -174,11 +174,11 @@ impl Running {
             if status.is_none() {
                 status = self.child.as_mut().unwrap().try_wait()?;
             }
-            if eof == [true, true] && status.is_some() {
+            if let ([true, true], Some(status)) = (eof, status) {
                 self.kill();
                 let [stdout, stderr] = data;
                 return Ok(Output {
-                    status: status.unwrap(),
+                    status,
                     stdout,
                     stderr,
                 });
@@ -255,15 +255,19 @@ pub fn process_drain_probe() {
     match role.as_str() {
         "holder" => std::thread::sleep(Duration::from_secs(60)),
         "leader" => {
-            let child = command("holder")
-                .stdin(Stdio::null())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .spawn()
-                .unwrap();
+            // This child must outlive the leader and be adopted by the isolated
+            // subreaper. After fork, use only async-signal-safe calls until exit.
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0, "{}", std::io::Error::last_os_error());
+            if pid == 0 {
+                unsafe {
+                    libc::sleep(60);
+                    libc::_exit(0);
+                }
+            }
             fs::write(
                 std::env::var_os("COVEN_RUNTIME_PIPE_PID").unwrap(),
-                child.id().to_string(),
+                pid.to_string(),
             )
             .unwrap();
             // Deliberately leave both inherited pipes open in the descendant.

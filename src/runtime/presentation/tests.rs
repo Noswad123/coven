@@ -1,8 +1,7 @@
 use super::*;
 use std::{cell::Cell, fs};
 
-#[path = "../../presentation_test_fixture.rs"]
-mod frozen;
+use crate::presentation_test_fixture as frozen;
 
 fn fixture() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();

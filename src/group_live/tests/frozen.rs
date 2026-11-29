@@ -327,6 +327,7 @@ impl Corpus {
     }
     // Bind only artifact_path and the pre-attach participant input UUID. Binding
     // order/stats, other identities, counters and timestamps remain captured literals.
+    #[cfg(unix)]
     pub fn group(&self, id: &str, file: &str, participant: Option<&str>) -> (Vec<u8>, Vec<u8>) {
         use std::{os::unix::fs::MetadataExt, path::Path};
         let path = Path::new(file);

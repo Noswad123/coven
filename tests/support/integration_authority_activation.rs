@@ -23,6 +23,7 @@ use std::{
 };
 
 const PIN: &str = "a6ab8bfa27a069e21bb6126c1a40f453b5dae252";
+type ExpectedTree = BTreeMap<PathBuf, (String, u32, Option<Vec<u8>>, Option<PathBuf>)>;
 
 pub fn sha(raw: &[u8]) -> String {
     format!("{:x}", Sha256::digest(raw))
@@ -524,16 +525,8 @@ impl Corpus {
         );
     }
 
-    fn assert_expected(
-        &self,
-        root: &Path,
-        expected: BTreeMap<PathBuf, (String, u32, Option<Vec<u8>>, Option<PathBuf>)>,
-    ) {
-        fn visit(
-            root: &Path,
-            path: &Path,
-            actual: &mut BTreeMap<PathBuf, (String, u32, Option<Vec<u8>>, Option<PathBuf>)>,
-        ) {
+    fn assert_expected(&self, root: &Path, expected: ExpectedTree) {
+        fn visit(root: &Path, path: &Path, actual: &mut ExpectedTree) {
             let metadata = fs::symlink_metadata(path).unwrap();
             let kind = metadata.file_type();
             let name = if kind.is_dir() {

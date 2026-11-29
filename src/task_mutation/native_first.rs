@@ -3,8 +3,7 @@
 use super::*;
 use std::{cell::RefCell, os::unix::fs::MetadataExt, rc::Rc, thread, time::Instant};
 
-#[path = "tests/contender.rs"]
-mod contender;
+use crate::task_lock_test_fixture as contender;
 
 fn read_ipc(ipc: &Path, name: &str) -> Value {
     let bytes = fs::read(ipc.join(name)).unwrap();

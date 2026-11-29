@@ -1,6 +1,5 @@
 use super::*;
-#[path = "../source_layer.rs"]
-mod source_layer;
+use crate::ledger::source_layer;
 
 use std::{
     cell::{Cell, RefCell},

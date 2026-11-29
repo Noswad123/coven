@@ -2338,7 +2338,7 @@ mod tests {
             "workspace_id":"workspace","label":"Manual name","title":"PRIVATE-OSC",
             "agent_name":"PRIVATE-RETIRED","effective_agent_label":"PRIVATE-RETIRED"});
         assert_eq!(
-            named_pane(&[pane.clone()], &target, &inspected),
+            named_pane(std::slice::from_ref(&pane), &target, &inspected),
             Some("Manual name")
         );
         for (key, value) in [
@@ -2350,7 +2350,10 @@ mod tests {
         ] {
             let mut invalid = inspected.clone();
             invalid[key] = value;
-            assert_eq!(named_pane(&[pane.clone()], &target, &invalid), None);
+            assert_eq!(
+                named_pane(std::slice::from_ref(&pane), &target, &invalid),
+                None
+            );
         }
         assert_eq!(
             named_pane(&[pane.clone(), pane.clone()], &target, &inspected),

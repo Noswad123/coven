@@ -87,7 +87,7 @@ fn profiles(corpus: &Corpus) {
     let (_, w, env) = fixture(corpus, "snapshot", temp.path());
     let before = snapshot(&w);
     let output = cli(
-        &vec!["init".into(), w.display().to_string(), "--json".into()],
+        &["init".into(), w.display().to_string(), "--json".into()],
         &w,
         &env,
         0o022,
@@ -180,7 +180,7 @@ fn safety(corpus: &Corpus) {
         assert_eq!(fs::metadata(w.join(authored)).unwrap().nlink(), 2);
         let before = snapshot(&w);
         let output = cli(
-            &vec!["refresh".into(), w.display().to_string()],
+            &["refresh".into(), w.display().to_string()],
             &w,
             &env,
             0o022,
@@ -207,7 +207,7 @@ fn safety(corpus: &Corpus) {
     fs::hard_link(&source, w.join("prompts/operator.md")).unwrap();
     let before = snapshot(&w);
     success(cli(
-        &vec!["refresh".into(), w.display().to_string()],
+        &["refresh".into(), w.display().to_string()],
         &w,
         &env,
         0o022,
@@ -245,7 +245,7 @@ fn safety(corpus: &Corpus) {
         env.insert("COVEN_COMMAND".into(), "/fixed path/'coven'".into());
         let before = snapshot(&unsafe_root);
         success(cli(
-            &vec!["refresh".into(), unsafe_root.display().to_string()],
+            &["refresh".into(), unsafe_root.display().to_string()],
             &unsafe_root,
             &env,
             0o022,
@@ -454,7 +454,7 @@ fn locks(corpus: &Corpus) {
     let held = independent_lock(&w);
     let before = snapshot(&w);
     let mut refresh = Running::spawn(command(
-        &vec!["refresh".into(), w.display().to_string()],
+        &["refresh".into(), w.display().to_string()],
         &w,
         &env,
         0o022,
@@ -462,7 +462,7 @@ fn locks(corpus: &Corpus) {
     ));
     blocked(&mut refresh, &w.join("state/.workspace.lock"), false);
     let mut task = Running::spawn(command(
-        &vec![
+        &[
             "task".into(),
             "add".into(),
             w.display().to_string(),
@@ -598,7 +598,7 @@ fn history(corpus: &Corpus) {
     ));
     verify_wire(&w);
     success(cli(
-        &vec!["refresh".into(), w.display().to_string()],
+        &["refresh".into(), w.display().to_string()],
         &w,
         &env,
         0o022,

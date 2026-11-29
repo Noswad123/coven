@@ -285,20 +285,24 @@ pub fn pipe_holder_probe() {
             }
         }
         Ok("leader") => {
-            let _holder = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--ignored",
-                    "--exact",
-                    PIPE_PROBE,
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env(PIPE_MODE, "holder")
-                .stdin(Stdio::null())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .spawn()
-                .unwrap();
+            // Intentionally orphan a pipe holder; the parent owns group cleanup.
+            // The forked child uses only async-signal-safe calls until killed.
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0, "{}", std::io::Error::last_os_error());
+            if pid == 0 {
+                unsafe {
+                    let stdout = b"inert descendant retains stdout\n";
+                    libc::write(libc::STDOUT_FILENO, stdout.as_ptr().cast(), stdout.len());
+                    let stderr = b"inert descendant retains stderr\n";
+                    libc::write(libc::STDERR_FILENO, stderr.as_ptr().cast(), stderr.len());
+                    loop {
+                        libc::pause();
+                    }
+                }
+            }
+            let pending = marker.with_extension("pending");
+            fs::write(&pending, format!("{pid} {}", unsafe { libc::getpgrp() })).unwrap();
+            fs::rename(pending, &marker).unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
             while !marker.exists() {
                 assert!(Instant::now() < deadline, "inert holder did not start");

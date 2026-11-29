@@ -1,7 +1,5 @@
 use super::*;
-#[path = "../group_live/tests/frozen.rs"]
-#[allow(dead_code)]
-mod frozen;
+use crate::live_observation_test_fixture as frozen;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 

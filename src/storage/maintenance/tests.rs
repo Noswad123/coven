@@ -1,4 +1,5 @@
 use super::*;
+use crate::task_lock_test_fixture as contender;
 use std::{
     fs,
     os::unix::{
@@ -6,8 +7,6 @@ use std::{
         net::UnixListener,
     },
 };
-#[path = "../../task_mutation/tests/contender.rs"]
-mod contender;
 
 fn maintenance(root: &Path) -> Result<WorkspaceGuard> {
     WorkspaceGuard::execution_maintenance(root, Duration::ZERO)

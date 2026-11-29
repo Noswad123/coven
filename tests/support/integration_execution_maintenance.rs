@@ -44,8 +44,11 @@ impl Signals {
     fn install() -> Self {
         let previous = unsafe {
             [
-                libc::signal(libc::SIGINT, interrupted as libc::sighandler_t),
-                libc::signal(libc::SIGTERM, interrupted as libc::sighandler_t),
+                libc::signal(libc::SIGINT, interrupted as *const () as libc::sighandler_t),
+                libc::signal(
+                    libc::SIGTERM,
+                    interrupted as *const () as libc::sighandler_t,
+                ),
             ]
         };
         assert!(previous.iter().all(|handler| *handler != libc::SIG_ERR));
@@ -1014,7 +1017,7 @@ fn execute_row(corpus: &Corpus, row: &Row, binary: &str, parent: &Path, index: u
             row.id
         );
     }
-    assert_eq!(row.category.is_empty(), false);
+    assert!(!row.category.is_empty());
     fs::remove_dir_all(base).unwrap();
 }
 

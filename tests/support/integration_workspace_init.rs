@@ -56,7 +56,7 @@ fn partial(corpus: &Corpus) {
     let before = snapshot(&w)["project.txt"].clone();
     let name = format!("Partial-{}", "x".repeat(160));
     let output = cli(
-        &vec![
+        &[
             "init".into(),
             w.display().to_string(),
             "--blank".into(),
@@ -172,7 +172,7 @@ fn examples(corpus: &Corpus) {
         let w = root.join("absent/child");
         let before = snapshot(root);
         let output = cli(
-            &vec![
+            &[
                 "init".into(),
                 w.display().to_string(),
                 "--example".into(),
@@ -265,7 +265,7 @@ fn bootstrap(corpus: &Corpus) {
     validate_created(corpus, root, &w, true);
     let before = snapshot(&w);
     refused(&cli(
-        &vec!["init".into(), w.display().to_string(), "--force".into()],
+        &["init".into(), w.display().to_string(), "--force".into()],
         root,
         &env,
         0o022,
@@ -289,7 +289,7 @@ fn bootstrap(corpus: &Corpus) {
     assert!(!w.join("state/.workspace.lock").exists());
     let before = snapshot(root);
     refused(&cli(
-        &vec!["init".into(), w.display().to_string()],
+        &["init".into(), w.display().to_string()],
         root,
         &env,
         0o022,
@@ -312,7 +312,7 @@ fn bootstrap(corpus: &Corpus) {
     wait(&ipc, "ready", &mut stale);
     assert!(!w.exists());
     let result = cli(
-        &vec!["init".into(), w.display().to_string()],
+        &["init".into(), w.display().to_string()],
         root,
         &env,
         0o022,
@@ -363,7 +363,7 @@ pub fn probe() {
     match mode.as_str() {
         "exec" => {
             let mut native = command(
-                &vec!["init".into(), w.display().to_string()],
+                &["init".into(), w.display().to_string()],
                 root,
                 &environment(root),
                 0o022,

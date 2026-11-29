@@ -1,7 +1,6 @@
 use super::*;
+use crate::task_lock_test_fixture as contender;
 use std::os::unix::fs::MetadataExt;
-#[path = "../task_mutation/tests/contender.rs"]
-mod contender;
 
 #[test]
 fn shared_admission_and_exclusive_exclusion_in_both_orders() {

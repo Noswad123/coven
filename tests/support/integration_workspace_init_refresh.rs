@@ -890,7 +890,7 @@ fn init_lifecycle(w: &Path, env: &BTreeMap<String, String>) {
     for _ in 0..2 {
         let before = snapshot(w);
         let out = cli(
-            &vec![
+            &[
                 "state".into(),
                 "inspect".into(),
                 w.display().to_string(),
@@ -906,7 +906,7 @@ fn init_lifecycle(w: &Path, env: &BTreeMap<String, String>) {
         assert_eq!(report["authority"], "snapshot-v1");
         assert_eq!(snapshot(w), before);
         let out = cli(
-            &vec!["refresh".into(), w.display().to_string()],
+            &["refresh".into(), w.display().to_string()],
             w,
             env,
             0o022,
@@ -914,7 +914,7 @@ fn init_lifecycle(w: &Path, env: &BTreeMap<String, String>) {
         );
         assert!(out.status.success() && out.stderr.is_empty());
         let out = cli(
-            &vec![
+            &[
                 "task".into(),
                 "add".into(),
                 w.display().to_string(),
@@ -930,7 +930,7 @@ fn init_lifecycle(w: &Path, env: &BTreeMap<String, String>) {
     }
     let source = fs::read(w.join("state/tasks.json")).unwrap();
     let out = cli(
-        &vec![
+        &[
             "state".into(),
             "import-tasks".into(),
             w.display().to_string(),
@@ -948,7 +948,7 @@ fn init_lifecycle(w: &Path, env: &BTreeMap<String, String>) {
     let view = coven::ledger::read(w).unwrap().unwrap();
     let before = snapshot(w);
     let out = cli(
-        &vec![
+        &[
             "state".into(),
             "inspect".into(),
             w.display().to_string(),
@@ -1550,10 +1550,8 @@ fn valid_clock(value: &str) -> bool {
             return false;
         }
     }
-    if value.len() == 32 {
-        if bytes[19] != b'.' || !bytes[20..26].iter().all(u8::is_ascii_digit) {
-            return false;
-        }
+    if value.len() == 32 && (bytes[19] != b'.' || !bytes[20..26].iter().all(u8::is_ascii_digit)) {
+        return false;
     }
     let number = |a, b| value[a..b].parse::<i32>().unwrap_or(-1);
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };

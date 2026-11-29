@@ -591,7 +591,7 @@ fn handle_decoded(
     request: &Value,
     admission: Option<&std::sync::atomic::AtomicU64>,
 ) -> Result<Vec<u8>> {
-    let id = text(&request, "id")?;
+    let id = text(request, "id")?;
     require(
         id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
         "agent_invalid_schema",
@@ -599,11 +599,11 @@ fn handle_decoded(
     let result = (|| {
         require(
             request.as_object().is_some_and(|o| o.len() == 4)
-                && text(&request, "contract")? == CONTRACT,
+                && text(request, "contract")? == CONTRACT,
             "agent_contract_mismatch",
         )?;
         let params = request.get("params").ok_or(Error("agent_invalid_schema"))?;
-        match text(&request, "method")? {
+        match text(request, "method")? {
             "report" => {
                 invalidate_admission(admission);
                 store.report(params)

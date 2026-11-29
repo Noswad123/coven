@@ -1,6 +1,5 @@
 use super::*;
-#[path = "../presentation_test_fixture.rs"]
-mod frozen;
+use crate::presentation_test_fixture as frozen;
 use crate::{
     logs::{MAX_LINES, MAX_LOG, validate_log},
     values::{self, Profile},

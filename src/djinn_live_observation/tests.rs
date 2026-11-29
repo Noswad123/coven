@@ -1,7 +1,5 @@
 use super::*;
-#[path = "../group_live/tests/frozen.rs"]
-#[allow(dead_code)]
-mod frozen;
+use crate::live_observation_test_fixture as frozen;
 use serde_json::json;
 use std::{
     cell::Cell,

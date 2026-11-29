@@ -5,6 +5,8 @@ mod activation;
 mod confirmation;
 mod publication;
 mod repair;
+#[cfg(test)]
+mod source_layer;
 mod writer;
 use crate::{
     Error, Result, canonical,

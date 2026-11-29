@@ -1,7 +1,5 @@
 use super::*;
-#[path = "tests/frozen.rs"]
-#[allow(dead_code)]
-mod frozen;
+use crate::live_observation_test_fixture as frozen;
 use std::{
     cell::{Cell, RefCell},
     os::unix::fs::PermissionsExt,

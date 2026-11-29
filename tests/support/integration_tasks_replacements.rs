@@ -14,6 +14,7 @@
 //!   snapshots per round, same lock identity, release/exit/reap.
 //! - 131-142: stop/join observer and propagate failures; observations of both
 //!   kinds (hence nonzero total), final 06750, same lock identity, no staging.
+//!
 //! run additionally asserts exact totals: native=64, independent=65, excluded=16.
 //! Current independent writer uses libc::flock + filesystem rename, not native
 //! storage. P labels preserve historical wire bytes, not Python authorship.

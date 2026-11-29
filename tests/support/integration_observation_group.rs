@@ -12,7 +12,7 @@ use std::{
     os::fd::AsRawFd,
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
-        fs::{MetadataExt, PermissionsExt, symlink},
+        fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink},
         process::CommandExt,
     },
     path::{Component, Path, PathBuf},
@@ -463,27 +463,30 @@ impl OwnedChild {
             let leader_reaped = self.child.try_wait()?.is_some();
             // Normally descendants are reaped by their OS parent. The isolated
             // Linux probe adopts them, so reap any owned, adopted group members.
-            while leader_reaped {
-                if Instant::now() >= end {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!("fixture process group {group} reap timed out"),
-                    ));
-                }
-                let result = unsafe { libc::waitpid(-group, std::ptr::null_mut(), libc::WNOHANG) };
-                if result > 0 {
-                    continue;
-                }
-                if result < 0 {
-                    let error = io::Error::last_os_error();
-                    if error.kind() == io::ErrorKind::Interrupted {
+            if leader_reaped {
+                loop {
+                    if Instant::now() >= end {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("fixture process group {group} reap timed out"),
+                        ));
+                    }
+                    let result =
+                        unsafe { libc::waitpid(-group, std::ptr::null_mut(), libc::WNOHANG) };
+                    if result > 0 {
                         continue;
                     }
-                    if error.raw_os_error() != Some(libc::ECHILD) {
-                        return Err(error);
+                    if result < 0 {
+                        let error = io::Error::last_os_error();
+                        if error.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        if error.raw_os_error() != Some(libc::ECHILD) {
+                            return Err(error);
+                        }
                     }
+                    break;
                 }
-                break;
             }
             let exists = unsafe { libc::kill(-group, 0) };
             if leader_reaped && exists != 0 {
@@ -1425,7 +1428,7 @@ pub fn run(binary: &Path) {
         "private Rust peer exited"
     );
     let meta = fs::metadata(driver.socket()).unwrap();
-    assert_eq!(meta.mode() & libc::S_IFMT as u32, libc::S_IFSOCK as u32);
+    assert!(meta.file_type().is_socket());
     assert_eq!(meta.mode() & 0o777, 0o600);
     assert_eq!(meta.uid(), unsafe { libc::getuid() });
     assert!(corpus.endpoint.uid.is_some());

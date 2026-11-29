@@ -10,7 +10,7 @@ use std::{
         ffi::OsStrExt,
         fs::{PermissionsExt, symlink},
     },
-    path::{Component, Path, PathBuf},
+    path::{Component, Path},
     process::Command,
 };
 

@@ -141,8 +141,7 @@ fn confirm_with(
 }
 
 #[cfg(all(test, unix))]
-#[path = "source_layer.rs"]
-mod source_layer;
+use super::source_layer;
 
 #[cfg(all(test, unix))]
 mod tests {

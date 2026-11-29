@@ -12,7 +12,7 @@ use std::{
     io::{Read, Write},
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
-        fs::{MetadataExt, PermissionsExt, symlink},
+        fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink},
     },
     path::{Component, Path, PathBuf},
     process::Command,
@@ -357,7 +357,7 @@ fn snapshot(root: &Path) -> BTreeMap<Vec<u8>, Node> {
             identity.extend_from_slice(&hash.finalize());
             ("file", identity)
         } else {
-            assert_eq!(info.mode() & libc::S_IFMT as u32, libc::S_IFIFO as u32);
+            assert!(info.file_type().is_fifo());
             ("fifo", Vec::new())
         };
         let key = if path == root {
@@ -566,7 +566,7 @@ pub fn run(binary: &Path) {
         proof["inventory_sha256"].as_object().unwrap().len(),
         corpus.inventories.len()
     );
-    for (name, _) in &corpus.inventories {
+    for name in corpus.inventories.keys() {
         assert_eq!(sha(&compact(&raw_corpus["inventories"][name])), *name);
         assert_eq!(proof["inventory_sha256"][name].as_str().unwrap(), name);
     }

@@ -423,10 +423,10 @@ fn pending(expected: &Value) -> Vec<u8> {
     let template = parse_authority(text(&entry, "input").unwrap().as_bytes()).unwrap();
     let mut pending = text(&entry, "stdout").unwrap().to_owned();
     for key in ["action_id", "workspace_id", "epoch_id"] {
-        pending = pending.replace(text(&template, key).unwrap(), text(&expected, key).unwrap());
+        pending = pending.replace(text(&template, key).unwrap(), text(expected, key).unwrap());
     }
     let old_location = get(&template, "location").unwrap();
-    let new_location = get(&expected, "location").unwrap();
+    let new_location = get(expected, "location").unwrap();
     pending = pending.replace(
         &quoted(text(old_location, "root").unwrap()),
         &quoted(text(new_location, "root").unwrap()),

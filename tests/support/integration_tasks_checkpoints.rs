@@ -328,12 +328,14 @@ fn bind_locations(value: &mut Value, entries: &[Value], root: &Path, captured: &
                         && object["device"].is_u64()
                         && object["inode"].is_u64()
                 );
+                let device = object["device"].to_string();
+                let inode = object["inode"].to_string();
                 let entry = entries
                     .iter()
                     .find(|entry| {
                         entry["kind"] == "directory"
-                            && text(&entry["device"]) == object["device"].to_string()
-                            && text(&entry["inode"]) == object["inode"].to_string()
+                            && text(&entry["device"]) == device
+                            && text(&entry["inode"]) == inode
                     })
                     .unwrap();
                 let path = root.join(relative(decode(&entry["path"])));
@@ -675,7 +677,7 @@ pub fn run(binary: &Path, suite: &str) {
             0
         };
         if permission {
-            fs::set_permissions(&denied, fs::Permissions::from_mode(0)).unwrap();
+            fs::set_permissions(&denied, fs::Permissions::from_mode(0o0)).unwrap();
         }
         let denied_guard = permission.then(|| DeniedParent {
             path: denied.clone(),
