@@ -1521,6 +1521,8 @@ enum Observer {
     Probe {
         #[arg(long)]
         socket: String,
+        #[arg(long, value_parser = ["directory_inventory_v1"])]
+        require_profile: Option<String>,
     },
 }
 
@@ -1537,14 +1539,21 @@ fn run(cli: Cli) -> Result<TaskOutput> {
                     coven::observer::http::serve(config)?;
                     serde_json::json!({"stopped":true})
                 }
-                Observer::Probe { socket } => {
+                Observer::Probe {
+                    socket,
+                    require_profile,
+                } => {
                     use std::io::Read;
                     let mut input = Vec::new();
                     std::io::stdin().take(4097).read_to_end(&mut input)?;
                     if input.len() > 4096 {
                         return Err(coven::Error::invalid_cli_arguments());
                     }
-                    coven::observer::probe_response(&socket, &input)
+                    coven::observer::probe_response_required(
+                        &socket,
+                        &input,
+                        require_profile.as_deref(),
+                    )
                 }
             };
             return Ok(TaskOutput {

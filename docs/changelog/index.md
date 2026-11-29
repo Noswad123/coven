@@ -41,6 +41,9 @@
 
 ## Coven Web (newest first)
 
+- [2026-11-28 — Directory-scoped inventory privacy](2026-11-28-directory-inventory-privacy.md)
+  — opt-in SSH source minimization and stale-row eviction; synthetic validation, strict lint and native Mac limits recorded.
+
 Same-day order follows the original handoff's reverse chronology. Historical
 “current” statements describe their change-set only, not today's deployment.
 

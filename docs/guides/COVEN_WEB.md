@@ -18,7 +18,8 @@ Coven executable are not replaced as a prerequisite.
   blocked is not an authoritative pending approval. No invented native authority.
 - Endpoint-scoped opaque agent references. Pane/workspace locations are not identity.
 - A failed refresh visibly retains stale last-known cards; a successful empty
-  snapshot removes them. Reconnect/replacement invalidates output references.
+  snapshot removes them. Opt-in directory-privacy endpoints instead clear session
+  rows on failure/expiry. Reconnect/replacement invalidates output references.
 - Output is explicit and bounded, never prefetched, persisted, logged, rendered as
   HTML or interpreted as a terminal. No service-worker caching or analytics.
 - Terminal-only cards offer no prompts, approval emulation, keyboard input, focus, launch, stop, handoff,
@@ -37,6 +38,23 @@ fields, exact bound read routes, identity and authority. A card displays the man
 pane name, plain provider, then complete supported session title; names are not keys.
 Operator configuration belongs in the [deployment runbook](../operations/COVEN_WEB_DEPLOYMENT.md),
 not browser selectors.
+
+### Optional directory-scoped inventory privacy
+
+Compatible SSH endpoints can opt into `directory_inventory_v1` with one source-host
+home-relative sensitive root. Associated or unknown observations receive generic
+session labels without project paths or manual pane names; confirmed outside
+observations retain normal inventory metadata. Output is unavailable for the entire
+profiled endpoint, regardless of the global output switch. Stale/failing profiled
+rows and selected details are cleared rather than retained as ordinary stale cards.
+
+See the [profile contract](../architecture/DIRECTORY_INVENTORY_PRIVACY.md) for the
+configuration fragment, required helper negotiation and conservative path evidence.
+This is not a content/confidentiality classifier or a permission grant: native
+collection, exported fields, viewer access and credentials require appropriate
+approval. It does not enforce a home-LAN route, install anything, or enable remote
+native control. Matching source helper, gateway and browser builds are required;
+unsupported versions fail rather than silently removing privacy.
 
 ## Data Flow
 

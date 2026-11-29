@@ -139,6 +139,48 @@ async function browser(rows = [linked()], fleetEndpoints = endpoints(), metadata
   };
 }
 
+test('profiled failure, expiry, and disappearing references clear selected title metadata and output DOM', async () => {
+  for (const transition of ['failure', 'expiry', 'disappearance', 'downgrade']) {
+    const fleet = endpoints();
+    fleet[0].privacy = {profile: 'directory_inventory_v1', policy_id: 'a'.repeat(64), gateway_generation: 'b'.repeat(64)};
+    fleet[0].agents[0].privacy = {class: 'confirmed_outside', reason: 'outside'};
+    fleet[0].agents[0].provider_candidates = ['djinn'];
+    fleet[0].agents[0].title = 'PRIVATE_OUTSIDE_CANARY';
+    fleet[0].agents[0].project = '/PRIVATE_PATH_CANARY';
+    const b = await browser([], fleet);
+    try {
+      b.$('agent-grid').children[0].querySelector('.card-details').emit('click');
+      assert.equal(b.$('output-dialog').open, true);
+      assert.ok(b.$('detail-meta').textContent.includes('PRIVATE_OUTSIDE_CANARY'));
+      b.$('output-text').textContent = 'OLD_OUTPUT_CANARY';
+      if (transition === 'expiry') b.tick(15000);
+      if (transition === 'failure') await b.fleet(503);
+      if (transition === 'disappearance') { fleet[0].agents = []; await b.fleet(); }
+      if (transition === 'downgrade') { delete fleet[0].privacy; delete fleet[0].agents[0].privacy; await b.fleet(); }
+      assert.equal(b.$('output-dialog').open, false, transition);
+      for (const id of ['detail-title', 'detail-meta', 'detail-chat-status', 'output-text', 'output-status']) assert.equal(b.$(id).textContent, '', `${transition} ${id}`);
+      assert.ok(!b.$('agent-grid').textContent.includes('PRIVATE_OUTSIDE_CANARY'));
+      assert.equal(b.$('agent-grid').children.length, 1); // ordinary host retained
+    } finally { b.restore(); }
+  }
+});
+
+test('profile markers survive authentication clearing and reject a later unprofiled response', async () => {
+  const fleet = endpoints();
+  fleet[0].privacy = {profile: 'directory_inventory_v1', policy_id: 'a'.repeat(64), gateway_generation: 'b'.repeat(64)};
+  fleet[0].agents[0].privacy = {class: 'confirmed_outside', reason: 'outside'};
+  fleet[0].agents[0].provider_candidates = ['djinn'];
+  const b = await browser([], fleet);
+  try {
+    await b.fleet(403);
+    assert.equal(b.$('agent-grid').children.length, 0);
+    delete fleet[0].privacy; delete fleet[0].agents[0].privacy;
+    await b.fleet();
+    assert.equal(b.$('agent-grid').children.length, 0);
+    assert.ok(b.$('notice').textContent.includes('invalid'));
+  } finally { b.restore(); }
+});
+
 test('manual pane names stay literal in all headings; only the third session line loses legacy decoration', async () => {
   const fleet = endpoints();
   fleet[0].agents[0].pane_name = 'OC | <script>Manual pane</script>';

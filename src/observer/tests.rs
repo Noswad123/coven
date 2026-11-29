@@ -5,7 +5,7 @@ fn config() -> Config {
     serde_json::from_value(json!({"listen":"127.0.0.1:7341","public_origin":"https://host.example.ts.net",
         "allowed_logins":["owner@example.invalid"],"endpoints":[{"id":"one","label":"One","socket":"/tmp/fixture.sock"}]})).unwrap()
 }
-fn inventory(terminal: &str) -> Inventory {
+pub(super) fn inventory(terminal: &str) -> Inventory {
     Inventory {
         generation: "a".repeat(64),
         discovery_status: "unsupported".into(),
@@ -34,6 +34,152 @@ fn endpoint(id: &str) -> Arc<Endpoint> {
         busy: AtomicBool::new(false),
         refresh_due: AtomicBool::new(false),
     })
+}
+
+#[test]
+fn privacy_gateway_contract_eviction_reference_fences_and_no_output_calls() {
+    let policy = privacy::Policy {
+        profile: privacy::PROFILE.into(),
+        sensitive_root: "~/code/".into(),
+    };
+    let mut config = config().endpoints.remove(0);
+    config.privacy = Some(policy.clone());
+    config.ssh = Some(config::SshConfig {
+        target: "fixture.invalid".into(),
+        helper: "/fixture/coven".into(),
+    });
+    let endpoint = Arc::new(Endpoint {
+        config,
+        cache: Mutex::default(),
+        busy: AtomicBool::new(false),
+        refresh_due: AtomicBool::new(false),
+    });
+    let mut i = inventory(&"b".repeat(64));
+    i.agents[0].pane_id = "c".repeat(64);
+    i.agents[0].workspace_id = "d".repeat(64);
+    i.agents[0].tab_id = "e".repeat(64);
+    i.agents[0].title = "OUTSIDE_CANARY".into();
+    i.agents[0].project = Some("OUTSIDE_PATH".into());
+    let envelope = |i: &Inventory, class: &str, reason: &str| {
+        json!({"profile":privacy::PROFILE,"policy_id":policy.id().unwrap(),
+        "inventory":i,"privacy":[{"terminal_id":i.agents[0].terminal_id,"class":class,"reason":reason}]})
+    };
+    let transport = FixtureTransport {
+        reply: Mutex::new(Ok(envelope(&i, "confirmed_outside", "outside"))),
+        calls: Default::default(),
+    };
+    endpoint.refresh("epoch", &transport).unwrap();
+    let mut o = observer(vec![endpoint.clone()], Err(Error("must_not_call")));
+    let output_transport = Arc::new(FixtureTransport {
+        reply: Mutex::new(Err(Error("must_not_call"))),
+        calls: Default::default(),
+    });
+    o.transport = output_transport.clone();
+    let old = o.fleet()["endpoints"][0]["agents"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        !o.fleet()["endpoints"][0]["agents"][0]["output_available"]
+            .as_bool()
+            .unwrap()
+    );
+    assert_eq!(o.output(&old).unwrap_err().code(), "output_unsupported");
+    o.allow_output = false;
+    assert_eq!(o.output(&old).unwrap_err().code(), "output_disabled");
+    assert_eq!(output_transport.calls.load(Ordering::Relaxed), 0);
+    o.allow_output = true;
+    endpoint.refresh("epoch", &transport).unwrap();
+    assert_eq!(endpoint.cache.lock().unwrap().ids[0], old);
+    i.agents[0].title = format!("Session {}", &i.agents[0].terminal_id[..12]);
+    i.agents[0].project = None;
+    i.agents[0].activity = "unknown".into();
+    *transport.reply.lock().unwrap() = Ok(envelope(&i, "restricted_tree", "inside_root"));
+    endpoint.refresh("epoch", &transport).unwrap();
+    assert_ne!(endpoint.cache.lock().unwrap().ids[0], old);
+    assert!(!o.fleet().to_string().contains("OUTSIDE"));
+    assert_eq!(o.output(&old).unwrap_err().code(), "invalid_reference");
+    *transport.reply.lock().unwrap() = Ok(serde_json::to_value(&i).unwrap());
+    let calls = transport.calls.load(Ordering::Relaxed);
+    assert!(endpoint.refresh("epoch", &transport).is_err());
+    assert_eq!(transport.calls.load(Ordering::Relaxed), calls + 1); // no legacy retry
+    assert!(endpoint.cache.lock().unwrap().inventory.is_none());
+    assert!(endpoint.cache.lock().unwrap().privacy.is_empty());
+    assert!(endpoint.cache.lock().unwrap().ids.is_empty());
+    assert_eq!(output_transport.calls.load(Ordering::Relaxed), 0);
+    assert!(o.fleet()["endpoints"][0]["privacy"].is_object());
+    *transport.reply.lock().unwrap() = Ok(envelope(&i, "unknown", "missing_directory_evidence"));
+    endpoint.refresh("epoch", &transport).unwrap();
+    let id = endpoint.cache.lock().unwrap().ids[0].clone();
+    endpoint.cache.lock().unwrap().fresh = Some(Instant::now() - STALE);
+    assert_eq!(o.output(&id).unwrap_err().code(), "invalid_reference");
+    assert!(endpoint.cache.lock().unwrap().inventory.is_none());
+    endpoint.refresh("epoch", &transport).unwrap();
+    endpoint.cache.lock().unwrap().fresh = Some(Instant::now() - STALE);
+    assert!(
+        o.fleet()["endpoints"][0]["agents"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(endpoint.cache.lock().unwrap().ids.is_empty());
+    assert_eq!(
+        transport::NativeTransport
+            .call(
+                &endpoint.config,
+                &Request::Output {
+                    terminal_id: "anything".into()
+                },
+                Instant::now() + OPERATION
+            )
+            .unwrap_err()
+            .code(),
+        "output_unsupported"
+    );
+}
+
+#[test]
+fn privacy_config_and_required_wire_fail_closed_before_source_access() {
+    let sockets = crate::platform::observation_socket::SocketConstructionGuard::new(true);
+    let policy = json!({"profile":privacy::PROFILE,"sensitive_root":"~/code/"});
+    let mut value = serde_json::to_value(config()).unwrap();
+    value["endpoints"][0]["privacy"] = policy.clone();
+    assert!(
+        serde_json::from_value::<Config>(value.clone())
+            .unwrap()
+            .validate()
+            .is_err()
+    );
+    value["endpoints"][0]["ssh"] = json!({"target":"fixture.invalid","helper":"/fixture/coven"});
+    serde_json::from_value::<Config>(value.clone())
+        .unwrap()
+        .validate()
+        .unwrap();
+    value["endpoints"][0]["privacy"]["sensitive_root"] = "~/code/../else".into();
+    assert!(
+        serde_json::from_value::<Config>(value)
+            .unwrap()
+            .validate()
+            .is_err()
+    );
+    for input in [br#"{"operation":"inventory"}"#.as_slice(), br#"{"operation":"output","terminal_id":"t"}"#,
+        br#"{"operation":"profile_inventory","policy":{"profile":"future","sensitive_root":"~/code/"}}"#,
+        br#"{"operation":"profile_inventory","operation":"inventory"}"#,
+        br#"{"operation":"profile_inventory","policy":{"profile":"directory_inventory_v1","sensitive_root":"~/code/","extra":"CANARY"}}"#] {
+        assert!(probe_required("/unused", input, Some(privacy::PROFILE)).is_err());
+    }
+    let request = Request::ProfileInventory {
+        policy: serde_json::from_value(policy).unwrap(),
+    };
+    assert!(
+        transport::decode_helper(
+            &serde_json::to_vec(&json!({"result":inventory("t")})).unwrap(),
+            &request
+        )
+        .is_err()
+    );
+    assert!(transport::decode_helper(br#"{"result":{},"result":{}}"#, &request).is_err());
+    assert_eq!(sockets.count(), 0);
 }
 struct FixtureTransport {
     reply: Mutex<Result<Value>>,
@@ -488,6 +634,9 @@ fn due_inventory_has_priority_over_repeated_output_and_retries_within_lease() {
             let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.maximum.fetch_max(active, Ordering::SeqCst);
             let reply = match request {
+                Request::ProfileInventory { .. } => {
+                    panic!("unprofiled fixture received a profile request")
+                }
                 Request::Inventory {} => {
                     self.inventories.fetch_add(1, Ordering::SeqCst);
                     serde_json::to_value(inventory("t")).unwrap()
@@ -909,7 +1058,7 @@ mod unix {
         json!({"type":"session_snapshot","snapshot":{"protocol":18,"version":"test","panes":[a.clone()],"agents":[a]}})
     }
     struct Server {
-        _dir: tempfile::TempDir,
+        _dir: privacy::fixture::Fixture,
         path: String,
         worker: Option<JoinHandle<()>>,
     }
@@ -929,7 +1078,7 @@ mod unix {
             replies: Vec<(&'static str, Value, Duration)>,
             replace_on_process: bool,
         ) -> Self {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = privacy::fixture::Fixture::new();
             let path = dir.path().join("fixture.sock");
             let listener = UnixListener::bind(&path).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -1035,6 +1184,246 @@ mod unix {
         replies.extend(process_replies);
         replies.push(("session.snapshot", snapshot.clone()));
         replies
+    }
+
+    #[test]
+    fn privacy_source_pipeline_does_not_require_tmpdir_under_native_home() {
+        let invalid_tmpdir = format!(
+            "/coven-privacy-no-tmp-{}",
+            crate::platform::random_uuid_hex().unwrap()
+        );
+        assert!(!std::path::Path::new(&invalid_tmpdir).exists());
+        assert!(
+            !std::path::Path::new(&invalid_tmpdir).starts_with(privacy::native_home().unwrap())
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "observer::tests::unix::privacy_source_full_pipeline_preserves_outside_and_restricts_all_cohort_rows", "--test-threads=1"])
+            .env("TMPDIR", &invalid_tmpdir).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        assert!(!std::path::Path::new(&invalid_tmpdir).exists());
+    }
+
+    #[test]
+    fn privacy_source_full_pipeline_preserves_outside_and_restricts_all_cohort_rows() {
+        let dir = privacy::fixture::Fixture::new();
+        let root = dir.path().join("RESTRICTED_PATH_CANARY");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let policy = privacy::Policy {
+            profile: privacy::PROFILE.into(),
+            sensitive_root: dir.root_spec(&root),
+        };
+        let mut snap = discovery_snapshot(&[0, 1], 4);
+        for row in snap["snapshot"]["panes"].as_array_mut().unwrap() {
+            row["cwd"] = json!(outside);
+            row["label"] = "LABEL_CANARY".into();
+        }
+        snap["snapshot"]["panes"][0]["name"] = "OUTSIDE_CANARY".into();
+        snap["snapshot"]["panes"][1]["name"] = "TITLE_CANARY".into();
+        snap["snapshot"]["panes"][2]["name"] = "TITLE_CANARY".into();
+        snap["snapshot"]["panes"][3]["name"] = "PROCESS_OUTSIDE_TITLE".into();
+        snap["snapshot"]["agents"] =
+            json!([snap["snapshot"]["panes"][0], snap["snapshot"]["panes"][1]]);
+        snap["snapshot"]["agents"][1]["agent"] = "PROVIDER_CANARY".into();
+        let mut replies = discovery_replies(
+            &snap,
+            &[
+                vec!["codex"],
+                vec!["djinn", "unrecognized"],
+                vec!["claude"],
+                vec!["codex"],
+            ],
+        );
+        for (_, reply) in &mut replies {
+            if let Some(rows) = reply["process_info"]["foreground_processes"].as_array_mut() {
+                for row in rows {
+                    row["cwd"] = json!(outside);
+                }
+            }
+        }
+        replies[2].1["process_info"]["foreground_processes"][1]["cwd"] = json!(root);
+        replies[3].1["process_info"]["foreground_processes"][0]["cwd"] =
+            json!(format!("{}/lossy\u{fffd}", outside.display()));
+        let server = Server::new(replies, Duration::ZERO);
+        let input = serde_json::to_vec(&Request::ProfileInventory {
+            policy: policy.clone(),
+        })
+        .unwrap();
+        let result = probe_required(&server.path, &input, Some(privacy::PROFILE)).unwrap();
+        let wire = serde_json::to_vec(&json!({"result":result})).unwrap();
+        let decoded = transport::decode_helper(
+            &wire,
+            &Request::ProfileInventory {
+                policy: policy.clone(),
+            },
+        )
+        .unwrap();
+        let result = privacy::parse(decoded, &policy).unwrap();
+        assert_eq!(result.inventory.agents.len(), 4);
+        assert_eq!(
+            result
+                .privacy
+                .iter()
+                .map(|r| r.class.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "confirmed_outside",
+                "restricted_tree",
+                "unknown",
+                "confirmed_outside"
+            ]
+        );
+        assert_eq!(result.inventory.agents[0].title, "OUTSIDE_CANARY");
+        assert_eq!(
+            result.inventory.agents[0].project.as_deref(),
+            outside.to_str()
+        );
+        assert_eq!(result.inventory.agents[2].provider_candidates, ["claude"]);
+        let process_only = &result.inventory.agents[3];
+        assert_eq!(process_only.evidence, "coven_process_discovery");
+        assert_eq!(process_only.title, "PROCESS_OUTSIDE_TITLE");
+        assert_eq!(process_only.project.as_deref(), outside.to_str());
+        assert_eq!(process_only.pane_name.as_deref(), Some("LABEL_CANARY"));
+        assert_eq!(process_only.provider.as_deref(), Some("codex"));
+        assert_eq!(process_only.provider_candidates, ["codex"]);
+        assert_eq!(process_only.activity, "unknown");
+        let stdout = String::from_utf8(wire).unwrap();
+        for forbidden in [
+            "TITLE_CANARY",
+            "PROVIDER_CANARY",
+            "RESTRICTED_PATH_CANARY",
+            "PRIVATE_ARGUMENT",
+            "PRIVATE_NAME",
+            "lossy",
+        ] {
+            assert!(!stdout.contains(forbidden), "{forbidden}");
+        }
+        // A changed second bracket cannot be concealed by snapshot-card precedence.
+        let mut replies = discovery_replies(
+            &snap,
+            &[vec!["codex"], vec!["djinn"], vec!["claude"], vec!["codex"]],
+        );
+        for (_, reply) in &mut replies {
+            if let Some(rows) = reply["process_info"]["foreground_processes"].as_array_mut() {
+                for row in rows {
+                    row["cwd"] = json!(outside);
+                }
+            }
+        }
+        replies.last_mut().unwrap().1["snapshot"]["panes"][0]["cwd"] = json!(root);
+        let server = Server::new(replies, Duration::ZERO);
+        let result = privacy::parse(
+            probe_required(&server.path, &input, Some(privacy::PROFILE)).unwrap(),
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(result.privacy[0].class, "restricted_tree");
+        assert_ne!(result.inventory.agents[0].title, "OUTSIDE_CANARY");
+    }
+
+    #[test]
+    fn privacy_source_process_failures_and_mapping_drift_export_no_partial_inventory() {
+        let fixture = privacy::fixture::Fixture::new();
+        let root = fixture.path().join("ROOT_CANARY");
+        let outside = fixture.path().join("OUTSIDE_PATH_CANARY");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let input = serde_json::to_vec(&Request::ProfileInventory {
+            policy: privacy::Policy {
+                profile: privacy::PROFILE.into(),
+                sensitive_root: fixture.root_spec(&root),
+            },
+        })
+        .unwrap();
+        let mut snapshot = discovery_snapshot(&[], 2);
+        for pane in snapshot["snapshot"]["panes"].as_array_mut().unwrap() {
+            pane["cwd"] = json!(outside);
+            pane["name"] = "TITLE_CANARY".into();
+            pane["label"] = "LABEL_CANARY".into();
+            pane["agent"] = "PROVIDER_CANARY".into();
+        }
+        snapshot["snapshot"]["agents"] = json!([snapshot["snapshot"]["panes"][0]]);
+        for (case, expected) in [
+            ("read", "process_discovery_unavailable"),
+            ("schema", "schema_error"),
+            ("mapping", "terminal_replaced"),
+        ] {
+            let mut replies = discovery_replies(&snapshot, &[vec!["codex"], vec!["claude"]]);
+            for (_, reply) in &mut replies {
+                if let Some(rows) = reply["process_info"]["foreground_processes"].as_array_mut() {
+                    for row in rows {
+                        row["cwd"] = json!(outside);
+                    }
+                }
+            }
+            match case {
+                "read" => {
+                    replies[2].1 = Value::Null;
+                    replies.truncate(3);
+                }
+                "schema" => {
+                    replies[2].1["process_info"]["foreground_processes"][0]["pid"] =
+                        "PID_CANARY".into();
+                    replies.truncate(3);
+                }
+                _ => {
+                    replies.last_mut().unwrap().1["snapshot"]["panes"][1]["terminal_id"] =
+                        "MAPPING_CANARY".into()
+                }
+            }
+            let server = Server::new(replies, Duration::ZERO);
+            let response = probe_response_required(&server.path, &input, Some(privacy::PROFILE));
+            assert_eq!(response, json!({"error":{"code":expected}}), "{case}");
+            let stdout = serde_json::to_string(&response).unwrap();
+            for forbidden in [
+                "CANARY",
+                "PRIVATE",
+                "codex",
+                "claude",
+                "inventory",
+                "result",
+            ] {
+                assert!(!stdout.contains(forbidden), "{case}: {forbidden}");
+            }
+        }
+    }
+
+    #[test]
+    fn privacy_unsupported_acquisition_still_projects_both_snapshot_brackets() {
+        let mut snap = snapshot("RAW_CANARY", "working");
+        snap["snapshot"]["agents"][0]["cwd"] = json!({"invalid":"DIRECTORY_CANARY"});
+        let server = Server::new(
+            vec![
+                ("session.snapshot", snap.clone()),
+                ("session.snapshot", snap),
+            ],
+            Duration::ZERO,
+        );
+        let input = br#"{"operation":"profile_inventory","policy":{"profile":"directory_inventory_v1","sensitive_root":"~/code/"}}"#;
+        let result = probe_required(&server.path, input, Some(privacy::PROFILE)).unwrap();
+        assert_eq!(result["inventory"]["agents"].as_array().unwrap().len(), 1);
+        assert_eq!(result["privacy"][0]["class"], "unknown");
+        assert!(!result.to_string().contains("CANARY"));
+        let before = snapshot("t", "working");
+        let mut after = before.clone();
+        after["snapshot"]["version"] = "changed".into();
+        let server = Server::new(
+            vec![("session.snapshot", before), ("session.snapshot", after)],
+            Duration::ZERO,
+        );
+        assert_eq!(
+            probe_required(&server.path, input, Some(privacy::PROFILE))
+                .unwrap_err()
+                .code(),
+            "terminal_replaced"
+        );
     }
 
     #[test]
@@ -1434,6 +1823,7 @@ mod unix {
                     expected_terminal: None,
                     scan_id: "",
                     allow_unsupported: true,
+                    retain_directory_evidence: false,
                     pane_limit,
                 },
                 Instant::now() + Duration::from_secs(5),

@@ -114,6 +114,7 @@ impl Kit {
                 label: "Kit".into(),
                 socket: self.socket.clone(),
                 ssh: None,
+                privacy: None,
             })
             .collect();
         let endpoint = crate::observation_socket::select(&self.socket).unwrap();

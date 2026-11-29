@@ -11,6 +11,7 @@ mod local_event_scheduler;
 mod local_events;
 mod metadata;
 mod model;
+mod privacy;
 pub(super) mod push;
 mod source;
 mod transport;
@@ -46,6 +47,9 @@ struct Cache {
     last_attempt: Option<u64>,
     observed: Option<u64>,
     error: Option<&'static str>,
+    privacy: Vec<privacy::Record>,
+    policy_id: Option<String>,
+    profile_epoch: Option<String>,
 }
 
 struct Endpoint {
@@ -62,6 +66,14 @@ impl Drop for Busy<'_> {
     }
 }
 impl Endpoint {
+    fn expire(&self, cache: &mut Cache) {
+        if self.config.privacy.is_some() && !cache.fresh.is_some_and(|at| at.elapsed() < STALE) {
+            cache.inventory = None;
+            cache.privacy.clear();
+            cache.ids.clear();
+            cache.fresh = None;
+        }
+    }
     fn acquire(&self) -> Result<Busy<'_>> {
         self.busy
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -72,6 +84,7 @@ impl Endpoint {
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         let meaningful = cache.fresh.is_some() || cache.error != Some(source::safe_code(code));
         cache.fresh = None;
+        self.expire(&mut cache);
         cache.generation = cache.generation.wrapping_add(1);
         cache.error = Some(source::safe_code(code));
         cache.last_attempt = Some(now_ms());
@@ -104,9 +117,19 @@ impl Endpoint {
             .unwrap_or_else(|p| p.into_inner())
             .last_attempt = Some(now_ms());
         let deadline = Instant::now() + OPERATION;
+        let request = match &self.config.privacy {
+            Some(policy) => Request::ProfileInventory {
+                policy: policy.clone(),
+            },
+            None => Request::Inventory {},
+        };
         let reply = transport
-            .call(&self.config, &Request::Inventory {}, deadline)
-            .and_then(parse_inventory)
+            .call(&self.config, &request, deadline)
+            .and_then(|value| match &self.config.privacy {
+                Some(policy) => privacy::parse(value, policy)
+                    .map(|p| (p.inventory, p.privacy, Some(p.policy_id))),
+                None => parse_inventory(value).map(|i| (i, Vec::new(), None)),
+            })
             .and_then(|inventory| {
                 if Instant::now() >= deadline {
                     Err(Error("timeout"))
@@ -115,8 +138,8 @@ impl Endpoint {
                 }
             });
         let result = match reply {
-            Ok(inventory) => {
-                self.accept(epoch, inventory);
+            Ok((inventory, privacy, policy_id)) => {
+                self.accept_projected(epoch, inventory, privacy, policy_id);
                 Ok(())
             }
             Err(error) => {
@@ -136,8 +159,19 @@ impl Endpoint {
         }
         INTERVAL * (1 << *failures)
     }
+    #[cfg(test)]
     fn accept(&self, epoch: &str, inventory: Inventory) {
+        self.accept_projected(epoch, inventory, Vec::new(), None);
+    }
+    fn accept_projected(
+        &self,
+        epoch: &str,
+        inventory: Inventory,
+        privacy: Vec<privacy::Record>,
+        policy_id: Option<String>,
+    ) {
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        self.expire(&mut cache);
         // Inventory is bounded by parse_inventory and contains no observation timestamps.
         let meaningful = !cache.fresh.is_some_and(|at| at.elapsed() < STALE)
             || cache.error.is_some()
@@ -148,6 +182,7 @@ impl Endpoint {
                     || old.unclassified_panes != inventory.unclassified_panes
             });
         let continuous = cache.fresh.is_some_and(|at| at.elapsed() < STALE)
+            && cache.policy_id == policy_id
             && cache
                 .inventory
                 .as_ref()
@@ -160,6 +195,15 @@ impl Endpoint {
                 .iter()
                 .flat_map(|old| &old.agents)
                 .zip(&cache.ids)
+                .filter(|(agent, _)| {
+                    policy_id.is_none()
+                        || cache
+                            .privacy
+                            .iter()
+                            .find(|r| r.terminal_id == agent.terminal_id)
+                            .zip(privacy.iter().find(|r| r.terminal_id == agent.terminal_id))
+                            .is_some_and(|(old, new)| old.class == new.class)
+                })
                 .map(|(agent, id)| (agent.terminal_id.clone(), id.clone()))
                 .collect()
         } else {
@@ -183,6 +227,11 @@ impl Endpoint {
             })
             .collect();
         cache.inventory = Some(inventory);
+        cache.privacy = privacy;
+        cache.policy_id = policy_id;
+        if self.config.privacy.is_some() {
+            cache.profile_epoch = Some(digest(&["coven.privacy.gateway", epoch]));
+        }
         cache.fresh = Some(Instant::now());
         let now = now_ms();
         cache.last_attempt = Some(now);
@@ -352,19 +401,29 @@ impl Observer {
 
     pub fn fleet(&self) -> Value {
         let endpoints: Vec<Value> = self.endpoints.iter().map(|endpoint| {
-            let cache = endpoint.cache.lock().unwrap_or_else(|p| p.into_inner());
+            let mut cache = endpoint.cache.lock().unwrap_or_else(|p| p.into_inner());
+            endpoint.expire(&mut cache);
             let fresh = cache.fresh.is_some_and(|at| at.elapsed() < STALE);
-            let agents: Vec<Value> = cache.inventory.iter().flat_map(|i| &i.agents).zip(&cache.ids).map(|(agent,id)| json!({
+            let agents: Vec<Value> = cache.inventory.iter().flat_map(|i| &i.agents).zip(&cache.ids).map(|(agent,id)| { let mut row = json!({
                 "id":id,"title":agent.title,"pane_name":agent.pane_name,"provider":agent.provider.as_deref().unwrap_or(""),"project":agent.project.as_deref().unwrap_or(""),
                 "activity":agent.activity,"evidence":agent.evidence,"provider_candidates":agent.provider_candidates,"observed_at_ms":cache.observed.unwrap_or(0),
-                "output_available":self.allow_output && fresh && agent.evidence == "kitsune_snapshot"
-            })).collect();
-            json!({"id":endpoint.config.id,"label":endpoint.config.label,
+                "output_available":endpoint.config.privacy.is_none() && self.allow_output && fresh && agent.evidence == "kitsune_snapshot"
+            });
+                if let Some(record) = cache.privacy.iter().find(|r| r.terminal_id == agent.terminal_id) {
+                    row["privacy"] = json!({"class":record.class,"reason":record.reason});
+                }
+                row
+            }).collect();
+            let mut dto = json!({"id":endpoint.config.id,"label":endpoint.config.label,
                 "connection":if cache.error == Some("unsupported_protocol") {"unsupported"} else if fresh {"reachable"} else {"unavailable"},
                 "last_attempt_at_ms":cache.last_attempt.unwrap_or(0),"observed_at_ms":cache.observed,
                 "discovery_status":if fresh {cache.inventory.as_ref().map(|i| i.discovery_status.as_str()).unwrap_or("unavailable")} else {"unavailable"},
                 "unclassified_panes":cache.inventory.as_ref().map(|i| i.unclassified_panes),
-                "error":cache.error.or(if fresh {None} else {Some("upstream_unavailable")}),"agents":agents})
+                "error":cache.error.or(if fresh {None} else {Some("upstream_unavailable")}),"agents":agents});
+            if let Some(policy) = &endpoint.config.privacy {
+                dto["privacy"] = json!({"profile":privacy::PROFILE,"policy_id":policy.id().ok(),"gateway_generation":cache.profile_epoch});
+            }
+            dto
         }).collect();
         json!({"contract":CONTRACT,"generated_at_ms":now_ms(),"refresh_interval_ms":3000,"stale_after_ms":15000,"endpoints":endpoints})
     }
@@ -373,19 +432,24 @@ impl Observer {
         if !valid_id(id) {
             return Err(Error("invalid_reference"));
         }
+        for endpoint in &self.endpoints {
+            let mut cache = endpoint.cache.lock().unwrap_or_else(|p| p.into_inner());
+            endpoint.expire(&mut cache);
+        }
         if !self.allow_output {
             return Err(Error("output_disabled"));
         }
         for endpoint in &self.endpoints {
-            let found = endpoint
-                .cache
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .ids
-                .iter()
-                .any(|known| known == id);
+            let found = {
+                let mut cache = endpoint.cache.lock().unwrap_or_else(|p| p.into_inner());
+                endpoint.expire(&mut cache);
+                cache.ids.iter().any(|known| known == id)
+            };
             if !found {
                 continue;
+            }
+            if endpoint.config.privacy.is_some() {
+                return Err(Error("output_unsupported"));
             }
             if endpoint.refresh_due.load(Ordering::Acquire) {
                 return Err(Error("endpoint_busy"));
@@ -475,11 +539,29 @@ impl Drop for Observer {
 }
 
 pub fn probe(socket: &str, input: &[u8]) -> Result<Value> {
+    probe_required(socket, input, None)
+}
+
+fn probe_required(socket: &str, input: &[u8], required: Option<&str>) -> Result<Value> {
     if input.len() > 4096 {
         return Err(Error("request_limit"));
     }
+    let value =
+        crate::observation_wire::decode(input).map_err(|_| Error("invalid_probe_request"))?;
+    // The flag is a fixed service boundary: refuse any non-profile operation
+    // before validating a socket path or acquiring source data.
+    if required.is_some()
+        && (required != Some(privacy::PROFILE) || value["operation"] != "profile_inventory")
+    {
+        return Err(Error("output_unsupported"));
+    }
     let request: Request =
-        serde_json::from_slice(input).map_err(|_| Error("invalid_probe_request"))?;
+        serde_json::from_value(value).map_err(|_| Error("invalid_probe_request"))?;
+    if let Request::ProfileInventory { policy } = &request {
+        policy
+            .normalized()
+            .map_err(|_| Error("invalid_probe_request"))?;
+    }
     source::execute(socket, &request, Instant::now() + OPERATION)
 }
 
@@ -487,7 +569,11 @@ pub fn probe(socket: &str, input: &[u8]) -> Result<Value> {
 /// successfully even for structured errors; transport failures remain nonzero.
 /// Neither diagnostics nor arbitrary upstream error strings are forwarded.
 pub fn probe_response(socket: &str, input: &[u8]) -> Value {
-    match probe(socket, input) {
+    probe_response_required(socket, input, None)
+}
+
+pub fn probe_response_required(socket: &str, input: &[u8], required: Option<&str>) -> Value {
+    match probe_required(socket, input, required) {
         Ok(result) => json!({"result":result}),
         Err(error) => {
             json!({"error":{"code":transport::probe_code(error.code()).unwrap_or("upstream_unavailable")}})

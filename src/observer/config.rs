@@ -62,6 +62,8 @@ pub struct EndpointConfig {
     pub socket: String,
     #[serde(default)]
     pub ssh: Option<SshConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy: Option<super::privacy::Policy>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -224,6 +226,12 @@ impl Config {
         }
         ids.clear();
         for endpoint in &self.endpoints {
+            if let Some(policy) = &endpoint.privacy {
+                policy.normalized()?;
+                if endpoint.ssh.is_none() {
+                    return Err(Error("invalid_privacy_config"));
+                }
+            }
             if !token(&endpoint.id) || !ids.insert(&endpoint.id) {
                 return Err(Error("invalid_endpoint_id"));
             }

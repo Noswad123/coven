@@ -61,7 +61,16 @@ pub(super) fn decode_helper(payload: &[u8], request: &Request) -> Result<Value> 
     if payload.len() > HELPER_LIMIT {
         return Err(Error("response_limit"));
     }
+    // Validate duplicates and lexical depth before serde's closed-schema decode.
+    if !matches!(request, Request::Output { .. }) {
+        crate::observation_wire::decode_native(payload).map_err(|_| Error("schema_error"))?;
+    }
     match request {
+        Request::ProfileInventory { policy } => {
+            let value = decode::<super::privacy::ProfileInventory>(payload)?;
+            super::privacy::parse(value.clone(), policy)?;
+            Ok(value)
+        }
         Request::Inventory {} => {
             let value = decode::<super::model::Inventory>(payload)?;
             serde_json::to_value(super::parse_inventory(value)?).map_err(|_| Error("schema_error"))
@@ -88,6 +97,9 @@ impl Transport for NativeTransport {
         request: &Request,
         deadline: Instant,
     ) -> Result<Value> {
+        if endpoint.privacy.is_some() && matches!(request, Request::Output { .. }) {
+            return Err(Error("output_unsupported"));
+        }
         if endpoint.ssh.is_none() {
             return source::execute(&endpoint.socket, request, deadline);
         }
@@ -152,6 +164,9 @@ fn remote(endpoint: &EndpointConfig, request: &Request, deadline: Instant) -> Re
         "--socket",
         &endpoint.socket,
     ]);
+    if endpoint.privacy.is_some() {
+        command.args(["--require-profile", super::privacy::PROFILE]);
+    }
     let out = run_helper(&mut command, &input, deadline)?;
     // Closed envelopes preserve only whitelisted structured helper failures.
     decode_helper(&out, request)

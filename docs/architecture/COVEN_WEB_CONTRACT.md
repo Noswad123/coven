@@ -29,6 +29,10 @@ Exact provenance and unchanged-renewal semantics are in
 ### Public JSON contract
 
 All routes are authenticated, same-origin and `Cache-Control: no-store`.
+The opt-in [directory inventory privacy profile](DIRECTORY_INVENTORY_PRIVACY.md)
+adds endpoint/agent `privacy` fields, source minimization and failure/expiry row
+eviction for configured SSH endpoints. Normal metadata and stale-card behavior
+below describe unprofiled endpoints unless explicitly noted.
 
 `GET /api/v1/fleet`:
 
@@ -117,7 +121,9 @@ not an agent count; null means unavailable. Even a completed process scan cannot
 establish complete acquisition or prove no other agents exist. Unsupported
 capabilities preserve supported metadata with an incomplete-coverage warning.
 Malformed descriptors, process failures, mapping drift and deadlines fail refresh
-and preserve stale last-known observations instead of publishing fresh emptiness.
+instead of publishing fresh emptiness. Unprofiled endpoints retain stale last-known
+observations; profiled endpoints evict session rows while retaining health and
+last-observed information.
 
 `GET /api/v1/agents/<id>/output`:
 

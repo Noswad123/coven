@@ -113,6 +113,8 @@ Current contracts take precedence over historical migration summaries.
 
 - [Coven Web contract](COVEN_WEB_CONTRACT.md): browser/API schemas, authentication,
   exact session binding and bounded resource/lifecycle rules.
+- [Directory inventory privacy](DIRECTORY_INVENTORY_PRIVACY.md): opt-in SSH source
+  minimization, conservative directory evidence, output refusal and profiled eviction.
 - [Foreground events and metadata](COVEN_WEB_EVENTS.md): content-free SSE,
   shared paired cache, freshness leases and browser resynchronization/fallback.
 - [Local inventory event hints](COVEN_WEB_LOCAL_EVENTS.md): fixed local subscription,

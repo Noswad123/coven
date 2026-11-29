@@ -8,6 +8,14 @@ const record = value => value !== null && typeof value === 'object' && !Array.is
 const string = value => typeof value === 'string';
 const safePaneName = value => string(value) && new TextEncoder().encode(value).length <= 160
   && !/[\p{Cc}\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069\ud800-\udfff]/u.test(value);
+const privacyPair = row => record(row) && Object.keys(row).length === 2 && (
+  row.class === 'confirmed_outside' && row.reason === 'outside'
+  || row.class === 'restricted_tree' && row.reason === 'inside_root'
+  || row.class === 'unknown' && ['policy_root_unavailable', 'observation_changed', 'limit',
+    'invalid_directory_evidence', 'filesystem_indirection', 'conflicting_directories',
+    'missing_directory_evidence', 'mixed_ancestor'].includes(row.reason));
+const PROVIDER_FAMILIES = new Set(['pi', 'claude', 'codex', 'gemini', 'cursor', 'devin', 'agy', 'cline', 'omp',
+  'mastracode', 'opencode', 'copilot', 'kimi', 'kiro', 'droid', 'amp', 'grok', 'hermes', 'kilo', 'qodercli', 'maki', 'djinn']);
 
 export function validateFleet(value) {
   if (!record(value) || value.contract !== CONTRACT || !timestamp(value.generated_at_ms)
@@ -25,6 +33,10 @@ export function validateFleet(value) {
       || !(endpoint.unclassified_panes === undefined || endpoint.unclassified_panes === null || timestamp(endpoint.unclassified_panes))
       || !Array.isArray(endpoint.agents) || endpoint.agents.length > 128) throw new Error('invalid_snapshot');
     endpoints.add(endpoint.id);
+    if (endpoint.privacy !== undefined && (!record(endpoint.privacy)
+      || Object.keys(endpoint.privacy).length !== 3 || endpoint.privacy.profile !== 'directory_inventory_v1'
+      || !AGENT_ID.test(endpoint.privacy.policy_id)
+      || !(endpoint.privacy.gateway_generation === null || AGENT_ID.test(endpoint.privacy.gateway_generation)))) throw new Error('invalid_snapshot');
     for (const agent of endpoint.agents) {
       if (!record(agent) || !string(agent.id) || !AGENT_ID.test(agent.id) || agents.has(agent.id)
         || !string(agent.title) || new TextEncoder().encode(agent.title).length > 4096
@@ -39,26 +51,73 @@ export function validateFleet(value) {
           || agent.provider_candidates === undefined || endpoint.discovery_status === undefined
           || endpoint.unclassified_panes === undefined)) throw new Error('invalid_snapshot');
       agents.add(agent.id);
+      if (endpoint.privacy && (!privacyPair(agent.privacy) || agent.output_available
+        || !Array.isArray(agent.provider_candidates)
+        || (agent.privacy.class !== 'confirmed_outside' && (agent.project !== '' || agent.pane_name != null
+          || agent.activity !== 'unknown' || !/^Session [a-f0-9]{12}$/.test(agent.title)
+          || agent.provider !== '' && !PROVIDER_FAMILIES.has(agent.provider)
+          || agent.provider_candidates.some(family => !PROVIDER_FAMILIES.has(family)))))) throw new Error('invalid_snapshot');
+      if (!endpoint.privacy && agent.privacy !== undefined) throw new Error('invalid_snapshot');
     }
   }
   return value;
 }
 
-export function initialState() { return { snapshot: null, failed: false, error: null }; }
+export function initialState() { return { snapshot: null, failed: false, error: null, revision: 0, profiles: Object.create(null) }; }
 
-export function receiveFleet(state, value, now = Date.now()) {
+export function receiveFleet(state, value, now = Date.now(), ticket = state.revision) {
+  if (ticket !== state.revision) return state;
   try {
     const snapshot = validateFleet(value);
     // A delayed or implausibly future snapshot must not renew a reference's lease.
     if (snapshot.generated_at_ms > now + 5000
       || (state.snapshot && snapshot.generated_at_ms < state.snapshot.generated_at_ms)) throw new Error('invalid_snapshot');
-    return { snapshot, failed: false, error: null };
+    const profiles = Object.assign(Object.create(null), state.profiles);
+    const retired = Object.assign(Object.create(null), state.retired);
+    for (const [id, marker] of Object.entries(profiles)) {
+      const endpoint = snapshot.endpoints.find(endpoint => endpoint.id === id);
+      if (!endpoint?.privacy || endpoint.privacy.profile !== marker.profile
+        || endpoint.privacy.policy_id !== marker.policy_id) throw new Error('invalid_snapshot');
+      const generation = endpoint.privacy.gateway_generation;
+      if (marker.gateway_generation && generation !== marker.gateway_generation) {
+        if (!generation || (retired[id] ?? []).includes(generation)) throw new Error('invalid_snapshot');
+        retired[id] = [...(retired[id] ?? []), marker.gateway_generation];
+        // A view with excessive gateway restarts must be reloaded, not forget fences.
+        if (retired[id].length > 64) throw new Error('invalid_snapshot');
+      }
+    }
+    for (const endpoint of snapshot.endpoints) if (endpoint.privacy) profiles[endpoint.id] = {...endpoint.privacy};
+    return expireFleet({ snapshot, failed: false, error: null, profiles, retired, revision: state.revision + 1 }, now);
   } catch {
     return failFleet(state, 'invalid_snapshot');
   }
 }
 
-export function failFleet(state, error = 'network') { return { ...state, failed: true, error }; }
+export function failFleet(state, error = 'network') {
+  const profiled = endpoint => endpoint.privacy || state.profiles?.[endpoint.id];
+  const hasProfile = state.snapshot?.endpoints.some(profiled);
+  return {...state, revision: state.revision + 1, failed: true, error,
+    snapshot: hasProfile ? {...state.snapshot, endpoints: state.snapshot.endpoints.map(endpoint => profiled(endpoint)
+      ? {...endpoint, privacy: profiled(endpoint), agents: []} : endpoint)} : state.snapshot};
+}
+
+export function expireFleet(state, now = Date.now()) {
+  let changed = false;
+  const endpoints = state.snapshot?.endpoints.map(endpoint => {
+    if (!endpoint.privacy) return endpoint;
+    const agents = endpoint.agents.filter(agent => isFresh(state, endpoint, agent, now));
+    if (agents.length === endpoint.agents.length) return endpoint;
+    changed = true;
+    return {...endpoint, agents};
+  });
+  return changed ? {...state, revision: state.revision + 1, snapshot: {...state.snapshot, endpoints}} : state;
+}
+
+export function invalidateProfiled(state) {
+  if (!state.snapshot?.endpoints.some(endpoint => endpoint.privacy)) return state;
+  return {...state, revision: state.revision + 1, snapshot: {...state.snapshot,
+    endpoints: state.snapshot.endpoints.map(endpoint => endpoint.privacy ? {...endpoint, agents: []} : endpoint)}};
+}
 
 export function isFresh(state, endpoint, agent, now) {
   if (!state.snapshot || state.failed || endpoint.connection !== 'reachable') return false;
@@ -213,7 +272,7 @@ export function projectSessions(state, targets, host = '', team = '', now = Date
   }
   const cards = fleet.map(card => {
     const candidates = links.get(card.key) ?? [];
-    const verified = card.fresh && candidates.length === 1 && candidates[0].association_status === 'verified' ? candidates[0] : null;
+    const verified = !card.endpoint.privacy && card.fresh && candidates.length === 1 && candidates[0].association_status === 'verified' ? candidates[0] : null;
     const reason = !card.fresh ? 'Fleet observation is stale or unavailable.'
       : candidates.length > 1 || candidates.some(target => target.association_status === 'ambiguous') ? 'Multiple conversations claim this terminal.'
       : 'No verified conversation link. Native provenance may be missing or unsupported.';
@@ -415,6 +474,12 @@ function bootstrap() {
     $('truncation').hidden = true;
     $('copy-output').disabled = true;
     setText($('copy-status'), '');
+  }
+
+  function clearDetail() {
+    clearOutput();
+    selectedKey = null;
+    for (const id of ['detail-title', 'detail-meta', 'detail-chat-status', 'output-status']) setText($(id), '');
   }
 
   function unavailableReason(card) {
@@ -679,13 +744,12 @@ function bootstrap() {
     renderAlerts('Background state unverified after access loss.');
     authRevision++;
     fleetRequest?.abort();
-    clearOutput();
-    selectedKey = null;
+    clearDetail();
     dialog.close();
     setText($('detail-title'), 'Agent output');
     setText($('detail-meta'), '');
     invalidateConversations(errorMessage('auth'));
-    state = failFleet(initialState(), 'auth');
+    state = failFleet({...state, snapshot: null}, 'auth');
     host = '';
     syncHosts();
     render();
@@ -1251,6 +1315,11 @@ function bootstrap() {
 
   function render() {
     const now = Date.now();
+    state = expireFleet(state, now);
+    if (selectedKey && !selectedCard()) {
+      clearDetail();
+      if (dialog.open) dialog.close();
+    }
     const team = $('conversation-team').value;
     const view = projectFleet(state, host, now);
     const cards = sessions(host, team);
@@ -1367,13 +1436,14 @@ function bootstrap() {
     fleetRequest = controller;
     const timeout = setTimeout(() => controller.abort(), 10000);
     render();
+    const fleetRevision = state.revision;
     try {
       const value = await fetchJSON('/api/v1/fleet', controller.signal, revision);
       if (controller.signal.aborted || revision !== transportRevision) return;
-      state = receiveFleet(state, value);
+      state = receiveFleet(state, value, Date.now(), fleetRevision);
       syncHosts();
     } catch (error) {
-      if (!controller.signal.aborted && revision === transportRevision) {
+      if (!controller.signal.aborted && revision === transportRevision && fleetRevision === state.revision) {
         state = failFleet(state, error.message === 'auth' ? 'auth' : 'network');
       }
     } finally {
@@ -1395,6 +1465,7 @@ function bootstrap() {
 
   function markDirty(...kinds) {
     if (destroyed || suspended || document.hidden) return;
+    if (!kinds.length || kinds.includes('fleet')) { state = invalidateProfiled(state); render(); }
     for (const kind of kinds.length ? kinds : Object.keys(dirty)) dirty[kind] = true;
     clearTimeout(pollTimer);
     if (!draining) void drain();
@@ -1455,11 +1526,11 @@ function bootstrap() {
   $('host-filter').addEventListener('change', event => { host = event.target.value; closeConversation(); conversationDialog.close(); render(); });
   $('refresh').addEventListener('click', () => { connect(); markDirty(); });
   $('read-output').addEventListener('click', () => void readOutput());
-  $('close-detail').addEventListener('click', () => { clearOutput(); selectedKey = null; dialog.close(); });
+  $('close-detail').addEventListener('click', () => { clearDetail(); dialog.close(); });
   // Escape fires cancel before close; invalidate immediately, not on a later task.
-  dialog.addEventListener('cancel', () => { clearOutput(); selectedKey = null; });
+  dialog.addEventListener('cancel', clearDetail);
   dialog.addEventListener('close', () => {
-    if (!dialog.open) { clearOutput(); selectedKey = null; }
+    if (!dialog.open) clearDetail();
     restoreDialogFocus(dialog);
   });
   $('copy-output').addEventListener('click', async () => {
@@ -1488,6 +1559,11 @@ function bootstrap() {
   function startExpiryMaintenance() {
     if (expiryTimer !== null || destroyed || suspended) return;
     expiryTimer = setInterval(() => {
+      if (document.hidden) {
+        const previous = state;
+        state = expireFleet(state);
+        if (state !== previous) render();
+      }
       if (!document.hidden && !destroyed && !suspended) {
         if (live && (!conversationMetadataFresh() || !attentionFresh())) {
           live = false;
@@ -1508,7 +1584,8 @@ function bootstrap() {
     stopTransport(); globalThis.clearInterval?.(expiryTimer); expiryTimer = null;
     attention = null; attentionAt = null;
     state = failFleet(state);
-    clearOutput(); selectedKey = null; dialog.close(); invalidateConversations('');
+    clearDetail(); dialog.close(); invalidateConversations('');
+    render();
   });
   globalThis.addEventListener?.('pageshow', event => {
     if (!event.persisted || !suspended || destroyed) return;

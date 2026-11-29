@@ -36,7 +36,7 @@ fn basename(value: &str) -> &str {
     value.rsplit('/').next().unwrap_or(value)
 }
 
-fn alias(value: &str) -> Option<&'static str> {
+pub(crate) fn provider_family(value: &str) -> Option<&'static str> {
     let name = basename(value).to_ascii_lowercase();
     let name = name.strip_suffix(".js").unwrap_or(&name);
     Some(match name {
@@ -72,7 +72,7 @@ pub(crate) fn classify(fact: &ProcessFact) -> Option<Match> {
         || fact.argv0.as_deref().unwrap_or(&fact.name),
         |args| args[0].as_str(),
     );
-    if let Some(provider) = alias(executable) {
+    if let Some(provider) = provider_family(executable) {
         return Some(Match {
             provider,
             pid: fact.pid,
@@ -127,7 +127,7 @@ pub(crate) fn classify(fact: &ProcessFact) -> Option<Match> {
     {
         ("pi", "literal-pi-package-script")
     } else {
-        (alias(script)?, "literal-wrapper-script")
+        (provider_family(script)?, "literal-wrapper-script")
     };
     Some(Match {
         provider,

@@ -14,6 +14,7 @@ fn endpoint() -> Endpoint {
             label: "Local".into(),
             socket: "/unused/scripted.sock".into(),
             ssh: None,
+            privacy: None,
         },
         cache: Mutex::new(Cache::default()),
         busy: AtomicBool::new(false),

@@ -79,6 +79,7 @@ pub(crate) fn inspect_cancel(request: &Request, cancel: &dyn Cancel) -> Result<V
             expected_terminal: request.expected_terminal.as_deref(),
             scan_id: &scan_id,
             allow_unsupported: false,
+            retain_directory_evidence: false,
             pane_limit: 64,
         },
         deadline,
@@ -123,12 +124,16 @@ pub(crate) struct AcquisitionRequest<'a> {
     pub expected_terminal: Option<&'a str>,
     pub scan_id: &'a str,
     pub allow_unsupported: bool,
+    pub retain_directory_evidence: bool,
     /// Per-consumer scan cap, bounded to 1..=1024. The standalone CLI stays at 64.
     pub pane_limit: usize,
 }
 
 pub(crate) struct Acquisition {
     pub snapshot: observation_socket::Reply,
+    pub after_snapshot: Option<observation_socket::Reply>,
+    /// Local-only complete rows, never part of discovery targets.
+    pub process_samples: Vec<(String, observation_socket::Reply)>,
     pub targets: Vec<Value>,
     pub supported: bool,
 }
@@ -170,8 +175,28 @@ pub(crate) fn acquire(
     let before = schema::snapshot_profile(&before_reply, request.allow_unsupported)?;
     progress["process_observation"] = before.descriptor.clone();
     if before.descriptor.is_null() {
+        let after_snapshot = if request.retain_directory_evidence {
+            let reply = read(ReadMethod::Snapshot, &json!({}))?;
+            let after = schema::snapshot_profile(&reply, true)?;
+            if before.version != after.version || before.protocol != after.protocol {
+                return Err(Failure::new("server_changed"));
+            }
+            if before.descriptor != after.descriptor {
+                return Err(Failure::new("process_observation_changed"));
+            }
+            if before.selected_with_limit(request.pane, request.pane_limit)?
+                != after.selected_with_limit(request.pane, request.pane_limit)?
+            {
+                return Err(Failure::new("pane_mapping_changed"));
+            }
+            Some(reply)
+        } else {
+            None
+        };
         observation_socket::check(deadline, cancel)?;
         return Ok(Acquisition {
+            after_snapshot,
+            process_samples: Vec::new(),
             snapshot: before_reply,
             targets: Vec::new(),
             supported: false,
@@ -191,14 +216,16 @@ pub(crate) fn acquire(
         return Err(Failure::new("pane_mapping_changed"));
     }
     let mut targets = Vec::new();
+    let mut process_samples = Vec::new();
     for locators in &selected {
         let pane = locators["pane_id"]
             .as_str()
             .ok_or_else(|| Failure::new("schema_error"))?;
-        let facts = schema::processes(
-            &read(ReadMethod::ProcessInfo, &json!({"pane_id":pane}))?,
-            pane,
-        )?;
+        let sample = read(ReadMethod::ProcessInfo, &json!({"pane_id":pane}))?;
+        let facts = schema::processes(&sample, pane)?;
+        if request.retain_directory_evidence {
+            process_samples.push((pane.to_owned(), sample));
+        }
         let sample_received_at = crate::task_time::now().map_err(|_| Failure::new("io_error"))?;
         let matches: Vec<_> = facts
             .iter()
@@ -230,7 +257,8 @@ pub(crate) fn acquire(
         }
         targets.push(target);
     }
-    let after = schema::snapshot(&read(ReadMethod::Snapshot, &json!({}))?)?;
+    let after_reply = read(ReadMethod::Snapshot, &json!({}))?;
+    let after = schema::snapshot(&after_reply)?;
     if before.version != after.version || before.protocol != after.protocol {
         return Err(Failure::new("server_changed"));
     }
@@ -243,6 +271,8 @@ pub(crate) fn acquire(
     observation_socket::check(deadline, cancel)?;
     Ok(Acquisition {
         snapshot: before_reply,
+        after_snapshot: Some(after_reply),
+        process_samples,
         targets,
         supported: true,
     })

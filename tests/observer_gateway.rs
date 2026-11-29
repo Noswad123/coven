@@ -1,4 +1,43 @@
 //! Real HTTP/CLI boundary tests against synthetic endpoints, never live services.
+#[test]
+fn required_privacy_cli_refuses_legacy_output_and_malformed_without_socket_access() {
+    for input in [
+        r#"{"operation":"output","terminal_id":"PRIVATE_CANARY"}"#,
+        r#"{"operation":"inventory"}"#,
+        r#"{"operation":"profile_inventory","policy":{"profile":"future","sensitive_root":"~/code/"}}"#,
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_coven"))
+            .args([
+                "observer",
+                "probe",
+                "--socket",
+                "invalid socket CANARY",
+                "--require-profile",
+                "directory_inventory_v1",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(matches!(
+            value["error"]["code"].as_str(),
+            Some("output_unsupported" | "invalid_probe_request")
+        ));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("CANARY"));
+        assert!(output.stderr.is_empty());
+    }
+}
+
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},

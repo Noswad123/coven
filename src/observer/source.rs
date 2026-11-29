@@ -13,6 +13,7 @@ use std::{collections::HashSet, time::Instant};
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Request {
     Inventory {},
+    ProfileInventory { policy: super::privacy::Policy },
     Output { terminal_id: String },
 }
 
@@ -119,6 +120,10 @@ fn snapshot(path: &str, deadline: Instant, budget: &mut ReadBudget) -> Result<In
 }
 
 fn project_snapshot(reply: &socket::Reply) -> Result<(Inventory, N)> {
+    project_snapshot_for(reply, false)
+}
+
+fn project_snapshot_for(reply: &socket::Reply, profiled: bool) -> Result<(Inventory, N)> {
     let root = crate::observation_wire::decode_native(&reply.payload)
         .map_err(|_| Error("schema_error"))?;
     let result = result(&root, &reply.request_id, "session_snapshot")?;
@@ -211,7 +216,14 @@ fn project_snapshot(reply: &socket::Reply) -> Result<(Inventory, N)> {
                 .cloned()
                 .collect(),
             provider,
-            project: optional(a, "cwd")?.or(optional(pane, "cwd")?),
+            project: if profiled {
+                optional(a, "cwd")
+                    .ok()
+                    .flatten()
+                    .or(optional(pane, "cwd").ok().flatten())
+            } else {
+                optional(a, "cwd")?.or(optional(pane, "cwd")?)
+            },
             activity: activity.into(),
             evidence: "kitsune_snapshot".into(),
         });
@@ -294,7 +306,12 @@ pub(super) fn verify_card(
     socket::check(deadline, &NoCancel).map_err(|_| invalid())
 }
 
-fn inventory(path: &str, deadline: Instant, budget: &mut ReadBudget) -> Result<Inventory> {
+fn inventory(
+    path: &str,
+    deadline: Instant,
+    budget: &mut ReadBudget,
+    policy: Option<&super::privacy::Policy>,
+) -> Result<Value> {
     let acquisition = crate::agent_discovery::acquire(
         crate::agent_discovery::AcquisitionRequest {
             socket: path,
@@ -302,6 +319,7 @@ fn inventory(path: &str, deadline: Instant, budget: &mut ReadBudget) -> Result<I
             expected_terminal: None,
             scan_id: "",
             allow_unsupported: true,
+            retain_directory_evidence: policy.is_some(),
             pane_limit: 1024,
         },
         deadline,
@@ -322,7 +340,86 @@ fn inventory(path: &str, deadline: Instant, budget: &mut ReadBudget) -> Result<I
             _ => "process_discovery_unavailable",
         })
     })?;
-    let (mut inventory, snapshot) = project_snapshot(&acquisition.snapshot)?;
+    let (mut inventory, snapshot) = project_snapshot_for(&acquisition.snapshot, policy.is_some())?;
+    let mut directory_evidence = std::collections::HashMap::new();
+    if policy.is_some() {
+        let (_, after) = project_snapshot_for(
+            acquisition
+                .after_snapshot
+                .as_ref()
+                .ok_or(Error("schema_error"))?,
+            true,
+        )?;
+        for pane in field(&snapshot, "panes")?
+            .as_array()
+            .ok_or(Error("schema_error"))?
+        {
+            let terminal = locator(pane, "terminal_id")?;
+            let mut evidence = super::privacy::Evidence::default();
+            let mut brackets = Vec::new();
+            for bracket in [&snapshot, &after] {
+                let mut hints = Vec::new();
+                let matching = |row: &&N| {
+                    ["terminal_id", "pane_id", "workspace_id", "tab_id"]
+                        .iter()
+                        .all(|key| string(row, key).ok() == string(pane, key).ok())
+                };
+                let panes = field(bracket, "panes")?
+                    .as_array()
+                    .ok_or(Error("schema_error"))?;
+                if panes.iter().filter(matching).count() != 1 {
+                    evidence.changed = true;
+                }
+                for kind in ["panes", "agents"] {
+                    for row in field(bracket, kind)?
+                        .as_array()
+                        .ok_or(Error("schema_error"))?
+                        .iter()
+                        .filter(matching)
+                    {
+                        for key in ["cwd", "foreground_cwd"] {
+                            match row.as_object().and_then(|o| o.get(key)) {
+                                None | Some(N::Null) => {}
+                                Some(N::String(s)) => hints.push(Some(s.clone())),
+                                _ => {
+                                    evidence.invalid = true;
+                                    hints.push(None);
+                                }
+                            }
+                        }
+                    }
+                }
+                brackets.push(hints);
+            }
+            evidence.changed |= brackets[0] != brackets[1];
+            evidence.hints = brackets.into_iter().flatten().collect();
+            for (_, reply) in acquisition
+                .process_samples
+                .iter()
+                .filter(|(id, _)| string(pane, "pane_id").ok() == Some(id.as_str()))
+            {
+                let root = crate::observation_wire::decode_native(&reply.payload)?;
+                let info = field(field(&root, "result")?, "process_info")?;
+                if let Some(rows) = info
+                    .as_object()
+                    .and_then(|o| o.get("foreground_processes"))
+                    .and_then(N::as_array)
+                {
+                    for row in rows {
+                        match row.as_object().and_then(|o| o.get("cwd")) {
+                            None | Some(N::Null) => evidence.runtime.push(None),
+                            Some(N::String(s)) => evidence.runtime.push(Some(s.clone())),
+                            _ => {
+                                evidence.invalid = true;
+                                evidence.runtime.push(None);
+                            }
+                        }
+                    }
+                }
+            }
+            directory_evidence.insert(terminal, evidence);
+        }
+    }
     if acquisition.supported {
         inventory.discovery_status = "observed".into();
         let panes = field(&snapshot, "panes")?
@@ -369,7 +466,11 @@ fn inventory(path: &str, deadline: Instant, budget: &mut ReadBudget) -> Result<I
                 title,
                 pane_name: pane_name(pane),
                 provider,
-                project: optional(pane, "cwd")?,
+                project: if policy.is_some() {
+                    optional(pane, "cwd").ok().flatten()
+                } else {
+                    optional(pane, "cwd")?
+                },
                 activity: "unknown".into(),
                 evidence: "coven_process_discovery".into(),
                 provider_candidates: candidates,
@@ -377,11 +478,18 @@ fn inventory(path: &str, deadline: Instant, budget: &mut ReadBudget) -> Result<I
         }
         inventory.unclassified_panes = panes.len().saturating_sub(inventory.agents.len());
     }
+    if let Some(policy) = policy {
+        let projected = super::privacy::project(inventory, policy, &directory_evidence, deadline)?;
+        let value = serde_json::to_value(projected).map_err(|_| Error("schema_error"))?;
+        super::privacy::parse(value.clone(), policy)?;
+        socket::check(deadline, &NoCancel).map_err(|e| Error(safe_code(&e.code)))?;
+        return Ok(value);
+    }
     let inventory = super::parse_inventory(
         serde_json::to_value(inventory).map_err(|_| Error("schema_error"))?,
     )?;
     socket::check(deadline, &NoCancel).map_err(|e| Error(safe_code(&e.code)))?;
-    Ok(inventory)
+    serde_json::to_value(inventory).map_err(|_| Error("schema_error"))
 }
 
 pub(super) fn execute(path: &str, request: &Request, deadline: Instant) -> Result<Value> {
@@ -396,8 +504,14 @@ pub(super) fn execute(path: &str, request: &Request, deadline: Instant) -> Resul
     }
     let mut budget = ReadBudget::new(4 * 1024 * 1024);
     let Request::Output { terminal_id } = request else {
-        return serde_json::to_value(inventory(path, deadline, &mut budget)?)
-            .map_err(|_| Error("schema_error"));
+        let policy = match request {
+            Request::ProfileInventory { policy } => {
+                policy.normalized()?;
+                Some(policy)
+            }
+            _ => None,
+        };
+        return inventory(path, deadline, &mut budget, policy);
     };
     let before = snapshot(path, deadline, &mut budget)?;
     let expected = before
