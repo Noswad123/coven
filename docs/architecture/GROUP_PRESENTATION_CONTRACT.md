@@ -54,10 +54,15 @@ Peer bodies now use one-line summaries. `prefix+a` (the existing customizable
 with source/item lists, search and wrapped scrollable details. Tab/Shift+Tab cycles
 focus; arrows or `j`/`k` and PageUp/PageDown navigate/scroll; `/` edits search.
 Esc first blurs search, then closes. Source/item clicks only inspect locally and
-queue no intent. Enter in Items explicitly sends the existing publisher selection
-intent; Enter in Details activates nothing. No native focus, acknowledgement,
-input, start/resume/cancel or retired agent navigator is provided. Shared source
-facts are server-owned; inspector focus/query/scroll are client presentation.
+queue no intent. For a qualified v4 row, Enter in Items focuses the exact live
+terminal and `r` opens manual pane rename, with current-view and runtime-generation
+guards. Metadata-only refreshes do not invalidate an open rename while its exact terminal
+binding remains continuously published. Removed/replaced associations still fail.
+Older profiles and targetless rows retain diagnostic selection only; they cannot
+infer a pane or rename the current focus. Enter in Details activates
+nothing. No provider input, start/resume/cancel or retired agent navigator is
+provided. Shared source facts are server-owned; inspector focus/query/scroll are
+client presentation. A qualified generic pane reference is not native-agent identity.
 
 Structured v3 normal rows show the selected name once in Items, followed by
 Attention, Current activity and Working context, then collapsed Diagnostics.
@@ -107,9 +112,9 @@ The library exports `group_presenter::{Request, arguments}`.
    budget. Crashes or uncertain delivery rely on lease expiry.
 
 `group present` remains a plain v1 publisher with exactly `{id,label,detail}`.
-The descriptor remains version 1 and advertises `supported_versions: [1,2,3]`; absence
+The descriptor remains version 1 and may advertise `supported_versions: [1,2,3,4]`; absence
 means v1 only. Only the normal Coven presenter negotiates higher profiles after validating the
-whole advertisement before open/write, choosing advertised 3, else 2, else 1 and pinning
+whole advertisement before open/write, choosing advertised 4, else 3, else 2, else 1 and pinning
 the profile per lease. Malformed negotiation fails before open and uncertain
 mutation never triggers downgrade. V2 optionally adds `presentation` with label
 up to 48 UTF-8 bytes and optional status `pending|running|attention|error|success|unknown`.
@@ -128,8 +133,21 @@ Diagnostics only when information is present. `information: {}` is valid, showin
 honest empty-section placeholders, not Idle/no-pending claims. A 128-row ceiling
 does not promise all maximum-size rows fit the source quota.
 
+V4 retains v2 presentation/v3 information and optionally adds exactly
+`terminal_target: {terminal_id: String, runtime_generation: String}`. V1-v3 never
+publish this field. Only a present, live-checked same-endpoint qualified bundle
+supplies the reference; missing, expired, ambiguous or changed associations do not.
+No title/ID parsing supplies targets, and socket/device/inode, association revision,
+admission and deadlines remain private. Target bytes count toward the unchanged
+96 KiB frame bound; v4 uses the same name-preserving information compaction as v3.
+Qualification is fenced at publication, not a claim of native agent ownership.
+Advertising v4 means Kit can gate terminal actions on its current displayed row,
+source lease and runtime pin, with native identity checked at pane mutation; no
+Coven private authorization RPC is involved. An older peer is selected before
+open, never by retrying a failed lease or mutation with a lower version.
+
 Normal Coven `item.label` is human-name-only: provider default, preferring a valid
-associated explicit manual pane name. V2/v3 send `presentation.label: ""` for
+associated explicit manual pane name. V2-v4 send `presentation.label: ""` for
 icon/animation-only status, no state words/hashes. Normal v1 remains exactly
 `{id,label,detail}`, name-only without metadata; `group present` retains its declared
 participant keys/roles. Stable opaque row IDs are internal selection identity, not
@@ -146,7 +164,7 @@ accepts no authority bits, private native IDs, styles or injected program.
 
 Normal name lookup uses only publisher-private association hints, with fresh
 association, endpoint and terminal-runtime generation checks within 300 ms, no
-blocking receiver mutex or public raw targets. Already-set/newly renamed explicit
+blocking receiver mutex or public raw qualification tuples. Already-set/newly renamed explicit
 `pane.manual_label` qualifies, never OSC title/CWD/old `agent_name`. Confirmed
 association/generation/endpoint loss uses the provider default; temporary
 incoherence defers publication. Rendering creates no association/focus/input/

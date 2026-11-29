@@ -89,7 +89,9 @@ pub(crate) fn presentation_version(reply: &socket::Reply, source: &str) -> WireR
     if !seen.contains("1") {
         return Err(Failure::new("integration_view_unsupported"));
     }
-    Ok(if seen.contains("3") {
+    Ok(if seen.contains("4") {
+        4
+    } else if seen.contains("3") {
         3
     } else if seen.contains("2") {
         2
@@ -225,6 +227,9 @@ mod tests {
             (json!([3, 2, 1]), 3),
             (json!([1, 2, 99, 3]), 3),
             (json!([99, 2, 1]), 2),
+            (json!([1, 4]), 4),
+            (json!([4, 3, 2, 1]), 4),
+            (json!([99, 1, 4, 3]), 4),
         ] {
             let mut value = base.clone();
             value["result"]["snapshot"]["integration_views"]["supported_versions"] = versions;

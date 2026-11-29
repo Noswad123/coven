@@ -396,9 +396,9 @@ impl Model {
     }
 
     fn items(&self, version: u64) -> WireResult<Value> {
-        // v3 preserves names even under pressure. Its owner reserve also covers
+        // v3+ preserves names even under pressure. Its owner reserve also covers
         // quote/backslash escaping in both bounded 128-byte lease tokens.
-        let limit = 96 * 1024 - if version == 3 { 768 } else { 512 };
+        let limit = 96 * 1024 - if version >= 3 { 768 } else { 512 };
         let mut items = Vec::with_capacity(self.rows.len());
         let tick = naming_tick(Instant::now());
         let eligible = |row: &&DisplayRow| row.current_until.is_none_or(|until| tick < until);
@@ -419,7 +419,7 @@ impl Model {
                     item["presentation"]["status"] = json!(status);
                 }
             }
-            if version == 3 {
+            if version >= 3 {
                 let info = &row.information;
                 let mut total = 0;
                 for lines in [&info.attention, &info.activity, &info.context] {
@@ -438,6 +438,20 @@ impl Model {
                 }
                 item["information"] = json!(info);
             }
+            if version >= 4 {
+                if let Some(bundle) = row
+                    .qualified_bundle
+                    .as_ref()
+                    .filter(|bundle| bundle.epoch == self.epoch && tick < bundle.until)
+                {
+                    // Qualification stays private. The exact association is fenced
+                    // again at pre-send; Kit gates actions on its current row/runtime.
+                    item["terminal_target"] = json!({
+                        "terminal_id": bundle.target["terminal_id"],
+                        "runtime_generation": bundle.target["runtime_generation"],
+                    });
+                }
+            }
             items.push(item);
         }
         // Explicit names must not crowd bounded inspector facts out of the
@@ -447,7 +461,7 @@ impl Model {
             .len()
             > limit
         {
-            if version == 3 {
+            if version >= 3 {
                 // Diagnostic detail is secondary. Never trade a human pane name
                 // or primary evidence for verbose technical provenance.
                 for item in &mut items {
@@ -482,7 +496,7 @@ impl Model {
                 }
             }
         }
-        if version == 3
+        if version >= 3
             && serde_json::to_vec(&items)
                 .map_err(|_| Failure::new("integration_view_invalid_frame"))?
                 .len()
@@ -1302,6 +1316,177 @@ mod tests {
     use super::*;
 
     #[test]
+    fn v4_publishes_only_the_qualified_public_reference_and_fences_changes() {
+        #[derive(Debug, serde::Deserialize, PartialEq)]
+        #[serde(deny_unknown_fields)]
+        struct KitTerminalTarget {
+            terminal_id: String,
+            runtime_generation: String,
+        }
+        let target = json!({"socket":"/private/kit.sock","device":17,"inode":23,
+            "terminal_id":"terminal","runtime_generation":"generation"});
+        let until = naming_tick(Instant::now() + Duration::from_secs(30));
+        let mut row = display_row(
+            "observation:opaque".into(),
+            "djinn",
+            "facts".into(),
+            "working",
+            true,
+        );
+        let hint = json!({"id":row.id,"revision":"private-revision","target":target,"until":until});
+        let latest = json!({"server_epoch":"epoch","_publisher_names":[hint]});
+        let mut model = Model {
+            epoch: "epoch".into(),
+            rows: vec![row],
+        };
+        assert!(model.items(4).unwrap()[0].get("terminal_target").is_none());
+        row = model.rows.remove(0);
+        row.qualified_bundle = Some(QualifiedBundle {
+            epoch: "epoch".into(),
+            admission: 0,
+            revision: "private-revision".into(),
+            target,
+            until,
+        });
+        model.rows.push(row);
+        let items = model.items(4).unwrap();
+        assert_eq!(
+            items[0]["terminal_target"],
+            json!({"terminal_id":"terminal","runtime_generation":"generation"})
+        );
+        let decoded: KitTerminalTarget =
+            serde_json::from_value(items[0]["terminal_target"].clone()).unwrap();
+        assert_eq!(
+            decoded,
+            KitTerminalTarget {
+                terminal_id: "terminal".into(),
+                runtime_generation: "generation".into()
+            }
+        );
+        assert!(!items.to_string().contains("private"));
+        for version in [1, 2, 3] {
+            let mut v4_without_target = items[0].clone();
+            v4_without_target
+                .as_object_mut()
+                .unwrap()
+                .remove("terminal_target");
+            if version < 3 {
+                v4_without_target
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("information");
+            }
+            if version < 2 {
+                v4_without_target
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("presentation");
+            }
+            assert_eq!(model.items(version).unwrap()[0], v4_without_target);
+        }
+        let naming = AtomicU64::new(0);
+        replace_preflight(
+            &Mutex::new(latest.clone()),
+            "epoch",
+            Some(&naming),
+            Some(0),
+            &model.rows,
+        )
+        .unwrap();
+        for mode in [
+            "epoch",
+            "odd",
+            "admission",
+            "revision",
+            "socket",
+            "device",
+            "inode",
+            "terminal_id",
+            "runtime_generation",
+            "missing",
+            "ambiguous",
+            "expired",
+        ] {
+            let mut changed = latest.clone();
+            naming.store(0, Ordering::Release);
+            match mode {
+                "epoch" => changed["server_epoch"] = json!("new"),
+                "odd" => naming.store(1, Ordering::Release),
+                "admission" => naming.store(2, Ordering::Release),
+                "revision" => changed["_publisher_names"][0]["revision"] = json!("new"),
+                "missing" => changed["_publisher_names"] = json!([]),
+                "ambiguous" => changed["_publisher_names"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(latest["_publisher_names"][0].clone()),
+                "expired" => changed["_publisher_names"][0]["until"] = json!(0),
+                "device" => changed["_publisher_names"][0]["target"]["device"] = json!(18),
+                "inode" => changed["_publisher_names"][0]["target"]["inode"] = json!(24),
+                key => changed["_publisher_names"][0]["target"][key] = json!("changed"),
+            }
+            assert!(
+                replace_preflight(
+                    &Mutex::new(changed),
+                    "epoch",
+                    Some(&naming),
+                    Some(0),
+                    &model.rows
+                )
+                .is_err(),
+                "{mode}"
+            );
+            assert_eq!(
+                model.items(4).unwrap(),
+                items,
+                "pre-send must fence an already encoded target: {mode}"
+            );
+        }
+        model.rows[0].qualified_bundle.as_mut().unwrap().until = 0;
+        assert!(model.items(4).unwrap()[0].get("terminal_target").is_none());
+        model.rows[0].clear_bundle();
+        assert!(model.items(4).unwrap()[0].get("terminal_target").is_none());
+    }
+
+    #[test]
+    fn v4_large_frames_compact_information_without_losing_names_or_targets() {
+        let mut model = Model {
+            epoch: "epoch".into(),
+            rows: vec![],
+        };
+        for n in 0..128 {
+            let mut row = display_row(
+                format!("observation:{n:064x}"),
+                "djinn",
+                "\\\"".repeat(256),
+                "working",
+                true,
+            );
+            row.label = format!("Human pane {n}: {}", "x".repeat(80));
+            row.information.context = vec!["c".repeat(256); 4];
+            row.qualified_bundle = Some(QualifiedBundle {
+                epoch: "epoch".into(),
+                admission: 0,
+                revision: "private".into(),
+                target: json!({"socket":"/private/kit.sock","device":1,"inode":2,
+                    "terminal_id":format!("terminal-{n}"),"runtime_generation":"generation"}),
+                until: naming_tick(Instant::now() + Duration::from_secs(30)),
+            });
+            model.rows.push(row);
+        }
+        let frame = json!({"source":"s".repeat(64),"lease":"\\\"".repeat(64),
+            "epoch":"\\\"".repeat(64),"revision":u64::MAX,"items":model.items(4).unwrap()});
+        assert!(serde_json::to_vec(&frame).unwrap().len() <= 96 * 1024);
+        for (item, row) in frame["items"].as_array().unwrap().iter().zip(&model.rows) {
+            assert_eq!(item["label"], row.label);
+            assert_eq!(item["information"], json!(row.information.compact()));
+            assert_eq!(
+                item["terminal_target"],
+                json!({"terminal_id":row.qualified_bundle.as_ref().unwrap().target["terminal_id"],"runtime_generation":"generation"})
+            );
+        }
+    }
+
+    #[test]
     fn v3_information_reports_evidence_not_inventory_or_completion() {
         let mut row = json!({"capability":"activity","origin":"djinn_native_event",
             "freshness":"fresh","reported_state":"working","age_ms":1999});
@@ -1623,6 +1808,9 @@ mod tests {
             ("expiry", 3),
             ("admission", 3),
             ("stop", 3),
+            ("expiry", 4),
+            ("admission", 4),
+            ("stop", 4),
         ] {
             let root = tempfile::tempdir().unwrap();
             std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1791,7 +1979,7 @@ mod tests {
             io::{BufRead, BufReader, Write},
             os::unix::{fs::PermissionsExt, net::UnixListener},
         };
-        for version in [1, 2, 3] {
+        for version in [1, 2, 3, 4] {
             for mode in [
                 "expiry",
                 "extended_hint",
@@ -1859,7 +2047,20 @@ mod tests {
                     "private qualification is not wire state"
                 );
                 current.rows[0].qualified_bundle.as_mut().unwrap().until = bundle_until;
-                assert!(!frame.to_string().contains("PRIVATE"));
+                if version == 4 {
+                    assert_eq!(
+                        frame["items"][0]["terminal_target"],
+                        json!({"terminal_id":"PRIVATE-terminal","runtime_generation":"PRIVATE-generation"})
+                    );
+                    let mut public = frame.clone();
+                    public["items"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("terminal_target");
+                    assert!(!public.to_string().contains("PRIVATE"));
+                } else {
+                    assert!(!frame.to_string().contains("PRIVATE"));
+                }
                 let (connected, prepared) = mpsc::sync_channel(1);
                 thread::scope(|scope| {
                     let server = scope.spawn(|| {
@@ -1909,7 +2110,12 @@ mod tests {
                             for stale in ["OLD-NAME", "OLD-PROJECT", "OLD-BRANCH", "PRIVATE"] {
                                 assert!(!line.contains(stale), "{stale} leaked: {mode}/{version}");
                             }
-                            if version == 3 {
+                            assert!(
+                                request["params"]["items"][0]
+                                    .get("terminal_target")
+                                    .is_none()
+                            );
+                            if version >= 3 {
                                 assert_eq!(
                                     request["params"]["items"][0]["information"]["context"],
                                     json!(["No qualified workspace context."])
@@ -2116,6 +2322,9 @@ mod tests {
             "generation",
             "wrong_workspace",
             "duplicate_workspace",
+            "ambiguous_pane",
+            "conflicting_assertion",
+            "unqualified_assertion",
             "epoch",
             "revision",
             "removed",
@@ -2142,6 +2351,15 @@ mod tests {
             let shared = Arc::new(Mutex::new(
                 json!({"server_epoch":"epoch","_publisher_names":vec![hint; count]}),
             ));
+            if mode == "conflicting_assertion" {
+                let mut latest = shared.lock().unwrap();
+                let mut conflicting = latest["_publisher_names"][0].clone();
+                conflicting["revision"] = json!("conflicting-revision");
+                latest["_publisher_names"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(conflicting);
+            }
             let fence = Arc::new(AtomicU64::new(0));
             let stop = Arc::new(Stop(AtomicBool::new(false)));
             let mut current = Model {
@@ -2168,7 +2386,11 @@ mod tests {
             let started = Instant::now();
             let worker = thread::spawn(move || {
                 let mut replacement = None;
-                for step in 0..2 {
+                for step in 0..if mode == "conflicting_assertion" {
+                    3
+                } else {
+                    2
+                } {
                     let end = Instant::now() + Duration::from_secs(1);
                     let mut stream = loop {
                         match listener.accept() {
@@ -2204,6 +2426,13 @@ mod tests {
                             snapshot["snapshot"]["workspaces"] = json!([
                                 {"workspace_id":"workspace","label":"Coven"},
                                 {"workspace_id":"workspace","label":"Other"}]);
+                        }
+                        if mode == "ambiguous_pane" {
+                            let duplicate = snapshot["snapshot"]["panes"][0].clone();
+                            snapshot["snapshot"]["panes"]
+                                .as_array_mut()
+                                .unwrap()
+                                .push(duplicate);
                         }
                         snapshot
                     } else {
@@ -2246,7 +2475,7 @@ mod tests {
                             "cancel" => cancel.0.store(true, Ordering::Release),
                             _ => {}
                         }
-                        json!({"type":"terminal_inspected","terminal_id":"terminal","availability":"live",
+                        json!({"type":"terminal_inspected","terminal_id":"terminal","availability":if mode == "unqualified_assertion" {"ended"} else {"live"},
                             "runtime_generation":if mode == "generation" {"replaced"} else {"generation"},"pane_id":"pane","tab_id":"tab","workspace_id":"workspace"})
                     };
                     let _ = writeln!(stream, "{}", json!({"id":request["id"],"result":result}));
@@ -2302,6 +2531,15 @@ mod tests {
             );
             assert_eq!(current.rows[0].detail, "unchanged fact");
             assert_eq!(current.rows[0].id, "observation:opaque");
+            let items = current.items(4).unwrap();
+            if mode == "success" {
+                assert_eq!(
+                    items[0]["terminal_target"],
+                    json!({"terminal_id":"terminal","runtime_generation":"generation"})
+                );
+            } else {
+                assert!(items[0].get("terminal_target").is_none(), "{mode}");
+            }
         }
     }
 
@@ -2424,6 +2662,13 @@ mod tests {
                 "hosting_state":"local_full_tui_root","association_revision":"PRIVATE-REVISION",
                 "client_id":"PRIVATE-CLIENT","instance_id":"PRIVATE-INSTANCE","session_id":"PRIVATE-SID",
                 "target":{"socket":"/PRIVATE-SOCKET","terminal_id":"PRIVATE-TERMINAL"}}]});
+        let v4 = super::snapshot(&Mutex::new(value.clone()), None)
+            .unwrap()
+            .unwrap()
+            .items(4)
+            .unwrap();
+        assert!(v4[0].get("terminal_target").is_none());
+        assert!(!v4.to_string().contains("PRIVATE"));
         let model = snapshot(&Mutex::new(value), None).unwrap().unwrap();
         let text = serde_json::to_string(&model.rows).unwrap();
         assert!(text.contains("UNKNOWN"));

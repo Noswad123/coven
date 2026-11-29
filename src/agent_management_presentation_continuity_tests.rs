@@ -140,7 +140,7 @@ fn repeated_unsent_poll_admission_races_end_at_last_successful_publication_ceili
 #[test]
 #[cfg(unix)]
 fn coherent_candidates_preserve_filtered_selected_rows_across_receiver_races() {
-    for version in [1, 2, 3] {
+    for version in [1, 2, 3, 4] {
         for mode in [
             "odd",
             "contention",
@@ -200,6 +200,7 @@ fn coherent_candidates_preserve_filtered_selected_rows_across_receiver_races() {
                     let retiring = retiring.clone();
                     let server_stop = server_stop.clone();
                     let id = id.clone();
+                    let other_id = other_id.clone();
                     let closing = closing.clone();
                     scope.spawn(move || {
                     let mut revision = 0;
@@ -265,7 +266,11 @@ fn coherent_candidates_preserve_filtered_selected_rows_across_receiver_races() {
                                     let row = rows.iter().find(|row| row["id"] == id).unwrap();
                                     assert_eq!(row["label"], "SampleA", "filtered selection would be cleared: {mode}/{version}");
                                     if announced { assert!(row["detail"].as_str().unwrap().contains("selected (read-only)"), "selection was lost during deferral: {mode}/{version}"); }
-                                    if version == 3 { assert_eq!(row["information"]["context"], json!(["Kit project: Coven", "Kit branch: feature/ui"])); }
+                                    if version >= 3 { assert_eq!(row["information"]["context"], json!(["Kit project: Coven", "Kit branch: feature/ui"])); }
+                                    if version == 4 {
+                                        assert_eq!(row["terminal_target"], json!({"terminal_id":"terminal","runtime_generation":"generation"}));
+                                        assert!(rows.iter().find(|row| row["id"] == other_id).unwrap().get("terminal_target").is_none());
+                                    } else { assert!(row.get("terminal_target").is_none()); }
                                 }
                                 if !announced && rows.iter().any(|row| row["id"] == id && row["detail"].as_str().unwrap().contains("selected (read-only)")) {
                                     announced = true;

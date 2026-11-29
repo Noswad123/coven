@@ -32,18 +32,24 @@ the global menu, bottom toggle, width drag and workspace controls remain. The ol
 vertical two-section divider is retired. See the
 [Kit presentation contract](../../../kitsune/INTEGRATION_VIEWS.md) for compact identity,
 visual-order workspace numbering, snapshot compatibility and render/queue fences.
-This adds no runtime API/protocol or native-agent meaning; mobile adoption and
-native Windows/macOS operational qualification remain out of scope.
+The sidebar layout is presentation-only; the v4 checked-pane actions below use
+explicit generic terminal references, not native-agent identity. Mobile adoption
+and native Windows/macOS operational qualification remain out of scope.
 
 Peer bodies use one-line summaries. `prefix+a` (the existing customizable
 `agent_selector` keybinding) opens Kit's generic local **Integration details**
 inspector: source/item lists, search and wrapped scrollable details. Tab/Shift+Tab
 cycles focus; arrows or `j`/`k` and PageUp/PageDown navigate/scroll; `/` edits search.
 Esc first blurs search, then closes. Source/item clicks only inspect, with no
-intent; Enter in Items explicitly sends the existing publisher selection intent.
-Enter in Details activates nothing. No native focus, acknowledgement, input,
-start/resume/cancel or old agent navigator is added. Server source facts remain
-shared; inspector focus/query/scroll are client presentation only.
+intent. On a qualified v4 row, Enter in Items focuses its exact live terminal;
+`r` opens the manual pane-rename dialog for that target, not whichever pane is
+currently focused. Opening requires a current displayed row. During rename,
+ordinary metadata refreshes preserve the draft while its exact published terminal
+binding stays continuous; changed/removed bindings, runtimes and panes are refused.
+Older profiles and targetless rows keep diagnostic-only selection, without pane
+focus/rename. Enter in Details activates nothing. No provider input, start/resume/
+cancel or retired agent navigator is added. Server source facts remain shared;
+inspector focus/query/scroll are client presentation only.
 
 Structured v3 shows the human name once in Items, then **Attention**, **Current
 activity**, **Working context** and collapsed **Diagnostics**, rather than a Coven
@@ -59,9 +65,12 @@ keeps flat text visible for old v1/v2 and plain v3 third-party publishers; Kit d
 not parse Coven-specific diagnostics.
 
 Normal presentation negotiates an additive JSON item profile: descriptor version
-1 with `supported_versions: [1,2,3]`; absence means v1 only. Coven validates the
-whole advertisement before open/write, selects advertised 3, else 2, else 1, and pins the
-profile per lease. Malformed advertisement fails before open; uncertain mutation
+1 with optional `supported_versions: [1,2,3,4]`; absence means v1 only. Coven validates the
+whole advertisement before open/write, selects advertised 4, else 3, else 2, else 1, and pins the
+profile per lease. V4 also permits the qualified two-field `terminal_target`
+reference for Kit's guarded terminal actions, never a private qualification tuple;
+see the [presentation contract](../architecture/GROUP_PRESENTATION_CONTRACT.md).
+Malformed advertisement fails before open; uncertain mutation
 never causes downgrade. V1 remains exactly `{id,label,detail}`; v2 optionally adds
 `presentation` with `label` up to 48 UTF-8 bytes and optional generic status.
 Unknown/duplicate fields and explicit presentation/status null reject; v1 rejects
@@ -438,8 +447,11 @@ before awaiting release, fencing concurrent disposal.
 
 Private CLI observations expose sanitized `hosting_state` and
 `association_revision` for deliberate checked focus. Generic rows may label a
-producer-selected root but omit raw targets/IDs/revisions and add no automatic click
-action or acknowledgement. Existing 30-second user assertions are unchanged.
+producer-selected root. Qualified v4 rows additionally expose only the generic
+`terminal_id`/`runtime_generation` reference for explicit checked pane actions;
+older or unqualified rows omit targets. Private endpoint/association data remains
+omitted, with no automatic click action or acknowledgement. Existing 30-second
+user assertions are unchanged.
 Source-qualified root/display origin remains caller-unverified, not authentication,
 physical-pixel proof or provider execution ownership. Mini, external attach,
 remote/explicit workspaces, HTTP transport and other clients/runtimes remain
