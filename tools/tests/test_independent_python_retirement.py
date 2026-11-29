@@ -50,7 +50,7 @@ class IndependentPythonRetirementTests(unittest.TestCase):
 
     def test_approved_history_reports_verified_evidence_without_method_mappings(self):
         before = copy.deepcopy(self.manifest)
-        report = coverage.audit(self.root, self.manifest)
+        report = coverage.audit(self.root, self.manifest, live=True)
         self.assertEqual(report["errors"], [])
         self.assertEqual(report["units"], [])
         self.assertEqual(report["categories"], dict.fromkeys(coverage.CATEGORIES, 0))
@@ -59,7 +59,7 @@ class IndependentPythonRetirementTests(unittest.TestCase):
             **self.record["retired_helpers"][self.path],
         }])
         self.assertEqual(self.manifest, before)
-        self.assertEqual(coverage.audit(self.root, self.manifest), report)
+        self.assertEqual(coverage.audit(self.root, self.manifest, live=True), report)
 
     def test_baseline_required_for_retired_or_historical_oracle_registry(self):
         for historical, retired in [(False, True), (True, False), (True, True)]:
@@ -75,7 +75,7 @@ class IndependentPythonRetirementTests(unittest.TestCase):
         manifest = copy.deepcopy(self.manifest)
         manifest.pop("retired_independent_python")
         manifest.pop("independent_python_baseline")
-        self.assertEqual(coverage.audit(self.root, manifest)["errors"], [])
+        self.assertEqual(coverage.audit(self.root, manifest, live=True)["errors"], [])
 
     def test_removing_retirement_link_or_active_helper_cannot_shrink_history(self):
         for change in ("retired entry", "retired registry", "active entry", "new helper", "omitted baseline"):
@@ -223,12 +223,12 @@ class IndependentPythonRetirementTests(unittest.TestCase):
         active = self.root / "src/active.py"
         active.unlink()
         with self.assertRaisesRegex(ValueError, "missing or escaping"):
-            coverage.audit(self.root, self.manifest)
+            coverage.audit(self.root, self.manifest, live=True)
         (self.root / "runner").mkdir()
         (self.root / "runner/coven.py").write_text("raise RuntimeError('never execute')\n")
         active.write_text("from runner import coven\n")
         self.manifest["independent_python_baseline"].append("src/omitted.py")
-        errors = coverage.audit(self.root, self.manifest)["errors"]
+        errors = coverage.audit(self.root, self.manifest, live=True)["errors"]
         self.assertIn("independent Python baseline registry drift", errors)
         self.assertIn("C file is not independently stdlib-only: src/active.py", errors)
 

@@ -8,9 +8,6 @@ import subprocess
 import tempfile
 import tomllib
 import unittest
-from unittest import mock
-
-from runner import coven
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -120,12 +117,11 @@ class WrapperTests(unittest.TestCase):
                 self.assertIn(message, result.stderr)
 
     def test_stable_callbacks_and_direct_runner_flat_root_fallback(self):
+        # Historical method ID retained; only the direct legacy Python API checks retired.
         public = "/future/Arcana Public/../bin/coven"
         self.assert_callbacks(self.native, {"ARCANA_PUBLIC_COVEN": public}, public)
-        with mock.patch.dict(os.environ, self.env, clear=True):
-            self.assertEqual(coven.cli_command(), shlex.quote(str(ROOT / "bin/coven")))
-        with mock.patch.dict(os.environ, {"COVEN_COMMAND": public}):
-            self.assertEqual(coven.cli_command(), shlex.quote(public))
+        self.assert_callbacks(self.native, {}, "coven")
+        self.assert_callbacks(self.native, {"COVEN_COMMAND": public}, public)
 
 
 if __name__ == "__main__":

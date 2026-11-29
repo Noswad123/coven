@@ -1,0 +1,118 @@
+{
+  "schema_version": 1,
+  "approval_status": "pending_parent_review",
+  "scope": "historical_audit_cutover",
+  "user_policy_approved": true,
+  "baseline": {
+    "path": "tests/retirement/coverage.json",
+    "sha256": "64e1773dea51f5b4c9428ebbb64e1e0164bf372363fbca647495bdebaf3acde6",
+    "original_method_count": 941,
+    "original_ids_sha256": "a48118da016436fea96b135e5e6a799eaab6d249f617a901da1a288b05f10b0a"
+  },
+  "mapping_delta": 0,
+  "policy_payload_sha256": "49b7f7d154eeb84fcf9a0fcfc75e97c4d76a08331a7fca7e4d94ead3388d8283",
+  "approval_boundary": "User explicitly approved retiring the legacy Python import/library API, private exception/kwargs/monkeypatch/import-identity contracts and original test execution as historical implementation, not native equivalence. This draft records grouped static semantics and registry policy only. Parent must independently review and approve; it does not approve results not run, release gates, deletion or arbitrary native contract gaps. policy_payload_sha256 binds the complete canonical policy except ONLY its review key: json.dumps({k:v for k,v in policy.items() if k != 'review'}, sort_keys=True, ensure_ascii=True, allow_nan=False, separators=(',', ':')).encode(), then SHA256. This binds all IDs, assertion scopes, evidence, native tests, retired paths, wrapper transition, consumer reference and release qualifiers without a cycle. Policy pins the complete review bytes and must repin after every review edit. Consumer reference is still an explicit pending placeholder, so this payload is not approval-ready; replacing it requires recomputing payload digest, review SHA and policy review reference in that order.",
+  "retained_native_contracts": {
+    "cli": "Documented native CLI inputs, outputs, exit codes, literal transport payloads, callbacks and validation/effect ordering remain required, including every representable original subcase.",
+    "data_formats": "Persisted schemas, exact raw backups/revisions/digests, extension values, numeric/Unicode distinctions, frozen receipts and historical identity survive; no normalization to candidate bytes or automatic authority migration.",
+    "safety": "No-effects refusals, no-follow/private modes, bounded IO/deadlines, real native lock/CAS/contention/death, publication/confirmation faults and conservative uncertainty/no retry remain obligations, not waived by Python retirement.",
+    "public_sdk": "Actual native public API boundaries remain in scope even when CLI-only evidence would be insufficient. Private Python callable/dict/exception ABIs have no promised native analogue. Native owner faults and independent contenders support current boundaries, never frozen race outcomes or source-name-only fault credit.",
+    "observation_privacy": "Evidence is not authority, completion or guaranteed native absence; sanitize private data, preserve explicit selection, fresh bracket/fence/deadline checks and failure clearing. The opt-in directory_inventory_v1 profile is intentional current native behavior; ordinary endpoints retain their prior behavior.",
+    "historical_axis": "Exactly six explicit, disjoint cohorts partition all 941 original identities. Historical disposition does not change coverage.json or claim all 851 unresolved methods are Python-only; native semantics in these tests remain retained even though their original execution/API is retired. Existing mapped 90/unresolved 851, categories A62/B29/C0/D850 and supplemental accounting remain frozen.",
+    "release": "macOS, MSRV and installation remain open release qualifications, not Python-deletion blockers by themselves. No release gate, installed/provider qualification or deployment/access policy is waived."
+  },
+  "cohort_counts": {
+    "workspace": {"files":4,"identities":66},
+    "storage_execution_tasks_actions_checkpoints": {"files":14,"identities":258},
+    "launch_handoff": {"files":2,"identities":52},
+    "groups": {"files":9,"identities":234},
+    "observation_repositories_workers": {"files":9,"identities":194},
+    "sessions": {"files":6,"identities":137}
+  },
+  "known_legacy_obligations": [
+    {
+      "obligation": "Universal Python API purity (poisoned open, io.open, subprocess, environment and clock access)",
+      "classification": "historical_implementation",
+      "rationale": "Original launch/checkpoint/graph/view/preview tests poison Python modules and exercise Python defaults or object mutation. Those interception guarantees and arbitrary exception behavior retire, not documented native no-effects/pure preview semantics. Native launch build/validate are crate-private pure value transformations; executable discovery and direct Command IO are explicit execution boundaries, with env_clear, frozen cwd, literal argv and bounded capture. Public session preview/selection remain separately covered at native API and CLI boundaries. Scoped tests/source inspection do not prove universal native syscall purity and are not reported as such.",
+      "native_references": ["src/launch.rs","src/actions/plans.rs","src/runtime_command.rs","src/platform/unix/runtime_command.rs","tests/session_prompts_workflow.rs","src/interactive_sessions/tests.rs","tests/session_views_vectors.rs"],
+      "native_gap_found": false
+    },
+    {
+      "obligation": "Graph enrollment map outer key versus entry.task_id (g0076/g0077), and source outer fields",
+      "classification": "historical_implementation",
+      "rationale": "Do not call the two skipped corpus cases mapped. The independent Python enrollment map key is absent from private native Replay/Enrollment; persisted ingress constructs Enrollment from validated effects, checks binding task/enrollment identity and duplicate IDs before graph use. Graph match_source explicitly closes identity/revision/tasks/roster outer fields, validates identity/revision and calls source validation; document/manifest/node closed fields remain enforced. No public graph SDK accepts an arbitrary Python enrollment dict. The Python-only inconsistent-map construction retires, while corrupt native persisted history, source records and graph inputs must still refuse through real native ingress. This is a boundary disposition, not a newly implemented map validator.",
+      "native_references": ["src/execution.rs","src/execution/graphs.rs","src/execution/source.rs","src/execution/graphs/retirement.rs","tests/execution_authority.rs","tests/execution_v2_authority.rs"],
+      "native_gap_found": false
+    },
+    {
+      "obligation": "actions._report(report, runtime_stop) after invalid plan",
+      "classification": "historical_implementation",
+      "rationale": "Retire only the extra private Python report-validator invocation, not complete stop report schema or zero commands. Native launch/stop and actions Io are private; SystemIo obtains an internally constructed launch report and public action stop renders it without persisting an outcome or resetting consumption. External SDK callers cannot inject a report into private Io. The existing invalid-plan stop test checks complete schema and no effects; public native action-stop workflow retains frozen consumed-plan selection independent of current config/bundle/checkpoint. A missing validator for externally supplied or persisted runtime_stop reports would be a genuine blocker, but no such native ingress was found in these sources.",
+      "native_references": ["src/launch.rs","src/launch/retirement.rs","src/actions/mutation.rs","src/actions/mutation/tests.rs","tests/runtime_launch_workflow.rs"],
+      "native_gap_found": false
+    }
+  ],
+  "accepted_layer_evidence": [
+    {"path":"tests/retirement/reviews/source_dependency_layer.json","sha256":"a0bc692a4002abcd3e5a9c5f7f055245c94bcd09e195157f9e1506c71b9e7fc8"},
+    {"path":"tests/retirement/reviews/integration_dependency_layer.json","sha256":"5ae7c726e468cb375dec17cf4a32adb4cac6e59d391d26c823259aac73e469de"}
+  ],
+  "provenance_check": {
+    "static_reference_commit": "0f5af5af3d81827a995231771faa6e5c715adaee",
+    "source_layer_historical_commit": "a249a5dfe8d32fd75022f8ed2ad524264b7436a0",
+    "integration_layer_historical_commit": "a6ab8bfa27a069e21bb6126c1a40f453b5dae252",
+    "source_fixture_pins": "All 18 bytes/SHA entries in the accepted source layer match current evidence files; no accepted review or capture rewritten.",
+    "integration_fixture_pins": "All 51 bytes/SHA entries and five Rust fixture-source hashes in the accepted integration layer match current files; no new candidate goldens.",
+    "dated_source_pins": "Embedded provenance source_sha256 maps are capture-time snapshots, not pins for current native production/test files. Dated paths include src/agent_discovery.rs, src/agent_processes.rs, src/main.rs, src/observer/{config,mod,source,tests,transport}.rs and src/integration_runtime/unix/tests.rs, as well as pre-cutover driver/source-layer changes. Required retired Python source versions resolve through Slice A; broader historical native capture snapshots remain scoped provenance in the accepted layer records, not a claim every dirty native capture source is a Git blob. Current source identities are separately pinned by cohort evidence. Historical pins are neither silently advanced nor treated as current-native execution proof.",
+    "privacy_commit": "39804fc865f13caa1eaf34929dd67f0b8fb47d0a",
+    "privacy_disposition": "Deliberate user-native opt-in privacy profile after a6, not an unexpected legacy equivalence gap. Confirmed outside preserves ordinary metadata; restricted/unknown project locally and pseudonymize, required-profile requests fail closed without unrestricted retry, output is refused and gateway/browser stale state is evicted. Existing a6 captures characterize ordinary endpoints, not this new profile. Source/test/docs at current commit are evidence references only.",
+    "receipt_fix_commit": "0f5af5af3d81827a995231771faa6e5c715adaee",
+    "receipt_disposition": "Test-fixture-only correction accepts zero-byte EOF for a legitimate post-connect unsent fence/cancel path, still rejects partial/malformed/oversized/error frames and retains no-retry/commit-before-ack checks. No production contract or historical expected bytes rewritten.",
+    "current_native_gate_reference": "docs/changelog/2026-11-28-receipt-fixture-empty-connections.md reports Linux Rust/Cargo 1.99.1: 1634 library passed/11 ignored, 24 overlapping runtime tests, selected slow-commit repeats and strict all-target Clippy; integration targets compiled/linted, not all rerun. This is a pinned existing user result at current reference commit, not execution or parent test approval by Slice C; no sums across overlapping scopes, no strong-isolation rerun for privacy, no macOS/MSRV/install pass.",
+    "source_version_links": "Independently read all 85 Slice A registry Git commit:path and blob locators, checked size/SHA256 and ancestor reachability. All 44 current originals, 11 prior original versions, 25 runner modules, tracked bytecode, three coven versions and both baseline/original-main wrapper versions are represented; all 70 original/runner cutover paths still match live bytes. The 71st cutover record is intentionally the baseline wrapper, linked to new bytes through supplemental_transitions rather than required to equal the changed live file. Missing required historical bytes must block prepare and deletion, never downgrade to historical waiver.",
+    "historical_sources": {"path":"tests/retirement/historical_sources.json","sha256":"b261764aadb43f4c6bbf198e7142b8ed9083a40ec11e023e830740334b3f62e2"}
+  },
+  "supplemental_wrapper": {
+    "path": "tests/test_wrapper.py",
+    "old_sha256": "d87a60c65e5c3800966cd505817389fd8eb5b63856f9a4aac0670fd788b1ca14",
+    "new_sha256": "deee5c93f6005cdd37f184e6e66f4903a1ce22d8bfd892f525d3a541fa24c613",
+    "scope": "All five Class.method IDs retained in the observed Slice D file. Static diff removes direct runner.coven.cli_command flat-root fallback/import/mock checks only and adds native default/explicit callback assertions; callback precedence, literal spelling/quoting, symlink discovery/cycle bounds and prebuilt execution remain. Hash binds these actual bytes, not a presumed future file or an unrun recipe/test result."
+  },
+  "native_evidence_binding": {
+    "native_test_references": 79,
+    "unique_native_test_files": 47,
+    "cohort_evidence_references": 215,
+    "added_cohort_evidence_references": 164,
+    "unique_pinned_rust_files": 168,
+    "other_unique_rust_sources_beyond_test_roots": 121,
+    "scope": "Every native_test filepath is explicitly SHA256-pinned in its own cohort, including thin integration drivers. Close local Rust helpers transitively through path-attributed and ordinary out-of-line modules, literal Rust includes and existing repository-relative .rs literals, including fixed CARGO_MANIFEST_DIR source fixtures. Scan from existing Rust evidence as well as all test roots; do not treat use imports as permission to pin the entire production tree. Existing raw fixture bytes and assertion bodies/no-effects/profile boundaries are unchanged. B assertion_sources closure is also checked against cohort pins; it is a lexical assertion-helper check, not execution or a universal Rust dependency proof.",
+    "strong_fixture_sources": "All five source files from the accepted integration strong manifest are explicitly pinned in each cohort: runtime_backend_fixture.rs, legacy_backend_fixture.rs, integration_lifecycle_isolation_backend.rs, process_integrations_producer.rs and probe_fixture.rs. Their hashes still match that accepted record.",
+    "cohort_rust_pin_counts": {"workspace":17,"storage_execution_tasks_actions_checkpoints":79,"launch_handoff":31,"groups":34,"observation_repositories_workers":25,"sessions":15},
+    "immutability": "Only new policy evidence pins were added; accepted source/integration reviews, all 69 corpora/provenance files and historical_sources.json remain untouched. Changing a test/helper body while preserving its basename changes pinned bytes and cannot retain approval."
+  },
+  "consumer_inventory_state": {
+    "path": "tests/retirement/consumer_inventory.json",
+    "status": "pending_parent_stable_refresh_and_exact_allowances",
+    "builder": "tools/retirement_consumers.py::build_inventory(root, retired_paths)",
+    "entries_at_draft": 90,
+    "prepare_only_runner_bytecode_at_draft": 20,
+    "role_counts_at_draft": {"gate_recipe":2,"native_gate":4,"development_tool":16,"independent_python":4,"historical_tooling":59,"audit_fixture":5},
+    "scope": "B API emitted the file/hash inventory for scoped Python sources under tools/scripts/src/tests, scripts shell entries, workflow YAML, justfile and bin/coven, excluding explicit retired paths for prepare mode. Current native wrapper is included. The tracked retirement set remains 44 original tests, 25 runner modules and one tracked bytecode file; untracked runner caches are separate prepare-only records, never final-tree exceptions.",
+    "role_review": "Draft role/reason labels separate opt-in historical captures/checks from current default gates, independent Python references, native wrapper/install tests and audit fixtures. These labels alone do not approve imports or hidden loaders. All allowances arrays are deliberately empty until parent reviews exact observations, verifies external historical roots/loader targets and rules out active automatic legacy consumers. Current recipes/CI do not invoke captures; remaining observations must be reviewed, not silently allowed as historical.",
+    "pending": "B/provider files are still changing, so parent must rebuild/merge this draft against stable current bytes, add only individually justified exact kind/line/target/reason allowances, validate full file-set/hash/roles/runner-tree scope and prepare/final modes, then pin the real inventory hash into policy. Existing consumer validation is expected to reject this draft for unapproved observations and any concurrent source/file-set drift. No green prepare or deletion claim, no fake hash, no original source deletion."
+  },
+  "cutover_preconditions": [
+    "Parent reviews this exact six-cohort partition and changes approval_status only after independent policy/static-registry review; this draft is not parent approval.",
+    "Resolve and hash-pin Slice A registry, including every required original/current/previous/capture/supplemental-before source version and tracked bytecode; verify Git reachability, exact bytes and IDs before default-gate cutover or deletions.",
+    "Resolve Slice D ready wrapper bytes and preserved methods; bind review hash into policy last. No placeholder hash is valid approval.",
+    "Parent's consumer audit must refresh the draft inventory after B/provider changes stabilize, approve exact roles/allowances and hash-bind it before prepare/actual deletion. Remove or historically route all runtime runner/original-test consumers in default gates, recipes, wrappers, package checks and optional capture tools before deleting exactly 44 original tests, 25 runner Python modules and one tracked bytecode path. Slice C deletes nothing and does not certify unfinished consumer work.",
+    "Concrete current native CLI/persisted/safety/public SDK gaps must populate material_blockers and affected cohort blockers and prevent cutover. Release qualifications stay open independently; they are not converted to deletion approval or waived gates."
+  ],
+  "material_blockers": [
+    "PENDING_CONSUMER_CUTOVER: consumer_inventory.json is a B-API-derived role/reason draft with no approved allowances. Stable B/provider file-set/hash refresh, exact import/loader historical-root review, final consumer hash binding and parent prepare/actual-deletion checks remain open. This is an intentional pending policy prerequisite, not a newly discovered native CLI/data/safety gap."
+  ],
+  "validation": {
+    "scope": "Read live original test ASTs and grouped method/assertion boundaries; inspect native sources and accepted reviews, fixture pins and Git history. Explicit ID partition is 941 with no overlap, cohort file/identity counts match 4/66, 14/258, 2/52, 9/234, 9/194 and 6/137. Every referenced Rust basename exists as a test in its original source file; evidence hashes match current files. All 85 registry version locators match Git blobs, byte lengths, SHA256 and ancestor reachability. The baseline coverage hash is unchanged. These are static registry checks, not dynamic proof from source-name presence.",
+    "execution": "No build, test suite, capture, installation, provider call or original Python import executed in Slice C. Historical/current test results are attributed references only.",
+    "cleanup": "No test/build trees, downloaded toolchains or owned bulk artifacts created; no staging, commits, configuration changes or deletions."
+  }
+}

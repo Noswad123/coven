@@ -9,6 +9,8 @@ from pathlib import Path
 import re
 import sys
 
+import retirement_policy
+
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = "tests/retirement/coverage.json"
@@ -38,8 +40,22 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def methods(path):
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+def source_bytes(root, name, sha256=None, *, store=None):
+    """Explicit source access; historical reads require a validated policy/store."""
+    if store is not None:
+        return store.read(name, sha256=sha256)
+    data = local_file(root, name).read_bytes()
+    if sha256 is not None and hashlib.sha256(data).hexdigest() != sha256:
+        raise ValueError(f"source digest mismatch: {name}")
+    return data
+
+
+def source_text(root, name, sha256=None, *, store=None):
+    return source_bytes(root, name, sha256, store=store).decode("utf-8")
+
+
+def methods(path, *, text=None):
+    tree = ast.parse(path.read_text(encoding="utf-8") if text is None else text, filename=str(path))
     result = {}
     for cls in tree.body:
         if isinstance(cls, ast.ClassDef):
@@ -52,14 +68,19 @@ def methods(path):
     return result
 
 
-def python_inventory(root):
+def python_inventory(root, sources=None, retired_paths=()):
     """Conservative file-level import closure, including literal child-code imports.
 
     Imports in setup, helpers and methods all apply to every method in that file.
     Conditional imports are not assumed unreachable. No imported code is executed.
     """
-    paths = sorted(set(root.glob("tests/*.py")) | set(root.glob("src/**/*.py")) | set(root.glob("runner/*.py")))
+    paths = (sorted(root / name for name in sources) if sources is not None else
+             sorted(set(root.glob("tests/*.py")) | set(root.glob("src/**/*.py")) | set(root.glob("runner/*.py"))))
     aliases = {}
+    for name in retired_paths:
+        if name.endswith(".py"):
+            aliases[name[:-3].replace("/", ".")] = name
+            aliases[Path(name).stem] = name
     for path in paths:
         name = path.relative_to(root).as_posix()
         if name.startswith("runner/"):
@@ -71,7 +92,7 @@ def python_inventory(root):
     for path in paths:
         name = path.relative_to(root).as_posix()
         imports, unknown_dynamic = set(), []
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=name)
+        tree = ast.parse(sources[name] if sources is not None else path.read_text(encoding="utf-8"), filename=name)
         trees = [tree]
         for node in ast.walk(tree):
             if isinstance(node, ast.Constant) and isinstance(node.value, str) and re.search(r"\b(from|import)\s+", node.value):
@@ -103,7 +124,7 @@ def python_inventory(root):
                         else:
                             unknown_dynamic.append(node.lineno)
         graph[name] = sorted({aliases[item] for item in imports if item in aliases})
-        direct[name] = sorted({item for item in imports if item.startswith("runner.")} | {
+        direct[name] = sorted({item for item in imports if item == "runner" or item.startswith("runner.")} | {
             f"runner.{item}" for item in imports if item in aliases and aliases[item].startswith("runner/")
         })
         external[name] = sorted(item for item in imports if item and item not in aliases and item != "runner"
@@ -116,13 +137,13 @@ def python_inventory(root):
             current = pending.pop()
             if current not in seen:
                 seen.add(current)
-                pending.extend(graph[current])
+                pending.extend(graph.get(current, []))
         result[name] = {
             "direct_runner_imports": direct[name],
             "local_imports": graph[name],
             "runner_dependencies": sorted(item for item in seen if item.startswith("runner/")),
-            "external_imports": sorted({item for dep in seen for item in external[dep]}),
-            "dynamic_import_files": sorted(dep for dep in seen if dynamic[dep]),
+            "external_imports": sorted({item for dep in seen for item in external.get(dep, [])}),
+            "dynamic_import_files": sorted(dep for dep in seen if dynamic.get(dep)),
         }
     return result
 
@@ -159,7 +180,7 @@ def rust_tokens(source, mask_strings=False):
             character = re.match(r"(?:b)?'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'", source[index:])
             if character:
                 end = index + character.end()
-                output.append(source[index:end])
+                output.append(" " * (end - index) if mask_strings else source[index:end])
             elif raw:
                 start = index + raw.end()
                 end = source.find('"' + raw[1], start)
@@ -237,7 +258,7 @@ def native_inventory(root, entries):
     return result
 
 
-def validate_active_oracle(root, provenance):
+def validate_active_oracle(root, provenance, *, store=None):
     """Check an explicit reviewed source link, not behavioral equivalence or Git history."""
     if "active_oracle" not in provenance:
         if "oracle_coven_sha256" in provenance:
@@ -282,10 +303,19 @@ def validate_active_oracle(root, provenance):
     if (active["historical_sha256"] != provenance.get("oracle_coven_sha256")
             or record["historical_capture"]["commit"] != provenance.get("source_head")):
         raise ValueError("active oracle historical capture linkage mismatch")
-    if digest(local_file(root, active["path"])) != active["sha256"]:
+    data = source_bytes(root, active["path"], store=store)
+    if hashlib.sha256(data).hexdigest() != active["sha256"]:
         raise ValueError("active oracle source drift")
     if record.get("approval_status") != "parent_approved":
         raise ValueError("active oracle transition is not parent approved")
+    if store is not None:
+        for key in ("from", "to", "historical_capture"):
+            endpoint = record[key]
+            store.read(active["path"], sha256=endpoint["sha256"])
+            matching = [item for item in store.registry["sources"]
+                        if item["path"] == active["path"] and item["sha256"] == endpoint["sha256"]]
+            if len(matching) != 1 or matching[0]["git"]["blob"] != endpoint["blob"]:
+                raise ValueError(f"active oracle {key} historical Git linkage mismatch")
 
 
 def independent_python_history(root, manifest):
@@ -372,7 +402,40 @@ def independent_python_history(root, manifest):
     return verified
 
 
-def audit(root, manifest):
+def audit(root, manifest, *, prepare_retirement=False, historical_git_dir=None, inspect_history=False, live=False):
+    root = Path(root).resolve()
+    if live and (prepare_retirement or historical_git_dir is not None or inspect_history):
+        raise ValueError("live audit cannot request historical operations or retirement readiness")
+    if inspect_history:
+        from retirement_sources import load_registry
+        return {"schema_version": 1, "mode": "historical_metadata_inspection", "certifying": False,
+                "retirement_ready": False, "source_bytes_verified": False,
+                "historical_sources": load_registry(root), "errors": []}
+    context = None if live else retirement_policy.load_policy(root, manifest, rust_tests)
+    store, historical_imports, historical_records = None, {}, []
+    if context is not None:
+        from retirement_sources import HistoricalSourceStore
+        store = HistoricalSourceStore(root, registry=context["registry"], git_dir=historical_git_dir)
+        historical_records = store.verify_all()
+        sources = {entry["path"]: store.text(entry["path"]) for entry in context["registry"]["sources"]
+                   if "cutover" in entry["roles"] and entry["path"].endswith(".py")}
+        historical_imports = python_inventory(root, sources)
+        for item in historical_imports.values():
+            item["source_lifecycle"] = "historical"
+        for name in context["policy"]["retired_paths"]:
+            if prepare_retirement:
+                path = retirement_policy.repository_path(root, name)
+                records = [item for item in historical_records if item["path"] == name]
+                expected = store.read(name, sha256=records[0]["sha256"]) if len(records) == 1 else store.read(name)
+                if not path.is_file() or path.read_bytes() != expected:
+                    raise ValueError(f"preparation requires matching live historical bytes: {name}")
+            else:
+                retirement_policy.absent_path(root, name)
+        from retirement_consumers import validate_runner_tree
+        runner_errors = validate_runner_tree(root, context["consumer_inventory"], context["policy"]["retired_paths"],
+                                             prepare=prepare_retirement)
+        if runner_errors:
+            raise ValueError("; ".join(runner_errors))
     if manifest["schema_version"] != 1:
         raise ValueError("unsupported ledger schema")
     errors, units, expected_ids = [], [], set()
@@ -392,9 +455,9 @@ def audit(root, manifest):
             if source in transitions:
                 raise ValueError(f"duplicate source transition: {source}")
             transitions[source] = (name, change)
-    imports = python_inventory(root)
+    imports = python_inventory(root, retired_paths=context["policy"]["retired_paths"] if context else ())
     try:
-        validate_active_oracle(root, manifest["provenance"])
+        validate_active_oracle(root, manifest["provenance"], store=store)
     except ValueError as error:
         errors.append(str(error))
     file_counts, categories = {}, Counter({key: 0 for key in CATEGORIES})
@@ -402,8 +465,8 @@ def audit(root, manifest):
         name = entry["path"]
         if name in file_counts or not re.fullmatch(r"tests/test_[a-z0-9_]+\.py", name):
             raise ValueError(f"duplicate/invalid baseline file: {name}")
-        path = local_file(root, name)
-        actual = methods(path)
+        path = root / name if store is not None else local_file(root, name)
+        actual = methods(path, text=source_text(root, name, store=store)) if store is not None else methods(path)
         baseline = [f"{cls}.{method}" for cls, names in entry["classes"].items() for method in names]
         if len(set(baseline)) != len(baseline):
             raise ValueError(f"duplicate baseline method: {name}")
@@ -424,7 +487,8 @@ def audit(root, manifest):
             errors.append(f"{name}: unaccepted source transition")
         if set(actual) != set(baseline):
             errors.append(f"{name}: method drift; missing={sorted(set(baseline) - set(actual))}; added={sorted(set(actual) - set(baseline))}")
-        if digest(path) != entry["sha256"]:
+        actual_digest = hashlib.sha256(source_bytes(root, name, store=store)).hexdigest() if store is not None else digest(path)
+        if actual_digest != entry["sha256"]:
             errors.append(f"{name}: assertion source drift; review before updating baseline hash")
         selected = {key: "D" for key in baseline}
         overridden = set()
@@ -469,7 +533,7 @@ def audit(root, manifest):
             counts[category] += 1
             units.append({"id": identity, "category": category, "status": status,
                           "obligation": manifest["default_obligation"], "candidate_native_tests": native,
-                          "review": review, **imports[name]})
+                          "review": review, **(historical_imports if store is not None else imports)[name]})
         if dict(counts) != entry["counts"]:
             errors.append(f"{name}: category count drift")
         file_counts[name] = dict(counts)
@@ -496,13 +560,20 @@ def audit(root, manifest):
         path = local_file(root, name)
         if set(methods(path)) != set(baseline):
             errors.append(f"{name}: supplemental method drift")
-        if digest(path) != entry["sha256"]:
+        expected_hash = entry["sha256"]
+        if context is not None and name in context["supplemental_transitions"]:
+            change = context["supplemental_transitions"][name]
+            old = store.read(name, sha256=change["old_sha256"])
+            if set(methods(root / name, text=old.decode("utf-8"))) != set(baseline):
+                errors.append(f"{name}: historical supplemental method drift")
+            expected_hash = change["new_sha256"]
+        if digest(path) != expected_hash:
             errors.append(f"{name}: supplemental assertion source drift")
         supplemental_ids.update(identities)
         supplemental_files[name] = len(baseline)
     discovered = {f"python::{path.relative_to(root).as_posix()}::{key.replace('.', '::', 1)}"
                   for path in sorted(root.glob("tests/test_*.py")) for key in methods(path)}
-    approved_ids = expected_ids | supplemental_ids
+    approved_ids = expected_ids | supplemental_ids if store is None or prepare_retirement else supplemental_ids
     if discovered != approved_ids:
         errors.append(f"original ID drift / supplemental inventory drift: missing={sorted(approved_ids - discovered)}, added={sorted(discovered - approved_ids)}")
     if len(expected_ids) != manifest["original_method_count"] or dict(categories) != manifest["category_counts"]:
@@ -528,6 +599,16 @@ def audit(root, manifest):
             errors.append(f"C file is not independently stdlib-only: {name}")
     native = native_inventory(root, manifest["native_integration_inventory"])
     errors.extend(finding for item in native for finding in item["findings"])
+    if context is not None:
+        errors.extend(f"retirement blocker: {blocker}" if str(blocker).startswith("PENDING_CONSUMER_CUTOVER:")
+                      else f"native product blocker: {blocker}" for blocker in context["blockers"]
+                      if not (prepare_retirement and str(blocker).startswith("PENDING_CONSUMER_CUTOVER:")))
+        retired_names = set(context["policy"]["retired_paths"])
+        for name, item in imports.items():
+            if name in retired_names and prepare_retirement:
+                continue
+            if item["runner_dependencies"] or item["direct_runner_imports"] or set(item["local_imports"]) & retired_names:
+                errors.append(f"active Python consumer of retired source: {name}")
     return {"schema_version": 1, "provenance": manifest["provenance"], "categories": dict(categories),
             "statuses": dict(sorted(Counter(unit["status"] for unit in units).items())),
             "file_counts": file_counts, "units": units, "independent_python": manifest["independent_python"],
@@ -537,6 +618,21 @@ def audit(root, manifest):
                                     "method_count": len(supplemental_ids)},
             "full_python_method_count": len(discovered),
             "python_inventory": imports, "native_integration_inventory": native,
+            **({"mode": "historical_retirement", "certifying": True,
+                "retirement_ready": not errors and not prepare_retirement and context.get("baseline_matches_frozen", True),
+                "preparation_verified": not errors and prepare_retirement and context.get("baseline_matches_frozen", True),
+                "baseline_matches_frozen": context.get("baseline_matches_frozen", True),
+                "source_bytes_verified": True, "historical_method_count": len(expected_ids),
+                "historical_dispositions": {"historical_implementation": len(expected_ids)},
+                "pending_cutover_blockers": [blocker for blocker in context["blockers"]
+                                            if str(blocker).startswith("PENDING_CONSUMER_CUTOVER:")],
+                "combined_historical_supplemental_method_count": len(expected_ids | supplemental_ids),
+                "active_python_method_count": len(discovered),
+                "historical_python_inventory": historical_imports,
+                "historical_sources": historical_records,
+                "source_lifecycle": "prepared_live" if prepare_retirement else "retired",
+                "release_qualifications": context["policy"]["release_qualifications"]} if context is not None else
+               {"mode": "live_audit", "certifying": False, "retirement_ready": False}),
             "native_inventory_scope": "static integration-source inventory only; not execution or library-dependency proof",
             "errors": sorted(set(errors))}
 
@@ -548,20 +644,37 @@ def main(argv=None):
     parser.add_argument("--summary", action="store_true", help="print human-readable counts")
     parser.add_argument("--json", action="store_true", help="print deterministic expanded obligation/import inventory")
     parser.add_argument("--require-complete", action="store_true", help="also reject every unresolved original obligation")
+    parser.add_argument("--require-retirement-ready", action="store_true", help="require verified historical retirement, not complete mapping")
+    parser.add_argument("--prepare-retirement", action="store_true", help="verify historical bytes against still-live sources; never certify deletion")
+    parser.add_argument("--inspect-history", action="store_true", help="noncertifying registry metadata inspection only")
+    parser.add_argument("--historical-git-dir", type=Path, help="explicit local historical object database (no fallback)")
+    parser.add_argument("--live-audit", action="store_true", help="explicit noncertifying live-source audit for synthetic/legacy roots")
     args = parser.parse_args(argv)
     try:
+        if args.live_audit and args.require_retirement_ready:
+            raise ValueError("live audit cannot require retirement readiness")
         manifest = json.loads(local_file(args.root, MANIFEST).read_text(encoding="utf-8"), object_pairs_hook=unique_object)
-        report = audit(args.root.resolve(), manifest)
+        report = audit(args.root.resolve(), manifest, prepare_retirement=args.prepare_retirement,
+                       historical_git_dir=args.historical_git_dir, inspect_history=args.inspect_history, live=args.live_audit)
     except (ValueError, OSError, KeyError, TypeError, SyntaxError) as error:
         print(f"retirement audit: {error}", file=sys.stderr)
         return 1
     if args.json:
         print(json.dumps(report, sort_keys=True, indent=2, ensure_ascii=True))
+    if args.inspect_history:
+        if not args.json:
+            print("Historical metadata inspection only; source bytes not verified; not retirement ready")
+        return int(args.require_retirement_ready or args.require_complete or args.prepare_retirement)
     if args.summary or not args.json:
         print(f"Original methods: {len(report['units'])} in {len(report['file_counts'])} files")
         supplemental = report["supplemental_python"]
         print(f"Supplemental Python methods: {supplemental['method_count']} in {len(supplemental['file_counts'])} files (not original mapping units)")
-        print(f"Full Python suite methods: {report['full_python_method_count']}")
+        if report.get("mode") == "historical_retirement":
+            print(f"Active Python methods: {report['active_python_method_count']}")
+            print(f"Combined historical/supplemental inventory: {report['combined_historical_supplemental_method_count']} (not current methods)")
+            print(f"Source lifecycle: {report['source_lifecycle']}; retirement ready: {report['retirement_ready']}")
+        else:
+            print(f"Full Python suite methods: {report['full_python_method_count']}")
         print("Categories: " + " ".join(f"{key}={report['categories'][key]}" for key in CATEGORIES))
         print("Statuses: " + " ".join(f"{key}={value}" for key, value in report["statuses"].items()))
         print(f"Independent stdlib Python files (C): {len(report['independent_python'])} active, "
@@ -572,6 +685,9 @@ def main(argv=None):
         print(report["native_inventory_scope"])
     for error in report["errors"]:
         print(error, file=sys.stderr)
+    if args.require_retirement_ready and not report.get("retirement_ready", False):
+        print("retirement not ready: approved policy, verified history, source absence and native contracts required", file=sys.stderr)
+        return 1
     if args.require_complete and any(unit["status"] != "mapped" or unit["category"] == "D" for unit in report["units"]):
         print("retirement incomplete: unresolved A/B/D obligations remain; candidate mappings are not assertion reviews", file=sys.stderr)
         return 1

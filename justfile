@@ -19,13 +19,19 @@ test-rust:
 test-rust-verbose:
     CARGO_BUILD_JOBS=2 cargo test --offline --locked -- --nocapture
 
+# Active native wrapper/dev-utility regressions, not the historical legacy suite.
+# Requires a built native CLI (test-rust builds it), or absolute COVEN_NATIVE_BIN.
+# Python remains required for independent references and development/audit tooling.
 test-python:
     PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -q
+
+test-retirement-tools:
+    PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tools/tests -q
 
 test-web:
     node --test clients/web/*.test.mjs
 
-test: test-rust test-python test-web
+test: test-rust test-python test-web test-retirement-tools require-retirement-ready
 
 check: fmt lint test
 
@@ -44,8 +50,17 @@ test-native-install:
     CARGO_BUILD_JOBS=2 cargo test --offline --locked --test native_install
 
 # Validate the frozen baseline and print counts without claiming retirement.
+# Historical source audit requires local Git objects; never fetches or recaptures.
 check-retirement-coverage:
     PYTHONDONTWRITEBYTECODE=1 python3 tools/retirement_coverage.py --check --summary
+
+# Historical provenance and orthogonal runner-retirement policy, not native credit.
+require-retirement-ready:
+    PYTHONDONTWRITEBYTECODE=1 python3 tools/retirement_coverage.py --check --summary --require-retirement-ready
+
+# Noncertifying historical inspection; not a substitute for the readiness gate.
+inspect-retirement-history:
+    PYTHONDONTWRITEBYTECODE=1 python3 tools/retirement_coverage.py --inspect-history
 
 # Intentionally red while obligations remain unresolved; not part of check.
 require-retirement-complete:

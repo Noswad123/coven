@@ -15,6 +15,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import retirement_coverage as coverage
+import retirement_policy
 
 
 INDEPENDENT_PYTHON_BASELINE = [
@@ -64,17 +65,17 @@ class ActiveOracleTransitionTests(unittest.TestCase):
                     "original_method_count": 0, "category_counts": dict.fromkeys(coverage.CATEGORIES, 0),
                     "candidate_mappings": {}, "independent_python": [], "independent_python_baseline": [],
                     "native_integration_inventory": []}
-        self.assertEqual(coverage.audit(self.root, manifest)["errors"], [])
+        self.assertEqual(coverage.audit(self.root, manifest, live=True)["errors"], [])
         self.record["approval_status"] = "pending_parent_review"
         self.pin_record()
-        self.assertEqual(coverage.audit(self.root, manifest)["errors"],
+        self.assertEqual(coverage.audit(self.root, manifest, live=True)["errors"],
                          ["active oracle transition is not parent approved"])
         manifest = copy.deepcopy(manifest)
         manifest["provenance"].pop("active_oracle")
-        self.assertEqual(coverage.audit(self.root, manifest)["errors"],
+        self.assertEqual(coverage.audit(self.root, manifest, live=True)["errors"],
                          ["missing active oracle transition for historical oracle"])
         manifest["provenance"] = {}
-        self.assertEqual(coverage.audit(self.root, manifest)["errors"], [])
+        self.assertEqual(coverage.audit(self.root, manifest, live=True)["errors"], [])
 
     def test_real_manifest_cannot_drop_active_oracle_even_with_changed_parseable_runner(self):
         manifest = json.loads((coverage.ROOT / coverage.MANIFEST).read_text(),
@@ -187,12 +188,33 @@ class RetirementCoverageTests(unittest.TestCase):
         cached.start()
         cls.addClassCleanup(cached.stop)
         cls.manifest = json.loads((coverage.ROOT / coverage.MANIFEST).read_text(), object_pairs_hook=coverage.unique_object)
+        cls.policy = retirement_policy.load_policy(coverage.ROOT, cls.manifest, coverage.rust_tests)
+        cls.store = None
+        if cls.policy is not None:
+            from retirement_sources import HistoricalSourceStore
+            cls.store = HistoricalSourceStore(coverage.ROOT, registry=cls.policy["registry"])
+            cls.store.verify_all()
         cls.report = coverage.audit(coverage.ROOT, cls.manifest)
         cls.fragments = {
             name: json.loads((coverage.ROOT / f"tests/retirement/reviews/{name}.json").read_text(),
                              object_pairs_hook=coverage.unique_object)
             for name in cls.new_batches
         }
+
+    @classmethod
+    def source_bytes(cls, name, sha256=None):
+        historical = cls.store is not None and any(
+            entry["path"] == name
+            for entry in cls.store.registry["sources"])
+        return coverage.source_bytes(coverage.ROOT, name, sha256, store=cls.store if historical else None)
+
+    @classmethod
+    def source_text(cls, name, sha256=None):
+        return cls.source_bytes(name, sha256).decode("utf-8")
+
+    @classmethod
+    def source_digest(cls, name, sha256=None):
+        return hashlib.sha256(cls.source_bytes(name, sha256)).hexdigest()
 
     def test_frozen_original_ledger_content_and_id_fingerprint(self):
         ids = sorted(unit["id"] for unit in self.report["units"])
@@ -353,12 +375,12 @@ class RetirementCoverageTests(unittest.TestCase):
                 source = fragment["original_source"]
                 entry = next(entry for entry in self.manifest["files"] if entry["path"] == source["path"])
                 self.assertEqual(entry["sha256"], source["sha256"])
-                self.assertEqual(coverage.digest(coverage.ROOT / source["path"]), source["sha256"])
+                self.assertEqual(self.source_digest(source["path"], source["sha256"]), source["sha256"])
                 selected = {identity: review for identity, review in self.manifest["reviews"].items()
                             if identity.split("::")[1] == source["path"]}
                 self.assertEqual(selected, fragment["reviews"])
-                source_text = (coverage.ROOT / source["path"]).read_text()
-                methods = coverage.methods(coverage.ROOT / source["path"])
+                source_text = self.source_text(source["path"])
+                methods = coverage.methods(coverage.ROOT / source["path"], text=source_text)
                 for identity, review in selected.items():
                     unit = units[identity]
                     category = review.get("category", review.get("category_suggestion"))
@@ -379,7 +401,7 @@ class RetirementCoverageTests(unittest.TestCase):
                         self.assertEqual(hashlib.sha256(segment.encode()).hexdigest(), review["method_sha256"])
                 if "reference_implementation" in fragment:
                     reference = fragment["reference_implementation"]
-                    self.assertEqual(coverage.digest(coverage.ROOT / reference["path"]), reference["sha256"])
+                    self.assertEqual(self.source_digest(reference["path"], reference["sha256"]), reference["sha256"])
         handoffs = [unit for unit in units.values() if unit["id"].split("::")[1] == "tests/test_handoffs.py"]
         schema = [unit for unit in handoffs if unit["id"].split("::")[2] == "SchemaTests"]
         self.assertEqual(len(schema), 5)
@@ -419,11 +441,11 @@ class RetirementCoverageTests(unittest.TestCase):
         for name, sha256 in provenance["source_sha256"].items():
             # These two source pins describe historical capture, not the new native test source.
             if name not in {"src/launch/tests.rs", "src/launch/oracle.py"}:
-                self.assertEqual(coverage.digest(coverage.ROOT / name), sha256)
+                self.assertEqual(self.source_digest(name, sha256), sha256)
         self.assertEqual(coverage.digest(coverage.ROOT / provenance["capture_tool"]), provenance["capture_tool_sha256"])
         self.assertEqual(len(provenance["original_methods"]), 13)
-        source = (coverage.ROOT / "tests/test_launch.py").read_text()
-        methods = coverage.methods(coverage.ROOT / "tests/test_launch.py")
+        source = self.source_text("tests/test_launch.py")
+        methods = coverage.methods(coverage.ROOT / "tests/test_launch.py", text=source)
         for method, evidence in provenance["original_methods"].items():
             node = methods[f"LaunchTests.{method}"]
             self.assertEqual([node.lineno, node.end_lineno], evidence["lines"])
@@ -511,7 +533,11 @@ class RetirementCoverageTests(unittest.TestCase):
         self.assertIn("mapped=90 unresolved=851", out.getvalue())
         self.assertIn("Original methods: 941", out.getvalue())
         self.assertIn("Supplemental Python methods: 38 in 3 files", out.getvalue())
-        self.assertIn("Full Python suite methods: 979", out.getvalue())
+        if self.policy is None:
+            self.assertIn("Full Python suite methods: 979", out.getvalue())
+        else:
+            self.assertIn("Active Python methods: 38", out.getvalue())
+            self.assertIn("Combined historical/supplemental inventory: 979 (not current methods)", out.getvalue())
         self.assertIn("Independent stdlib Python files (C): 4 active, 1 retired, 5 historical", out.getvalue())
         self.assertIn("retirement incomplete", err.getvalue())
 
@@ -605,18 +631,18 @@ class RetirementCoverageTests(unittest.TestCase):
                            "counts": {"A": 0, "B": 1, "C": 0, "D": 0},
                            "overrides": [{"class": "Sample", "category": "B", "methods": ["test_original"]}]}],
             }
-            before = coverage.audit(root, manifest)
+            before = coverage.audit(root, manifest, live=True)
             review = {"status": "mapped", "assertion_review": "Explicit reviewed substitute.", "native_tests": native}
             (reviews / "newly_approved.json").write_text(json.dumps({"reviews": {identity: review}}))
             (root / coverage.MANIFEST).write_text(json.dumps(manifest))
-            self.assertEqual(coverage.audit(root, manifest), before)
+            self.assertEqual(coverage.audit(root, manifest, live=True), before)
             self.assertEqual(before["errors"], [])
             self.assertEqual(before["statuses"], {"unresolved": 1})
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(coverage.main(["--root", directory, "--check"]), 0)
-                self.assertEqual(coverage.main(["--root", directory, "--require-complete"]), 1)
+                self.assertEqual(coverage.main(["--root", directory, "--live-audit", "--check"]), 0)
+                self.assertEqual(coverage.main(["--root", directory, "--live-audit", "--require-complete"]), 1)
             manifest["reviews"][identity] = review
-            accepted = coverage.audit(root, manifest)
+            accepted = coverage.audit(root, manifest, live=True)
             self.assertEqual(accepted["errors"], [])
             self.assertEqual(accepted["statuses"], {"mapped": 1})
 
@@ -636,7 +662,7 @@ class RetirementCoverageTests(unittest.TestCase):
                 "independent_python": ["tests/indirect.py"],
                 "native_integration_inventory": [],
             }
-            self.assertEqual(coverage.audit(root, manifest)["errors"],
+            self.assertEqual(coverage.audit(root, manifest, live=True)["errors"],
                              ["C file is not independently stdlib-only: tests/indirect.py"])
 
     def test_ast_closure_handles_cycles_aliases_and_child_scripts_without_execution(self):
@@ -673,9 +699,13 @@ class RetirementCoverageTests(unittest.TestCase):
             self.assertEqual(set(actual), {f"{cls}.{method}" for cls, names in entry["classes"].items()
                                            for method in names})
             actual_ids.extend(f"python::{path}::{key.replace('.', '::', 1)}" for key in actual)
-            self.assertEqual(coverage.digest(coverage.ROOT / path), entry["sha256"])
+            self.assertEqual(self.source_digest(path, entry["sha256"]), entry["sha256"])
+            transition = self.policy["supplemental_transitions"].get(path) if self.policy else None
+            self.assertEqual(coverage.digest(coverage.ROOT / path), transition["new_sha256"] if transition else entry["sha256"])
         self.assertEqual(supplemental["ids"], sorted(actual_ids))
-        self.assertEqual(self.report["full_python_method_count"], 979)
+        self.assertEqual(self.report["full_python_method_count"], 38 if self.policy else 979)
+        if self.policy:
+            self.assertEqual(self.report["combined_historical_supplemental_method_count"], 979)
         entry = entries["tests/test_wrapper.py"]
         self.assertEqual(entry["source_main_commit"], "649324cda16915a4a5cf8e9746f02c32f6b77f59")
         self.assertEqual(entry["original_main_sha256"],
@@ -714,8 +744,8 @@ class RetirementCoverageTests(unittest.TestCase):
         original_methods = coverage.methods
         for entry in self.manifest["supplemental_python"]:
             for change in ("add", "rename", "remove"):
-                def changed_methods(path):
-                    actual = original_methods(path)
+                def changed_methods(path, **kwargs):
+                    actual = original_methods(path, **kwargs)
                     if path.name == Path(entry["path"]).name:
                         if change != "add":
                             actual.pop(next(iter(actual)))
@@ -799,7 +829,7 @@ class RetirementCoverageTests(unittest.TestCase):
                 self.assertEqual(entry["original_sha256"], change["old_sha256"])
                 self.assertNotEqual(entry["original_sha256"], entry["sha256"])
                 self.assertEqual(entry["sha256"], change["new_sha256"])
-                self.assertEqual(coverage.digest(coverage.ROOT / entry["path"]), entry["sha256"])
+                self.assertEqual(self.source_digest(entry["path"]), entry["sha256"])
                 self.assertEqual(len(change["method_ids"]), 1)
                 self.assertIn(change["method_ids"][0], [
                     f"{Path(entry['path']).stem}.{cls}.{method}"
@@ -825,8 +855,8 @@ class RetirementCoverageTests(unittest.TestCase):
                 continue
             with self.subTest(path=entry["path"]), tempfile.TemporaryDirectory() as directory:
                 source = coverage.ROOT / entry["path"]
-                source_hash = coverage.digest(source)
-                tree = ast.parse(source.read_text())
+                source_hash = self.source_digest(entry["path"])
+                tree = ast.parse(self.source_text(entry["path"]))
                 method = next(node for cls in tree.body if isinstance(cls, ast.ClassDef)
                               for node in cls.body if isinstance(node, ast.FunctionDef)
                               and node.name.startswith("test_"))
@@ -837,10 +867,16 @@ class RetirementCoverageTests(unittest.TestCase):
                 def redirect(root, name):
                     return changed if name == entry["path"] else original_local_file(root, name)
 
-                with mock.patch.object(coverage, "local_file", side_effect=redirect):
+                original_source_bytes = coverage.source_bytes
+
+                def redirect_bytes(root, name, sha256=None, *, store=None):
+                    return changed.read_bytes() if name == entry["path"] else original_source_bytes(root, name, sha256, store=store)
+
+                with mock.patch.object(coverage, "local_file", side_effect=redirect), mock.patch.object(
+                        coverage, "source_bytes", side_effect=redirect_bytes):
                     errors = coverage.audit(coverage.ROOT, self.manifest)["errors"]
                 self.assertEqual(errors, [f"{entry['path']}: assertion source drift; review before updating baseline hash"])
-                self.assertEqual(coverage.digest(source), source_hash)
+                self.assertEqual(self.source_digest(entry["path"]), source_hash)
         self.assertEqual(self.manifest, before)
         self.assertEqual(coverage.digest(coverage.ROOT / coverage.MANIFEST), ledger_hash)
 
@@ -882,9 +918,9 @@ class RetirementCoverageTests(unittest.TestCase):
                            "classes": {"Sample": ["test_original"]},
                            "counts": {"A": 0, "B": 0, "C": 0, "D": 1}}],
             }
-            self.assertEqual(coverage.audit(root, manifest)["errors"], [])
+            self.assertEqual(coverage.audit(root, manifest, live=True)["errors"], [])
             path.write_text("class Sample:\n    def test_replacement(self):\n        assert True\n")
-            errors = coverage.audit(root, manifest)["errors"]
+            errors = coverage.audit(root, manifest, live=True)["errors"]
             self.assertTrue(any("method drift" in error for error in errors))
             self.assertTrue(any("original ID drift" in error for error in errors))
 
