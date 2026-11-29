@@ -464,7 +464,42 @@ fn close(child: &mut Child) {
 struct ReceiptKit {
     stop: Arc<AtomicBool>,
     polls: Arc<std::sync::atomic::AtomicUsize>,
+    empty_connections: Arc<std::sync::atomic::AtomicUsize>,
     worker: Option<thread::JoinHandle<usize>>,
+}
+
+const RECEIPT_FRAME_LIMIT: usize = 128 * 1024;
+
+fn receipt_frame(reader: &mut impl Read) -> std::io::Result<Option<Vec<u8>>> {
+    let mut frame = Vec::new();
+    loop {
+        let mut byte = [0];
+        match reader.read(&mut byte) {
+            // view_call_guarded connects before checking its final publication
+            // fence/cancellation. An unsent call has no request to handle.
+            Ok(0) if frame.is_empty() => return Ok(None),
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "partial receipt fixture frame",
+                ));
+            }
+            Ok(_) => {
+                frame.push(byte[0]);
+                if frame.len() > RECEIPT_FRAME_LIMIT {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "receipt fixture frame limit",
+                    ));
+                }
+                if byte[0] == b'\n' {
+                    return Ok(Some(frame));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 impl ReceiptKit {
@@ -475,6 +510,8 @@ impl ReceiptKit {
         let cancelled = stop.clone();
         let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let polled = polls.clone();
+        let empty_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let empty = empty_connections.clone();
         let worker = thread::spawn(move || {
             let mut revision = 0;
             let mut calls = 0;
@@ -493,16 +530,10 @@ impl ReceiptKit {
                 stream
                     .set_write_timeout(Some(Duration::from_secs(1)))
                     .unwrap();
-                let mut frame = Vec::new();
-                loop {
-                    let mut byte = [0];
-                    stream.read_exact(&mut byte).unwrap();
-                    frame.push(byte[0]);
-                    assert!(frame.len() <= 128 * 1024);
-                    if byte[0] == b'\n' {
-                        break;
-                    }
-                }
+                let Some(frame) = receipt_frame(&mut stream).unwrap() else {
+                    empty.fetch_add(1, Ordering::Release);
+                    continue;
+                };
                 let request: serde_json::Value = serde_json::from_slice(&frame).unwrap();
                 let result = match request["method"].as_str().unwrap() {
                     "session.snapshot" => {
@@ -534,14 +565,167 @@ impl ReceiptKit {
         Self {
             stop,
             polls,
+            empty_connections,
             worker: Some(worker),
         }
+    }
+
+    fn finish(&mut self) -> thread::Result<usize> {
+        self.stop.store(true, Ordering::Release);
+        self.worker.take().unwrap().join()
     }
 }
 impl Drop for ReceiptKit {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        self.worker.take().unwrap().join().unwrap();
+        if self.worker.is_some() {
+            if let Err(failure) = self.finish() {
+                if thread::panicking() {
+                    eprintln!("receipt fixture worker also failed during cleanup");
+                } else {
+                    std::panic::resume_unwind(failure);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn receipt_fixture_accepts_unsent_fence_and_cancel_connections_without_retry() {
+    use crate::observation_socket::{Cancel, Delivery, Failure, NoCancel, ReadBudget, ReadMethod};
+    use std::cell::Cell;
+    struct Cancelled(Cell<bool>);
+    impl Cancel for Cancelled {
+        fn interrupted(&self) -> bool {
+            self.0.get()
+        }
+    }
+    let temp = fixture();
+    let api = temp.path().join("a.sock");
+    let mut kit = ReceiptKit::new(&api);
+    let endpoint = selected(&api);
+    for cancel in [false, true] {
+        let cancelled = Cancelled(Cell::new(false));
+        let guards = Cell::new(0);
+        let failure = observation_socket::view_call_guarded(
+            &endpoint,
+            "integration.view.poll",
+            &serde_json::json!({}),
+            Instant::now() + Duration::from_secs(5),
+            &cancelled,
+            &|_, _| panic!("an unsent request cannot have a reply"),
+            &|| {
+                guards.set(guards.get() + 1);
+                if cancel {
+                    cancelled.0.set(true);
+                    Ok(())
+                } else {
+                    Err(Failure::new("presentation_refresh_needed"))
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(failure.delivery, Delivery::Unsent);
+        assert_eq!(
+            failure.code,
+            if cancel {
+                "interrupted"
+            } else {
+                "presentation_refresh_needed"
+            }
+        );
+        assert_eq!(failure.interrupted, cancel);
+        assert_eq!(guards.get(), 1);
+    }
+    let reply = observation_socket::read(
+        api.to_str().unwrap(),
+        ReadMethod::Snapshot,
+        &serde_json::json!({}),
+        Instant::now() + Duration::from_secs(5),
+        &mut ReadBudget::new(1024 * 1024),
+        &NoCancel,
+    )
+    .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&reply.payload).unwrap();
+    assert_eq!(value["id"], reply.request_id);
+    assert_eq!(value["result"]["type"], "session_snapshot");
+    assert_eq!(kit.finish().unwrap(), 1);
+    assert_eq!(kit.empty_connections.load(Ordering::Acquire), 2);
+    assert_eq!(kit.polls.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn receipt_fixture_framing_only_accepts_empty_eof_and_preserves_bounds_and_errors() {
+    use std::io::{self, Cursor};
+    assert!(receipt_frame(&mut Cursor::new(b"")).unwrap().is_none());
+    for bytes in [b"{".as_slice(), b"{}"] {
+        assert_eq!(
+            receipt_frame(&mut Cursor::new(bytes)).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+    let mut frame = vec![b' '; RECEIPT_FRAME_LIMIT - 1];
+    frame.push(b'\n');
+    assert_eq!(
+        receipt_frame(&mut Cursor::new(&frame))
+            .unwrap()
+            .unwrap()
+            .len(),
+        RECEIPT_FRAME_LIMIT
+    );
+    frame.insert(0, b' ');
+    assert_eq!(
+        receipt_frame(&mut Cursor::new(frame)).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    struct Failed(io::ErrorKind);
+    impl Read for Failed {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::from(self.0))
+        }
+    }
+    for kind in [io::ErrorKind::TimedOut, io::ErrorKind::ConnectionReset] {
+        assert_eq!(receipt_frame(&mut Failed(kind)).unwrap_err().kind(), kind);
+    }
+}
+
+#[test]
+fn receipt_fixture_protocol_failures_remain_fatal_without_masking_primary_unwind() {
+    for primary in [false, true] {
+        for bytes in [
+            b"{".as_slice(),
+            b"not-json\n",
+            br#"{"id":"r","method":"unexpected","params":{}}
+"#,
+        ] {
+            let temp = fixture();
+            let api = temp.path().join("a.sock");
+            let failure = std::panic::catch_unwind(|| {
+                let kit = ReceiptKit::new(&api);
+                let mut stream = UnixStream::connect(&api).unwrap();
+                stream.write_all(bytes).unwrap();
+                drop(stream);
+                let end = Instant::now() + Duration::from_secs(3);
+                while !kit.worker.as_ref().unwrap().is_finished() {
+                    assert!(
+                        Instant::now() < end,
+                        "receipt fixture did not reject invalid input"
+                    );
+                    thread::sleep(Duration::from_millis(2));
+                }
+                assert_eq!(kit.empty_connections.load(Ordering::Acquire), 0);
+                if primary {
+                    panic!("primary receipt assertion");
+                }
+                drop(kit);
+            })
+            .unwrap_err();
+            if primary {
+                assert_eq!(
+                    failure.downcast_ref::<&str>(),
+                    Some(&"primary receipt assertion")
+                );
+            }
+        }
     }
 }
 
@@ -587,6 +771,7 @@ fn normal_slow_commit_acknowledges_after_commit_without_retry() {
                     String::from_utf8_lossy(&output.stderr)
                 );
             } else {
+                assert!(!output.status.success());
                 assert!(
                     String::from_utf8_lossy(&output.stderr).contains("agent_delivery_uncertain")
                 );
@@ -631,15 +816,21 @@ fn normal_slow_commit_acknowledges_after_commit_without_retry() {
             assert!(Instant::now() < end, "runtime shutdown timed out");
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(children.0[0].try_wait().unwrap().unwrap().success());
+        let status = children.0[0].try_wait().unwrap().unwrap();
         let mut trace = String::new();
         children.0[0]
             .stderr
             .as_mut()
             .unwrap()
+            .take(64 * 1024 + 1)
             .read_to_string(&mut trace)
             .unwrap();
+        assert!(trace.len() <= 64 * 1024, "runtime trace limit exceeded");
         assert!(!trace.contains("fixture-"));
+        assert!(
+            status.success(),
+            "runtime exit at delay_ms={delay}: {status}\n{trace}"
+        );
         assert!(
             trace
                 .lines()
@@ -713,14 +904,18 @@ fn normal_expired_receive_budget_never_enters_handler() {
         assert!(Instant::now() < end, "runtime shutdown timed out");
         thread::sleep(Duration::from_millis(5));
     }
-    assert!(children.0[0].try_wait().unwrap().unwrap().success());
+    let status = children.0[0].try_wait().unwrap().unwrap();
     let mut trace = String::new();
     children.0[0]
         .stderr
         .as_mut()
         .unwrap()
+        .take(64 * 1024 + 1)
         .read_to_string(&mut trace)
         .unwrap();
+    assert!(trace.len() <= 64 * 1024, "runtime trace limit exceeded");
+    assert!(!trace.contains("fixture-"));
+    assert!(status.success(), "runtime exit: {status}\n{trace}");
     assert!(trace.contains("received"));
     assert!(trace.contains("agent_connection_timeout"));
     assert!(!trace.contains("admitted"));
