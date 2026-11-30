@@ -196,14 +196,18 @@ available without opening the checkout. Neither command enables execution.
 
 ## Related files
 
-- [runner/repositories.py](../../runner/repositories.py): authority, Git observation,
+The retired Python APIs and original tests below are HISTORICAL only. Current
+native registration is owned by [src/repositories.rs](../../src/repositories.rs);
+the CLI, schema and safety requirements remain unchanged.
+
+- [HISTORICAL runner/repositories.py](../../tests/retirement/historical_sources.json): authority, Git observation,
   immutable publication and retry contract.
-- [runner/coven.py](../../runner/coven.py): repository CLI parser, handlers and exit mapping.
-- [runner/storage.py](../../runner/storage.py) and [STORAGE_CONTRACT.md](STORAGE_CONTRACT.md):
+- [HISTORICAL runner/coven.py](../../tests/retirement/historical_sources.json): repository CLI parser, handlers and exit mapping.
+- [HISTORICAL runner/storage.py](../../tests/retirement/historical_sources.json) and [STORAGE_CONTRACT.md](STORAGE_CONTRACT.md):
   shared workspace lock and single-file publication primitives.
-- [tests/test_repositories.py](../../tests/test_repositories.py): disposable Git/core
+- [HISTORICAL tests/test_repositories.py](../../tests/retirement/historical_sources.json): disposable Git/core
   regression fixtures and deterministic subprocess-boundary tests.
-- [tests/test_repository_commands.py](../../tests/test_repository_commands.py): CLI,
+- [HISTORICAL tests/test_repository_commands.py](../../tests/retirement/historical_sources.json): CLI,
   wrapper, authority preservation, concurrency, and process-death regressions.
 - [TASK_GRAPH_CONTRACT.md](TASK_GRAPH_CONTRACT.md),
   [EXECUTION_INTENT_CONTRACT.md](EXECUTION_INTENT_CONTRACT.md), and

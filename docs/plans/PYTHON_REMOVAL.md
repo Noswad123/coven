@@ -2,9 +2,12 @@
 
 ## Goal and boundary
 
-Remove the old `runner/` implementation and the automatic test dependencies that
-still execute it, without losing useful behavior or assertion coverage. The
-installed product is already native Rust; this is development-oracle cleanup.
+The old `runner/` implementation and its automatic test dependencies are removed.
+All three retirement phases are **done** under the user-approved historical API /
+test-execution policy. The installed product remains native Rust, with no runner
+fallback or relocated Python implementation. See the
+[historical-cutover closeout](../changelog/2026-11-27-python-retirement-historical-cutover.md)
+for the parent-approved validation and explicit qualification limits.
 
 Independent stdlib development utilities, such as the native installer and
 read-only audit, are a separate policy boundary. Removing the legacy implementation
@@ -26,10 +29,11 @@ bytes; explicitly disposition Python-only contracts rather than deleting tests.
 2. **Integration native-fixture / CLI-workflow layer — closed.** All 26 former
    runner-backed targets are native; all 26 old parent harnesses are deleted.
    Source and integration Cargo legacy-dependency layers are now closed together.
-3. **Historical-evidence audit cutover — next, before runner deletion.** Review
-   original Python API/compatibility obligations and development recipes, resolve or
-   explicitly disposition all 941 original obligations, transition the audit's
-   live-source requirements, then satisfy runner-deletion and platform gates.
+3. **Historical-evidence audit cutover — closed.** All 941 identities have approved
+   historical dispositions on a separate axis from native equivalence. Verified
+   local Git data replaces live-source requirements; the entire runner tree and
+   44 original test sources are absent. Platform/install/release qualification
+   remains open, not a requirement to restore the retired implementation.
 
 ## Current snapshot — 2026-11-27
 
@@ -44,14 +48,17 @@ bytes; explicitly disposition Python-only contracts rather than deleting tests.
 | Runner-dependent source-local Python files | 21 | **0** |
 | Python-launching integration targets | 29 | **2** |
 | Runner-backed integration targets | 27 | **0** |
-| Legacy runner modules / tracked bytecode files | 25 / 1 | **25 / 1** |
+| Legacy runner modules / tracked bytecode files | 25 / 1 | **0 / 0** |
+| Original active Python test source files | 44 | **0** |
+| Remaining active Python methods / files | — | **38 / 3** |
 | Independent helper registry: active / retired / historical | 5 / 0 / 5 | **4 / 1 / 5** |
 
-The original checklist remains **941 methods in 44 files**. Its source pins and
-IDs are unchanged. Supplemental tests remain separate: 38 methods, for a total
-979-method Python inventory. An unresolved requirement is not necessarily a
-missing feature; some need evidence, some need additional tests, and Python-only
-API obligations need an explicit disposition rather than invented Rust objects.
+The original checklist remains **941 historical methods in 44 historical files**;
+`coverage.json` is byte-unchanged. Supplemental discovery executes only 38 methods
+in three files (wrapper 5, installer 21, environment 12). The combined **979** is a
+historical-plus-active inventory, not a currently executed suite. Native mapping
+stays **90 mapped / 851 unresolved**, categories **A62/B29/C0/D850**: historical
+disposition is not 851 new native mappings or 851 missing product features.
 
 Constructor counts are lexical, not complete execution counts. They use the
 auditor's comment-aware Rust tokenization and
@@ -255,44 +262,54 @@ fault tests)** in checkout and fresh source package, two package tests in both t
 and 53 audit-tool tests. See the [single integration closeout](../changelog/2026-11-27-python-retirement-integration-layer.md)
 for provenance, checkout-only evidence cost, runtime-absence controls and Linux limits.
 
-## Next layer
+## Historical cutover completed; remaining work
 
-Phase 3 is **historical-evidence audit cutover**, not immediate runner deletion.
-Group contract-level native evidence and legacy-only dispositions; do not turn 851
-unresolved reviews into per-method microtasks or call them 851 missing features.
-Explicitly review original Python API/compatibility obligations and development
-recipes (including original-test Python execution in `just check`). Preserve frozen
-original identities, source hashes and capture provenance while designing the
-auditor's historical-evidence transition. Cargo having no legacy calls does not
-discharge those obligations or authorize deletion of the 25 runner modules.
+The [approved policy review](../../tests/retirement/reviews/historical_audit_cutover.json)
+and [parent-approved validation](../../tests/retirement/reviews/historical_retirement_validation.json)
+close phase 3. Actual prepare passed before deletion; final historical readiness
+passed afterward. Exactly 25 runner modules, one tracked `.pyc`, 20 reviewed
+untracked runner caches and 44 original test sources were deleted; `runner/` is
+entirely absent. These 25 modules are separate from the earlier 49-helper metric.
+Native CLI, persisted formats, public SDK and safety obligations remain retained.
+
+Intentional independent Python comparisons/utilities remain. Historical method
+mapping can be extended optionally; do not turn 851 unresolved entries into a new
+source-deletion backlog. Two user-deferred Kit UI workflows, five existing opt-in
+external-producer checks, Firefox checks and macOS/MSRV/install/release
+qualification remain open. No next step calls for removing or restoring runner.
+Earlier completed-batch paragraphs above record what remained **at those dates**.
 
 ## Required deletion gates
 
-- [ ] Preserve or explicitly disposition every original assertion, subcase,
+- [x] Preserve or explicitly disposition every original assertion, subcase,
   failure boundary, no-effect guarantee and API/platform limitation. Accept
   mappings only after independent review; retain genuine gaps.
-- [ ] Account separately for source-local and inline oracle scenarios, parent
+- [x] Account separately for source-local and inline oracle scenarios, parent
   harnesses, generated Python producers, compile-time includes and regeneration
   tools. They are not all counted by the 941 original methods.
-- [ ] Remove automatic dependencies on the current runner from native tests,
+- [x] Remove automatic dependencies on the current runner from native tests,
   integration targets, build/package inputs and development recipes. A retained
   optional freezer may require a deliberately selected historical checkout, not
   silently fall back to the current runner.
 - [ ] Run the appropriate complete native gates with the interpreter unavailable,
   plus installed/package and platform checks required by existing policy. Record
   unresolved environments rather than declaring them qualified from Linux tests.
-- [ ] Deliberately transition the auditor from requiring live original Python
+- [x] Deliberately transition the auditor from requiring live original Python
   files to validating retained historical evidence and accepted native reviews.
   Its current hash/AST requirements must not be disabled early just to permit
   deletion. Preserve original identities and capture provenance after that cutover.
-- [ ] Delete all 25 runner modules and the tracked `.pyc`, then prove no active
+- [x] Delete all 25 runner modules and the tracked `.pyc`, then prove no active
   consumer or copied implementation remains. Update docs and package assertions
   together. Remove now-obsolete regression harnesses only when their coverage is
   genuinely replaced or their Python-specific contract explicitly retired.
 
-The audit's ordinary success verifies integrity, not deletion readiness.
-`--require-complete` still fails for **851 unresolved obligations**. No source
-removal, deployment or Git operation is authorized merely by this plan.
+The unchecked combined platform/package gate above remains a release qualification;
+it does not undo the separately approved source retirement. Linux evidence and
+the two UI deferrals are qualified in the closeout, not universal interpreter-free
+or platform acceptance. `--check --summary --require-retirement-ready` passes;
+`--require-complete` remains intentionally red for **851 unresolved mappings** and
+no longer blocks source retirement. This plan authorizes no new deployment or Git
+operation.
 
 ## Evidence and related guidance
 

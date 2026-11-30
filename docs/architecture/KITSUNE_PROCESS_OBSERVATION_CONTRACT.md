@@ -179,7 +179,11 @@ the artificial malformed-legacy payloads exercised by this slice's offline tests
 
 ## Related files
 
-- [runner/kitsune_observation.py](../../runner/kitsune_observation.py) — shared decoder and separate snapshot contracts.
-- [runner/kitsune_process_observation.py](../../runner/kitsune_process_observation.py) — process brackets and recognition.
-- [runner/group_publisher.py](../../runner/group_publisher.py), [GROUPS_CONTRACT.md](GROUPS_CONTRACT.md) — conditional initial snapshot validation and publication fences.
-- [tests/test_process_snapshot_contract.py](../../tests/test_process_snapshot_contract.py) — generic projection and strict-path regressions.
+The retired Python APIs and original tests below are HISTORICAL only. Current
+native process observation is owned by [src/kitsune_observation.rs](../../src/kitsune_observation.rs);
+the CLI, schema and safety requirements remain unchanged.
+
+- [HISTORICAL runner/kitsune_observation.py](../../tests/retirement/historical_sources.json) — shared decoder and separate snapshot contracts.
+- [HISTORICAL runner/kitsune_process_observation.py](../../tests/retirement/historical_sources.json) — process brackets and recognition.
+- [HISTORICAL runner/group_publisher.py](../../tests/retirement/historical_sources.json), [GROUPS_CONTRACT.md](GROUPS_CONTRACT.md) — conditional initial snapshot validation and publication fences.
+- [HISTORICAL tests/test_process_snapshot_contract.py](../../tests/retirement/historical_sources.json) — generic projection and strict-path regressions.

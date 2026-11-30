@@ -5,7 +5,8 @@
 `coven init` seeds inspectable workspace files. The product CLI is native Rust;
 it supports blank, embedded `interactive-demo` and custom directory
 examples through a relocatable, read-only `AssetBundle`, without Python fallback.
-Python source is retained only as a development oracle, not an installed runtime.
+The legacy Python runner is removed; independent Python development utilities and
+comparisons remain, not an installed runtime or runner fallback.
 
 ## API / Interfaces
 
@@ -151,14 +152,15 @@ native passes via split validation**, not one fresh all-command green run, plus
 the standalone **941 Python tests in 191.978s** and **22 tool tests in 156.071s**.
 Ready for local review and manual native use within documented profiles. macOS and actual Homebrew
 install/upgrade have not run, and the formula remains an unpromoted candidate.
-Native production cutover does not close non-UTF-8/finite-cap policy or authorize
-source-oracle deletion, source push or merge. The full 941-test Python-oracle suite
-requires the checkout and development Python tooling, not the installed product
-or a standalone Cargo source package. The current source audit is **90 mapped /
-851 unresolved**; unresolved IDs gate retirement review, not 851 missing product
-features. Both Cargo legacy-runner dependency layers are now closed, but independent
-Python comparisons and the original Python suite remain. Historical acceptance
-does not authorize new commits, pushes or merges.
+Current [historical retirement](../docs/changelog/2026-11-27-python-retirement-historical-cutover.md)
+is complete under explicit user approval: the entire runner tree and 44 original
+test sources are absent. The 941 original methods are historical, not current test
+discovery; only 38 supplemental methods in three files remain active. The unchanged
+ledger is **90 mapped / 851 unresolved**, separate from approved historical
+dispositions, not 851 new native mappings or missing product features. Independent
+Python comparisons/utilities remain intentional. Two Kit UI deferrals and external
+producer/macOS/MSRV/install/release qualification remain open; historical acceptance
+authorizes no new commits, pushes or merges.
 
 ## Related files
 
@@ -171,6 +173,7 @@ does not authorize new commits, pushes or merges.
 - `tests/example_assets_workflow.rs`, `tests/native_install.rs`: independent asset and staged relocation coverage.
 - `tests/init.rs`, `tests/support/integration_workspace_init.rs`: native CLI coverage
   and independently captured historical expectations, including explicit profiles.
-- `runner/coven.py`: retained development-only Python directory-loading oracle.
+- `tests/retirement/historical_sources.json`: verified Git locators for the retired
+  directory-loading oracle; historical data, not a live import.
 - [../packaging/README.md](../packaging/README.md): source vs installed payload and
   staged install into a new prefix whose trusted parent already exists.

@@ -215,4 +215,6 @@ See [refresh safety](../plans/RUST_MIGRATION.md#native-state-lifecycle-and-exist
 - [Workspace records](../architecture/WORKSPACE_RECORDS.md): paths, defaults, and records.
 - [Storage contract](../architecture/STORAGE_CONTRACT.md): authoritative commit boundaries.
 - Implementation: [init](../../src/init.rs), [refresh](../../src/refresh.rs), and
-  [record validation](../../runner/records.py).
+  [native record validation](../../src/records.rs).
+  [HISTORICAL runner/records.py — record validation](../../tests/retirement/historical_sources.json)
+  identifies the retired Python API only.

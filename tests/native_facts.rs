@@ -82,6 +82,7 @@ impl Drop for Kit {
     }
 }
 #[test]
+#[ignore = "User-deferred Codex/Copilot fact-to-Kit UI qualification; not a passing result"]
 fn actual_fact_cli_normal_receiver_and_fake_kit_are_unknown_private_and_volatile() {
     let root = physical_temp::tempdir();
     std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();

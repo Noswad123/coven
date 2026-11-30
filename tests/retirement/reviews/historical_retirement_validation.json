@@ -1,0 +1,322 @@
+{
+  "schema_version": 1,
+  "approval_status": "parent_approved",
+  "validation_status": "passed_with_explicit_user_deferrals",
+  "current_native_commit": "cc44e92283de67b09048ffb4bfce35b2145abc0b",
+  "qualified_terminal_target_feature_commit": "803654bde39be0630fe60900acae50a7e7fa090d",
+  "historical_source_anchor": "0f5af5af3d81827a995231771faa6e5c715adaee",
+  "scope": "Post-deletion Linux validation of the explicitly approved legacy API/test-execution retirement policy. This is not 851 new native mappings, not a new policy approval, and not release qualification.",
+  "snapshot_context": "Preparation/static-review phrases in the hash-bound historical policy review describe the pre-deletion snapshot. This parent-approved post-deletion record establishes the later validation and absence state; historical preparation evidence is not silently rewritten.",
+  "policy_and_history": {
+    "approved_review": "tests/retirement/reviews/historical_audit_cutover.json",
+    "approved_review_sha256": "1d9c37b972246c122a672ca63b94707197a5fd1fde8db81664cd3d1532691f79",
+    "semantic_payload_sha256": "f50ff6502a08cf6f5500d30834ff1be20ac1e1dfa0b808c5a12c4a44340606fd",
+    "baseline_coverage_sha256": "64e1773dea51f5b4c9428ebbb64e1e0164bf372363fbca647495bdebaf3acde6",
+    "historical_registry_sha256": "b261764aadb43f4c6bbf198e7142b8ed9083a40ec11e023e830740334b3f62e2",
+    "consumer_inventory_sha256": "85b49332b61a543c600aaa86d3ec6c9dc507dd45470b9aab1d7219a8c5272ef0",
+    "historical_source_versions_verified": 85,
+    "current_consumer_file_hashes_verified": 90,
+    "original_methods": 941,
+    "original_files": 44,
+    "mapped": 90,
+    "unresolved": 851,
+    "categories": {
+      "A": 62,
+      "B": 29,
+      "C": 0,
+      "D": 850
+    },
+    "active_python_methods": 38,
+    "active_python_files": 3,
+    "combined_historical_supplemental_inventory": 979,
+    "independent_helpers": {
+      "active": 4,
+      "retired": 1,
+      "historical": 5
+    },
+    "runner_tree_absent_throughout": true,
+    "original_44_sources_absent_throughout": true,
+    "archived_source_handling": "Historical Python and tracked bytecode are raw verified local Git data only, never restored/imported/executed by this gate. Synthetic poisonous audit fixtures were AST data, not archived application execution.",
+    "prepare_boundary": "Actual pre-deletion prepare was parent-reported and is not reattributed here. This gate proved post-deletion prepare refuses matching-live-source prerequisites; metadata-only inspection cannot certify readiness."
+  },
+  "versions": {
+    "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13) (Homebrew)",
+    "cargo": "cargo 1.99.1 (5f94df478 2026-08-27) (Homebrew)",
+    "git": "git version 2.56.1",
+    "python": "Python 3.14.8",
+    "node": "v26.11.1"
+  },
+  "tool_policy_tests": {
+    "command": "PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tools/tests -q",
+    "passed": 155,
+    "failed": 0,
+    "seconds": 978.0,
+    "reuse": "Completed before the explicit two-test deferrals; audited Python code/consumer inventory unchanged. Not rerun or counted twice."
+  },
+  "rust_validation": {
+    "aggregation": "A complete cargo test --offline --locked -j2 --no-fail-fast -- --test-threads=2 run, followed by unchanged full-library and two-target reruns under qualified short runtime scratch, then default reruns of only the two rebuilt user-deferred targets. Not a fresh single-command all-green run. Nested/overlapping executions are not additive.",
+    "initial_full_cargo_exit": 101,
+    "initial_full_cargo_seconds": 1599.54,
+    "initial_full_cargo_failures": [
+      "--lib: runtime/setup Unix-socket path budget",
+      "--test native_extensions_workflow: missing Pi Kit projection",
+      "--test native_facts: missing Kit projection, empty fixture connection and cleanup abort"
+    ],
+    "current_target_groups_including_doctests": 74,
+    "current_test_target_groups_excluding_doctests": 73,
+    "current_nondeferred_top_level_passed": 2099,
+    "current_top_level_failed": 0,
+    "current_top_level_ignored_total": 32,
+    "ignored_classification": "32 ignored entries comprise 11 parent-driven library entries, 14 parent-driven entries in the 26 retired-runner integrations, five pre-existing opt-in external-producer qualifications, and the two explicit user-deferred UI bodies. None is added as a pass; nested probes are not separate features.",
+    "existing_opt_in_producer_checks_not_run": [
+      "tests/observer_gateway/decisions_producer.rs::actual_native_question_permission_http_settlement_and_lost_receipt",
+      "tests/observer_gateway/decisions_producer.rs::actual_native_refusals_readmode_acl_invalid_actions_and_occurrence_fences",
+      "tests/observer_gateway/shared_producer.rs::selected_native_session_read_followup_rotation_and_lost_ack",
+      "tests/observer_gateway/shared_producer.rs::selected_read_only_native_session_and_wrong_login_cannot_write",
+      "tests/observer_gateway/djinn_producer.rs::real_djinn_producer_through_authenticated_http"
+    ],
+    "library": {
+      "passed": 1636,
+      "failed": 0,
+      "parent_driven_ignored_entries": 11,
+      "rerun_seconds": 427.93
+    },
+    "main_binary_unit_tests_passed": 100,
+    "retired_runner_integration_targets_passed": 26,
+    "nondeferred_target_results": {
+      "src/lib": [1636, 11],
+      "src/main": [100, 0],
+      "action_authority": [1, 0],
+      "agent_directory_isolation": [1, 0],
+      "agent_discovery_presentation": [33, 0],
+      "agent_discovery_workflow": [20, 0],
+      "agent_management_presentation": [9, 0],
+      "agent_management_workflow": [6, 0],
+      "agent_private_files_workflow": [3, 0],
+      "authority_confirmation": [3, 1],
+      "baseline_activation": [4, 1],
+      "checkpoint_decisions": [1, 0],
+      "checkpoint_guidance": [1, 0],
+      "checkpoint_workspace": [1, 0],
+      "claude_agent_migration_workflow": [1, 0],
+      "claude_hooks_workflow": [18, 0],
+      "codex_agent_capture_workflow": [2, 0],
+      "codex_agent_migration_workflow": [1, 0],
+      "codex_hooks_workflow": [16, 0],
+      "collection_writers": [2, 0],
+      "copilot_agent_migration_workflow": [1, 0],
+      "copilot_hooks_workflow": [10, 0],
+      "doctor_status": [5, 0],
+      "example_assets_workflow": [5, 0],
+      "execution_authority": [1, 0],
+      "execution_inspection": [1, 0],
+      "execution_lifecycle": [1, 1],
+      "execution_maintenance": [2, 1],
+      "execution_v2_authority": [1, 0],
+      "group_observation_workflow": [1, 2],
+      "group_presenter_workflow": [3, 0],
+      "handoff_native": [8, 0],
+      "init": [2, 2],
+      "integration_route_installers": [2, 0],
+      "interactive_sessions_workflow": [2, 0],
+      "kitsune_comparison_workflow": [29, 0],
+      "kitsune_native_reference_policy": [8, 0],
+      "kitsune_process_policy_reference": [8, 0],
+      "ledger_authority": [1, 0],
+      "ledger_receipts": [2, 0],
+      "legacy_lifecycle_workflow": [1, 1],
+      "native_attachment": [1, 0],
+      "native_entrypoint": [8, 0],
+      "native_install": [9, 0],
+      "native_package": [2, 0],
+      "native_parity": [2, 1],
+      "observer_gateway": [10, 5],
+      "observer_local_events": [1, 0],
+      "opencode_agent_migration_workflow": [1, 0],
+      "opencode_extension_workflow": [7, 0],
+      "pi_agent_migration_workflow": [1, 0],
+      "pi_extension_frozen_compatibility": [2, 0],
+      "pi_extension_workflow": [6, 0],
+      "process_integrations": [1, 1],
+      "process_supervision": [1, 0],
+      "replacement_writers": [2, 0],
+      "runtime_launch_workflow": [1, 1],
+      "session_prompts_workflow": [19, 0],
+      "session_readers_workflow": [11, 0],
+      "session_recovery_workflow": [13, 0],
+      "session_resume_plan_workflow": [11, 0],
+      "session_resume_reference": [2, 0],
+      "session_views_vectors": [5, 0],
+      "state_refresh": [1, 0],
+      "task_list_human": [5, 0],
+      "task_snapshots": [2, 0],
+      "task_writers": [1, 1],
+      "value_compatibility": [5, 0],
+      "workers_readiness_native": [4, 0],
+      "workspace_commands": [1, 1],
+      "workspace_locks": [4, 0]
+    },
+    "target_result_encoding": ["passed", "ignored_entries"],
+    "clippy": {
+      "command": "cargo clippy --offline --locked -j2 --all-targets -- -D warnings",
+      "exit": 0,
+      "incremental_seconds": 14.47
+    },
+    "format_and_whitespace": "cargo fmt --all -- --check and git diff --check passed; parent also checked formatting after adding only ignore attributes."
+  },
+  "explicit_user_validation_deferrals": [
+    {
+      "test": "tests/native_extensions_workflow.rs::generated_modules_report_through_actual_cli_and_normal_receiver",
+      "scope": "Combined Pi/OpenCode generated-module receiver-to-Kit UI workflow, including the OpenCode portion not reached after the Pi failure.",
+      "observed_failure": "Pi events were received and the observation became working, but the expected redacted Kit WORKING projection was not observed.",
+      "decision": "User explicitly approved ignoring these two failures. Keep the test body available as an ignored opt-in check; do not claim it passed or that a production defect was fixed. Other generated-asset and installation tests remain enabled."
+    },
+    {
+      "test": "tests/native_facts.rs::actual_fact_cli_normal_receiver_and_fake_kit_are_unknown_private_and_volatile",
+      "scope": "Codex/Copilot native-fact receiver-to-Kit UI workflow, not Pi-specific.",
+      "observed_failure": "Facts were received with unknown state and private data redacted, but the expected Kit projection was missing; the fake Kit also encountered an empty connection and cleanup panicked.",
+      "decision": "User explicitly approved deferral. Preserve the body as an ignored opt-in qualification check; root cause remains unclassified and no passing UI, production repair, or broader contract retirement is inferred."
+    }
+  ],
+  "deferred_default_target_runs": {
+    "native_facts": {
+      "passed": 3,
+      "failed": 0,
+      "user_deferred": 1,
+      "seconds": 0.23,
+      "function": "actual_fact_cli_normal_receiver_and_fake_kit_are_unknown_private_and_volatile",
+      "status": "nondeferred_tests_passed_user_deferred_body_not_run"
+    },
+    "native_extensions_workflow": {
+      "passed": 4,
+      "failed": 0,
+      "user_deferred": 1,
+      "seconds": 0.73,
+      "function": "generated_modules_report_through_actual_cli_and_normal_receiver",
+      "status": "nondeferred_tests_passed_user_deferred_body_not_run"
+    }
+  },
+  "deferral_integrity": {
+    "only_ignore_attributes_changed": true,
+    "test_bodies_match_cc44_after_removing_only_user_deferred_ignore_line": true,
+    "production_unchanged": true,
+    "policy_semantic_payload_unchanged": true,
+    "qualification": "Neither body was invoked with --ignored. Pi/OpenCode combined receiver-to-Kit UI, including the unreached OpenCode portion, and generic Codex/Copilot fact-to-Kit UI remain deferred/unclassified; no passing UI or production repair claim."
+  },
+  "standalone_web_tests": {
+    "command": "node --test clients/web/*.test.mjs",
+    "tests": 154,
+    "passed": 152,
+    "failed": 0,
+    "skipped": 2,
+    "skipped_cases": [
+      "Firefox real DOM: unavailable roots, one-click bound reads, exact routes and focus fences",
+      "Firefox native EventSource: actual gateway invalidation and reconnect never auto-read content"
+    ],
+    "seconds": 0.64,
+    "scope": "152 virtual/browser-client Node checks passed; two existing Firefox-only qualifications skipped. Distinct from the 17 embedded generated-asset Node checks; no real browser/provider acceptance."
+  },
+  "active_python_tests": {
+    "command": "COVEN_NATIVE_BIN=<built absolute target/debug/coven> PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -q",
+    "passed": 38,
+    "failed": 0,
+    "files": 3,
+    "seconds": 3.16,
+    "scope": "Native wrapper/development/installer-utility regressions only. Install outputs were disposable owned fixtures, not a user software installation; original 941 methods were not discovered or executed."
+  },
+  "source_package": {
+    "files": 508,
+    "uncompressed_bytes": 31444186,
+    "compressed_bytes": 2739296,
+    "sha256": "1445d2c7276d9c1fcd629c2fd090d6923afd6c7595bf3daf9636a04dd6c84b86",
+    "payload_files_byte_compared": 505,
+    "cargo_toml_orig_byte_compared": true,
+    "original_python_files": 0,
+    "runner_files": 0,
+    "integration_fixture_entries": 0,
+    "checkout_integration_drivers": 0,
+    "source_layer_fixture_files": 18,
+    "archive_safety_passed": true,
+    "evidence_record_timing": "Archive snapshot precedes only historical_retirement_validation.json evidence-only closeout; no self-referential archive hash.",
+    "command": "cargo package --offline --locked --allow-dirty --no-verify",
+    "outside_cargo_test": true,
+    "fresh_separate_package_target": true,
+    "cli_built_before_library": true,
+    "native_package_tests_checkout_passed": 2,
+    "native_package_tests_extracted_passed": 2,
+    "library_build_all_types_passed": true,
+    "selected_base_source_tests": 580,
+    "additional_owner_gates": [
+      "execution::inspection::tests::all_known_native_profiles_are_classified_explicitly_not_by_unsupported_prefix",
+      "execution::inspection::tests::failed_locked_reread_reclassifies_nonactive_once",
+      "execution::inspection::tests::locked_reread_disabled_transition_never_captures_source",
+      "execution::inspection::tests::pretty_compact_ascii_and_final_admission_share_work",
+      "execution::inspection::tests::second_read_is_hard_and_precedes_lock",
+      "execution::inspection::tests::selectors_and_filter_preserve_preflight_order",
+      "execution::inspection::tests::successful_borrowed_capture_is_the_only_coordinated_result"
+    ],
+    "selected_distinct_passed": 587,
+    "selected_failed": 0,
+    "package_cli_build_seconds": 92.75,
+    "package_library_build_seconds": 67.95,
+    "package_library_artifact_sha256": "c77260cb6c6022c6ed847bd634f64e9857f510349bcd9520c54f6f32ad854c66",
+    "limits": "Normal source-unit qualification, not package integration-driver execution or whole-package Python absence. Three independent source Python helpers remain intentionally packaged. Archive validation preceded only this new evidence record; a later archive may include this metadata file, not new runtime code."
+  },
+  "final_read_only_audit": {
+    "readiness_exit": 0,
+    "retirement_ready": true,
+    "completion_exit": 1,
+    "completion_reason": "retirement incomplete: unresolved A/B/D obligations remain; candidate mappings are not assertion reviews",
+    "summary": "Original methods: 941 in 44 files\nSupplemental Python methods: 38 in 3 files (not original mapping units)\nActive Python methods: 38\nCombined historical/supplemental inventory: 979 (not current methods)\nSource lifecycle: retired; retirement ready: True\nCategories: A=62 B=29 C=0 D=850\nStatuses: mapped=90 unresolved=851\nIndependent stdlib Python files (C): 4 active, 1 retired, 5 historical (not original-method category C counts)\nCandidate native integration inventory: 7 targets, 55 test IDs\nstatic integration-source inventory only; not execution or library-dependency proof\n",
+    "metadata_certifying": false
+  },
+  "negative_cli_checks": {
+    "completion_exit": 1,
+    "completion_only_reason": "851 unresolved original mappings; historical retirement does not change mapping credit.",
+    "metadata_only_exit": 0,
+    "metadata_certifying": false,
+    "metadata_source_bytes_verified": false,
+    "metadata_require_ready_exit": 1,
+    "post_deletion_prepare_exit": 1,
+    "post_deletion_prepare_diagnostic": "retirement audit: preparation requires matching live historical bytes: tests/test_action_commands.py"
+  },
+  "source_integrity": {
+    "snapshot_paths": 1021,
+    "preexisting_bytecode_files": 29,
+    "no_new_or_changed_bytecode": true,
+    "head_and_index_unchanged": true,
+    "accepted_parent_delta": ["tests/native_extensions_workflow.rs", "tests/native_facts.rs", "tests/retirement/retirement_policy.json", "tests/retirement/reviews/historical_audit_cutover.json"],
+    "validator_repository_write": "Only this new evidence record, submitted for parent review after all gates and subsequently parent-approved; existing policy, approved review, registry, consumer inventory, production, Cargo and original coverage remained untouched during validator execution.",
+    "source_changes_during_resumed_gates": []
+  },
+  "resources": {
+    "main_owned_run": "/home/jdawson/.cache/agent-test-runs/cutover-gate.bZ45LdXc",
+    "short_runtime_scratch": "/home/jdawson/.cache/agent-test-runs/c.5luqamww",
+    "storage": "Verified /dev/sda2 btrfs cache; one reused main target plus one fresh extracted-package target. Sidecar is runtime-only, no second main build tree.",
+    "cargo": "Offline, locked, two jobs, installed caches; no downloads, operator installs, project worktrees or project Git writes.",
+    "openssl": {
+      "OPENSSL_LIB_DIR": "/usr/lib",
+      "OPENSSL_INCLUDE_DIR": "/usr/include",
+      "PKG_CONFIG_LIBDIR": "/usr/lib/pkgconfig:/usr/share/pkgconfig"
+    },
+    "unset": ["OPENSSL_DIR", "LD_LIBRARY_PATH", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"],
+    "processes": "INT/TERM/HUP finally handlers track/stop/wait owned process groups; no global subreaper/compiler file-size limit. Test-isolated native probes retain their own supervision.",
+    "path_correction": "Initial main-run TMPDIR/XDG_STATE_HOME exceeded runtime integration socket budget. Only harness paths moved to the uniquely owned short sidecar; 95/99-byte positive socket layout checks and complete 1636-test library rerun passed; production rejection/timeout/assertions unchanged."
+  },
+  "cleanup": {
+    "status": "verified",
+    "main_owned_run_absent": true,
+    "short_runtime_scratch_absent": true,
+    "owned_children_and_groups_stopped_and_waited": true,
+    "retained_owned_build_or_test_artifacts": false,
+    "result": "Record semantic equality and final source/HEAD/index/29-bytecode integrity checked before deletion; the only validator repository delta was this new evidence record. Both exact owned roots were removed, including checkout/package targets, extraction, failed/successful logs and all debug data. Absence verified for cutover-gate.bZ45LdXc and c.5luqamww after stopping/waiting owned groups. Unowned pn.HC9lGV, other sessions and installed caches were untouched."
+  },
+  "open_qualifications": [
+    "The two explicit user-deferred Kit UI workflows, including combined OpenCode portion; not passing results.",
+    "Five pre-existing opt-in external-producer Rust checks were not run; no real Djinn/Bun/provider qualification.",
+    "Two existing Firefox-only real browser checks skipped; virtual Node checks are not browser deployment acceptance.",
+    "macOS, MSRV, real installation/deployment/providers and release qualifications remain open.",
+    "Five independent Rust source Python comparisons and two independent integration Python contracts remain allowed; no whole-suite Python-free claim.",
+    "Historical readiness/deletion policy is separate from unresolved native-method equivalence; 90 mapped/851 unresolved remains unchanged."
+  ]
+}

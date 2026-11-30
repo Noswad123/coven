@@ -531,17 +531,23 @@ malformed-legacy payloads; that coverage is offline only.
 
 ## Related files
 
-- [GROUP_LIVE_STATUS_CONTRACT.md](GROUP_LIVE_STATUS_CONTRACT.md), [runner/group_live.py](../../runner/group_live.py) — explicit source declarations, schema 3 and ephemeral read-only status.
-- [runner/groups.py](../../runner/groups.py) — exact schema, CAS, declarations and reservations.
-- [runner/group_publisher.py](../../runner/group_publisher.py) — snapshot/process binding, transport, phases and foreground loop.
-- [runner/coven.py](../../runner/coven.py) — group/observe commands and parser.
-- [runner/storage.py](../../runner/storage.py), [STORAGE_CONTRACT.md](STORAGE_CONTRACT.md) — local locks and single-file durability.
-- [runner/kitsune_observation.py](../../runner/kitsune_observation.py), [KITSUNE_OBSERVATION_CONTRACT.md](KITSUNE_OBSERVATION_CONTRACT.md) — shared snapshot validation and read-only observation.
-- [runner/kitsune_process_observation.py](../../runner/kitsune_process_observation.py), [KITSUNE_PROCESS_OBSERVATION_CONTRACT.md](KITSUNE_PROCESS_OBSERVATION_CONTRACT.md) — bracketed process evidence and interpreter limits.
-- [tests/test_groups.py](../../tests/test_groups.py), [tests/test_group_publisher.py](../../tests/test_group_publisher.py), [tests/test_group_commands.py](../../tests/test_group_commands.py) — offline coverage, not live-server validation.
-- [tests/test_group_live_publisher.py](../../tests/test_group_live_publisher.py) — opt-in discovery, scoped text, source/delivery expiry, identity and clock fences, role-only restoration and uncertainty fixtures; not actual Kitsune enforcement.
-- [tests/test_process_groups.py](../../tests/test_process_groups.py) — private fake-endpoint process add/rebind and publisher boundaries.
-- [tests/test_process_snapshot_contract.py](../../tests/test_process_snapshot_contract.py) — generic projection, conditional mixed-group validation and unchanged strict paths.
-- [tests/test_socket_alias_transport.py](../../tests/test_socket_alias_transport.py) — long canonical/selected Unix-socket paths and alias/transport safety regressions.
+The retired Python APIs and original tests below are HISTORICAL only; registry
+entries preserve source provenance, not current implementation entry points.
+Current native owners include [src/groups.rs](../../src/groups.rs),
+[src/group_live.rs](../../src/group_live.rs) and
+[src/group_commands.rs](../../src/group_commands.rs). Contract requirements remain unchanged.
+
+- [GROUP_LIVE_STATUS_CONTRACT.md](GROUP_LIVE_STATUS_CONTRACT.md), [HISTORICAL runner/group_live.py](../../tests/retirement/historical_sources.json) — explicit source declarations, schema 3 and ephemeral read-only status.
+- [HISTORICAL runner/groups.py](../../tests/retirement/historical_sources.json) — exact schema, CAS, declarations and reservations.
+- [HISTORICAL runner/group_publisher.py](../../tests/retirement/historical_sources.json) — snapshot/process binding, transport, phases and foreground loop.
+- [HISTORICAL runner/coven.py](../../tests/retirement/historical_sources.json) — group/observe commands and parser.
+- [HISTORICAL runner/storage.py](../../tests/retirement/historical_sources.json), [STORAGE_CONTRACT.md](STORAGE_CONTRACT.md) — local locks and single-file durability.
+- [HISTORICAL runner/kitsune_observation.py](../../tests/retirement/historical_sources.json), [KITSUNE_OBSERVATION_CONTRACT.md](KITSUNE_OBSERVATION_CONTRACT.md) — shared snapshot validation and read-only observation.
+- [HISTORICAL runner/kitsune_process_observation.py](../../tests/retirement/historical_sources.json), [KITSUNE_PROCESS_OBSERVATION_CONTRACT.md](KITSUNE_PROCESS_OBSERVATION_CONTRACT.md) — bracketed process evidence and interpreter limits.
+- [HISTORICAL tests/test_groups.py](../../tests/retirement/historical_sources.json), [HISTORICAL tests/test_group_publisher.py](../../tests/retirement/historical_sources.json), [HISTORICAL tests/test_group_commands.py](../../tests/retirement/historical_sources.json) — offline coverage, not live-server validation.
+- [HISTORICAL tests/test_group_live_publisher.py](../../tests/retirement/historical_sources.json) — opt-in discovery, scoped text, source/delivery expiry, identity and clock fences, role-only restoration and uncertainty fixtures; not actual Kitsune enforcement.
+- [HISTORICAL tests/test_process_groups.py](../../tests/retirement/historical_sources.json) — private fake-endpoint process add/rebind and publisher boundaries.
+- [HISTORICAL tests/test_process_snapshot_contract.py](../../tests/retirement/historical_sources.json) — generic projection, conditional mixed-group validation and unchanged strict paths.
+- [HISTORICAL tests/test_socket_alias_transport.py](../../tests/retirement/historical_sources.json) — long canonical/selected Unix-socket paths and alias/transport safety regressions.
 - [GROUPS_LIVE_VALIDATION.md](../changelog/GROUPS_LIVE_VALIDATION.md) — installed Linux end-to-end evidence, transport fix, cleanup and limits.
 - [APP_BOUNDARIES.md](APP_BOUNDARIES.md); optional sibling [Kitsune annotations](../../../kitsune/ANNOTATIONS.md) — presentation policy, not installation dependencies.

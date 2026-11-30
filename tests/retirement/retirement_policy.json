@@ -13,11 +13,11 @@
   },
   "consumer_inventory": {
     "path": "tests/retirement/consumer_inventory.json",
-    "sha256": "PLACEHOLDER_PENDING_B_CONSUMER_API_AND_PARENT_STABLE_INVENTORY"
+    "sha256": "85b49332b61a543c600aaa86d3ec6c9dc507dd45470b9aab1d7219a8c5272ef0"
   },
   "review": {
     "path": "tests/retirement/reviews/historical_audit_cutover.json",
-    "sha256": "d1f8b9468f3d95eb23476eaa11ca48b0672bdec36cabab4f284b6b67eef90a1a"
+    "sha256": "1d9c37b972246c122a672ca63b94707197a5fd1fde8db81664cd3d1532691f79"
   },
   "contract_groups": [
     {

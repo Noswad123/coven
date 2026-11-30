@@ -172,9 +172,14 @@ No user group, source, or live application was modified during validation.
 
 ## Related files
 
-- [runner/group_live.py](../../runner/group_live.py) — workflow, projection and expiry fences.
-- [runner/groups.py](../../runner/groups.py) — strict authority, CAS and single-file mutations.
-- [runner/coven.py](../../runner/coven.py) — CLI flags/output/exit mapping.
-- [runner/djinn_live_observation.py](../../runner/djinn_live_observation.py) — private artifact reader.
-- [tests/test_group_live_authority.py](../../tests/test_group_live_authority.py), [tests/test_group_live.py](../../tests/test_group_live.py) — offline mutation and projection boundaries.
+The retired Python APIs and original tests below are HISTORICAL only. Current
+native workflow/projection and declaration owners are
+[src/group_live.rs](../../src/group_live.rs) and [src/groups.rs](../../src/groups.rs);
+the CLI, schema and safety requirements remain unchanged.
+
+- [HISTORICAL runner/group_live.py](../../tests/retirement/historical_sources.json) — workflow, projection and expiry fences.
+- [HISTORICAL runner/groups.py](../../tests/retirement/historical_sources.json) — strict authority, CAS and single-file mutations.
+- [HISTORICAL runner/coven.py](../../tests/retirement/historical_sources.json) — CLI flags/output/exit mapping.
+- [HISTORICAL runner/djinn_live_observation.py](../../tests/retirement/historical_sources.json) — private artifact reader.
+- [HISTORICAL tests/test_group_live_authority.py](../../tests/retirement/historical_sources.json), [HISTORICAL tests/test_group_live.py](../../tests/retirement/historical_sources.json) — offline mutation and projection boundaries.
 - [GROUPS_CONTRACT.md](GROUPS_CONTRACT.md), [DJINN_LIVE_OBSERVATION_CONTRACT.md](DJINN_LIVE_OBSERVATION_CONTRACT.md), [APP_BOUNDARIES.md](APP_BOUNDARIES.md).

@@ -6,21 +6,29 @@
 
 ## Overview
 
-The parent selected **native production cutover with Python source retained as a
-development oracle**: one Rust `coven`, no runtime Python runner or fallback.
+The parent originally selected native production cutover with a retained oracle;
+the subsequent **user-approved historical retirement is now complete**: one Rust
+`coven`, no runtime Python runner, fallback or relocated Python implementation.
 The checkout's `bin/coven` is now a native-only shell launcher; installed `coven`
-is the direct Rust binary. This is not full source deletion or macOS closure.
-All 25 Python source oracles and tracked runner bytecode remain in the checkout,
-excluded from the Cargo source package and native installed payload.
+is the direct Rust binary. The entire `runner/` tree is absent: 25 modules, one
+tracked `.pyc` and 20 reviewed untracked caches were removed, together with 44
+original test sources. This is source retirement, not macOS or release closure.
+The [historical-cutover record](../changelog/2026-11-27-python-retirement-historical-cutover.md)
+links parent-approved validation, two explicit UI deferrals and open qualifications.
 The user requires the **entire migration before merge**, not a partial merge or
 moving the runner elsewhere. No merge request or automatic approval is implied.
 
-Integration update: the user has now explicitly authorized a **local merge to
+Historical integration update: the user explicitly authorized a **local merge to
 main**. This supersedes the earlier merge hold, not the recorded compatibility,
 macOS, external packaging or development-oracle cleanup qualifications. It does
 not authorize a push, release publication or external Homebrew promotion.
 
-### Completed locally vs External checklist
+### Historical production-cutover acceptance vs external checklist
+
+The following acceptance totals describe the earlier production cutover, not the
+current retirement run. Current status is phase 1/2/3 done in the
+[removal plan](PYTHON_REMOVAL.md); 941 original methods are historical and 38
+supplemental methods in three files remain active (979 combined, not executed).
 
 - **Completed locally:** native launcher/help, positive Cargo package allowlist and
   native installed payload. Independent entrypoint (5), package (2) and install (9)
@@ -43,7 +51,8 @@ not authorize a push, release publication or external Homebrew promotion.
   unpromoted. Its remote `main` URL cannot be promoted until a reviewed release.
 - **Policy and cleanup:** non-UTF-8 paths and finite caps still need explicit
   disposition. The 941-ID source audit is now 90 mapped / 851 unresolved; that
-  blocks development-oracle removal, not native execution of 851 alleged features.
+  then blocked oracle removal; approved historical dispositions now independently
+  close source retirement, without 851 new mappings or alleged missing features.
   The migration is being committed for the user-authorized local main merge.
   No push, source deletion or external promotion is authorized by that request.
 
@@ -165,7 +174,7 @@ Session coverage includes 11 reader tests, 15 prompt tests, one multi-scenario
 start/resume test and nine new parser units; these are not extra full-suite passes.
 Empty-workspace normalization, symlink-parent/double-slash no-follow handling and
 sample/summary EINTR exit 130 corrections are tested. Remaining retirement gates
-must still close before deleting the retained source oracles.
+were still open for the retained source oracles at that historical milestone.
 
 The launcher `exec`s absolute `COVEN_NATIVE_BIN`, or only the normal checkout's
 `target/release/coven` when unset. Missing native selection fails with explicit
@@ -190,12 +199,12 @@ Session-view evidence retains **127 captured calls / 46 deduplicated documents**
 with **107 native value cases / 20 typed-boundary cases**. Typed-interface substitution
 is explicit, not invented runtime error parity. Mapping acceptance is assertion-scoped;
 no overall gate becomes green from fixture execution or mapping labels. This
-inventory now gates development-oracle removal, not product native-execution
-coverage or installation.
+inventory tracks assertion-level equivalence, not current source-retirement
+readiness, product native-execution coverage or installation.
 The [2026-11-23 audit repair](../changelog/2026-11-23-retirement-audit-repair.md)
 restored `tools/retirement_coverage.py --check --summary` after explicitly reviewing
 active-oracle source drift, 33 supplemental methods and one native inventory ID.
-The current inventory is 941 originals plus 38 supplemental methods (979 total),
+The combined inventory is 941 historical originals plus 38 active supplemental methods (979 total),
 with seven candidate integration targets and 55 IDs. That repair changed no original
 mapping. The later removal batch accepted 23 mappings and removed eight live
 source-call sites plus one oracle helper. Its 40 audit-tool tests passed; the full
@@ -244,8 +253,8 @@ close both Cargo legacy-dependency layers: zero runner-backed source consumers o
 integration targets. All 26 former integration targets are native and their 26 old
 parent harnesses are deleted; Python integration targets fell 28 → 2. Five independent
 source comparisons, three source helpers and two independent integration targets
-remain under existing Python policy. All 25 runner modules, tracked bytecode and
-original Python tests are unchanged. Cumulative removal is 83 counted sites plus
+remain under existing Python policy. At that integration milestone all 25 runner
+modules, tracked bytecode and original Python tests were unchanged. Cumulative removal was 83 counted sites plus
 one separately reported variable site, and 49 helpers including one regeneration-only
 helper without invocation credit. The Linux layer gate passed all 26 targets normally
 and strongly (41 top-level passes, 14 parent-exercised auxiliary entries), 587 distinct
@@ -253,37 +262,40 @@ source units and two package tests in both checkout and extracted package, plus 
 audit-tool tests; repeated trees are not additive. No full-suite, independent-target,
 macOS/MSRV, release or provider qualification is implied. Original status remains
 941 / 90 mapped / 851 unresolved, helper history 4 active / 1 retired / 5 total,
-with no mapping credit. Phase 3 in the [removal plan](PYTHON_REMOVAL.md) is historical
-audit cutover: grouped contract/legacy-only dispositions with native evidence,
-explicit original Python API/compatibility and development-recipe review, preserving
-frozen identities/source hashes before runner deletion—not immediate deletion because
-Cargo no longer calls it, nor 851 alleged missing features or per-method microtasks.
-These tools are development-only; relocating/deleting the oracle is not coverage.
+with no mapping credit. Phase 3 subsequently closed through the
+[approved historical cutover](../changelog/2026-11-27-python-retirement-historical-cutover.md):
+all 941 identities have grouped historical dispositions while native CLI, formats,
+public SDK and safety remain retained. Actual prepare passed before deletion;
+post-delete readiness passes with all runner/original sources absent. The 25 removed
+runner modules are separate from the earlier 49-helper count. These tools remain
+development-only; source retirement is not new equivalence coverage.
 
-The current active-oracle pin has a separate hash-linked, independently reviewed
+The historical active-oracle pin has a separate hash-linked, independently reviewed
 integrity transition. It preserves historical captures and explicitly acknowledges
 directory-isolation behavioral changes, rather than claiming invocation-only or
 whole-suite equivalence. The [ledger guide](../../tests/retirement/README.md)
 describes the source chain, supplemental cohorts and fail-closed approval checks.
 
-All 941 original Python tests remain active. Eleven legacy-wrapper methods now
-invoke `sys.executable` plus `runner/coven.py` explicitly, recreating the old
-wrapper's environment exports. Independent AST review accepted invocation-only
-changes with identical assertions, remaining argv, cwd, timeouts and fixtures.
-The approved transition record preserves original/current source hashes and all
-941 IDs. Hash-transition approval does not shrink the baseline or authorize
-production source deletion.
+All 941 original methods are now historical, not active discovery. Their original
+ASTs, eleven earlier invocation-only transitions and the separate `active_oracle`
+transition remain read-only provenance verified from local Git. `coverage.json` is byte-unchanged:
+90 mapped / 851 unresolved, A62/B29/C0/D850. The separate source policy retires
+legacy import/library/private exception/kwargs/monkeypatch ABI and original test
+execution; it does not waive native semantics. Wrapper discovery retains all five
+names and native callbacks; only two direct Python-ABI assertions retired.
+`--require-retirement-ready` passes; `--require-complete` stays red intentionally.
+Independent Python and optional mapping work remain, not 851 source-deletion TODOs.
 
 Separate product release checks from development-oracle removal:
 
-- [ ] **Source cleanup:** convert necessary Python-backed oracle assertions into native fixtures/builders
+- [x] **Source cleanup:** convert necessary Python-backed oracle assertions into native fixtures/builders
   and native failure/coordination tests. Preserve canonical bytes, replay semantics,
   raw-read contracts and refusal/no-effect coverage; do not simply delete coverage.
-- [ ] **Source cleanup:** audit all 941 original IDs to exact assertion-level native evidence and obtain
-  independent/parent review; retain unresolved obligations rather than claiming
-  coverage from route counts. Human task listing, parser abbreviation/repeats for
-  Session/action inspect/handoff and custom examples are now implemented.
-- [ ] Explicitly disposition non-UTF-8 paths,
+- [x] **Source cleanup:** obtain independent/parent approval of historical
+  dispositions for all 941 original IDs, retaining native obligations and the
+  unchanged mapping ledger. Exact equivalence mapping remains optional separate
+  work; route counts do not establish it.
+- [ ] **Release/profile qualification, not a source-retirement blocker:** explicitly disposition non-UTF-8 paths,
   finite-value/resource profiles and other documented restrictions:
   implement compatibility or record an explicitly approved restriction/removal.
   The user's requirement of full migration is **not** implicit approval of static
@@ -301,18 +313,19 @@ Separate product release checks from development-oracle removal:
   separate 32 MiB caps. Lead publishes only exact storage bytes admitted by the
   `LegacySnapshot` reader (8 MiB and existing node/depth/container/string profiles).
   These writer/display restrictions leave existing readers unchanged and still
-  require explicit final retirement disposition.
+  require release/profile qualification; source retirement is separately approved.
 - [ ] Validate macOS and install/upgrade behavior; Linux-only evidence is insufficient
   for the supported POSIX distribution. Preserve documented filesystem assumptions.
-  macOS was not run: installed SDK unavailable. A new CI job being added has not
-  been triggered and is not validation evidence.
+  macOS was not run in this cutover. CI retains macOS and MSRV jobs; their
+  configuration is not validation evidence for this snapshot.
 - [x] Make the checkout entrypoint and native payload non-delegating. The shell
   launcher selects only a prebuilt native binary; the installed command is the
   Rust binary. Scoped empty-PATH/cleared-environment checks are recorded above;
-  final parent full validation and external upgrade verification remain open.
-- [ ] **Source cleanup, not product cutover:** remove **all 25 retained `runner/*.py` modules and tracked runner bytecode**
-  only after all paths/flags are supported or explicitly approved for removal.
-  Check remaining imports, tests and package manifests for runner dependencies.
+  parent-approved cutover validation has explicit deferrals; external upgrade
+  verification remains open.
+- [x] **Source cleanup, not release qualification:** remove all 25 `runner/*.py`
+  modules, tracked bytecode, reviewed caches and 44 original test sources after
+  approved prepare. Final absence and exact consumer-policy checks passed.
   Standard-library Python development tools are a separate category, not a runtime
   dependency; retain them only when clearly development-only and non-delegating.
 - [ ] Update the **external Homebrew formula (not in this repository)** to install
@@ -344,15 +357,16 @@ Separate product release checks from development-oracle removal:
   implementation gap, not finite-profile/relocation/platform approval.
 - `scripts/install-native.sh` stages only a prebuilt binary and examples into a new
   absent prefix, never copies/deletes a runner or changes the default wrapper.
-  Partial prefixes are preserved with no rollback/adoption/upgrade. All **25 retained
-  Python source oracles and tracked runner bytecode remain** in the checkout;
-  source deletion has not occurred, but product execution is native-only.
+  Partial prefixes are preserved with no rollback/adoption/upgrade. All 25 legacy
+  runner modules and runner bytecode are now removed; product execution remains
+  native-only. This does not qualify real installation or upgrade.
 - Cargo's positive package allowlist includes production Rust, embedding assets and
   development `*oracle*.py` inputs, never `runner/`, `.pyc`, target outputs or interim
-  harness trees. Development Python files are not installed. A buildable source
-  package is not standalone full-oracle test closure: that suite requires the checkout.
-  Python 3.14.8 and the repository's Python development/audit tools are requirements
-  for those checks, not a product runtime dependency.
+  harness trees. Three independent source Python helpers remain intentionally
+  packaged; development Python files are not installed. The application source
+  package needs no historical Git store. Only the optional checkout auditor needs
+  local history; CI retains Python 3.14.8 for independent tests/tooling, not archived
+  runner execution. Neither is a new product runtime requirement.
 - Execution preparation/review, retained receipts, observations and readiness never
   become dispatch grants because their language changed. Native reviewed cold launch
   now performs **actual startup effects** and can start unrestricted tools, not task
@@ -461,7 +475,9 @@ automatic approval or a recommendation to validate against real installed runtim
   producer/real-Git CLI acceptance, actual-binary bridge and development-only targets.
 - `tests/execution_lifecycle.rs`, `tests/_execution_lifecycle_parity.py`: native
   workflow harness and temporary parent oracle to retire without losing assertions.
-- `bin/coven`, `runner/`: native-only checkout launcher and retained development-oracle inventory.
+- `bin/coven`: native-only checkout launcher. Retired `runner/` and the `_*.py`
+  parent paths listed above are historical references, not current dependencies;
+  verified locators are in `tests/retirement/historical_sources.json`.
 - `tests/native_entrypoint.rs`, `tests/native_package.rs`, `tests/native_install.rs`:
   independent non-delegation, source-payload and installed-runtime guards.
 - `scripts/install-native.sh`, `packaging/coven.rb`: staged native installer and

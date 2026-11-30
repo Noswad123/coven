@@ -5,6 +5,7 @@ exact observations as allowances before hashing it into an approved policy.
 """
 
 import ast
+from collections import Counter
 import fnmatch
 import hashlib
 import os
@@ -74,6 +75,10 @@ def observations(root, name, retired_paths):
 
     if name.endswith(".py"):
         tree = ast.parse(text, filename=name)
+        current_paths = scoped_paths(Path(root), retired_paths)
+        stems = Counter(Path(path).stem for path in current_paths if path.endswith(".py"))
+        local_modules = {path[:-3].replace("/", "."): path for path in current_paths if path.endswith(".py")}
+        local_modules.update({Path(path).stem: path for path in current_paths if path.endswith(".py") and stems[Path(path).stem] == 1})
         loaders = {"__import__", "exec", "eval"}
         modules = {}
         for node in ast.walk(tree):
@@ -95,15 +100,18 @@ def observations(root, name, retired_paths):
                 for target in node.targets:
                     if isinstance(target, ast.Name) and isinstance(node.value, (ast.Attribute, ast.Name)):
                         modules[target.id] = function_name(node.value)
-        current_specs = set()
+        current_specs = {}
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and function_name(node.func).endswith("spec_from_file_location") and len(node.args) > 1:
                 for literal in ast.walk(node.args[1]):
                     if isinstance(literal, ast.Constant) and isinstance(literal.value, str):
                         candidate = literal.value
                         if (candidate.endswith(".py") and candidate not in retired_paths
-                                and candidate in scoped_paths(Path(root), retired_paths)):
-                            current_specs.add(node.lineno)
+                                and candidate in current_paths):
+                            current_specs[node.lineno] = candidate
+        current_spec_names = {target.id: current_specs[node.value.lineno] for node in ast.walk(tree) if isinstance(node, ast.Assign)
+                              and isinstance(node.value, ast.Call) and node.value.lineno in current_specs
+                              for target in node.targets if isinstance(target, ast.Name)}
 
         def walk(node, nested=False):
             if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -119,6 +127,8 @@ def observations(root, name, retired_paths):
                 for module in imports:
                     if retired(module):
                         found.add(("nested_retired_import" if nested else "retired_import", node.lineno, module))
+                    elif module in local_modules:
+                        found.add(("local_import", node.lineno, local_modules[module]))
             if isinstance(node, ast.Call):
                 function = function_name(node.func)
                 if (function in loaders or function.rsplit(".", 1)[-1] in {
@@ -130,8 +140,12 @@ def observations(root, name, retired_paths):
                             and (value.value in retired_paths or value.value == "runner" or retired(value.value.removesuffix(".py")))
                             for argument in node.args for value in ast.walk(argument))
                     kind = ("nested_retired_import" if nested else "retired_import") if imports_retired else "dynamic_load" if nested else "top_level_dynamic_load"
-                    if node.lineno in current_specs or current_specs and function.endswith("exec_module"):
+                    if node.lineno in current_specs:
                         kind = "current_tool_load"
+                        target = current_specs[node.lineno]
+                    for spec, path in current_spec_names.items():
+                        if function == spec + ".loader.exec_module":
+                            kind, target = "current_tool_load", path
                     found.add((kind, node.lineno, target))
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 value = node.value
@@ -152,7 +166,10 @@ def observations(root, name, retired_paths):
         walk(tree)
     else:
         for line_number, line in enumerate(text.splitlines(), 1):
-            line = line.split("#", 1)[0]
+            try:
+                line = " ".join(shlex.split(line, comments=True))
+            except ValueError:
+                line = "" if line.lstrip().startswith("#") else line
             if (re.search(r"\brunner(?:[/.]|\b)", line)
                     or any(path in line for path in retired_paths)
                     or any(alias.startswith("test_") and re.search(r"\b" + re.escape(alias) + r"\b", line) for alias in aliases)
@@ -198,6 +215,7 @@ def validate_inventory(root, inventory, retired_paths):
             or not isinstance(inventory["prepare_only_runner_files"], list)):
         return ["invalid consumer inventory schema"]
     entries = {}
+    local_edges = []
     try:
         actual_paths = set(scoped_paths(root, retired_paths))
         for entry in inventory["entries"]:
@@ -240,13 +258,21 @@ def validate_inventory(root, inventory, retired_paths):
                 prohibited = finding["kind"] in {"retired_import", "retired_gate_reference", "dynamic_gate_target"}
                 prohibited |= finding["kind"] == "nested_retired_import" and not historical
                 prohibited |= finding["kind"] == "top_level_dynamic_load" and historical
-                if prohibited or key not in allowed:
+                if finding["kind"] in {"local_import", "current_tool_load"}:
+                    local_edges.append((name, finding["target"], finding["kind"], key in allowed))
+                if prohibited or finding["kind"] != "local_import" and key not in allowed:
                     errors.append(f"unapproved consumer {finding['kind']}: {name}:{finding['line']}:{finding['target']}")
                 allowed.pop(key, None)
             if allowed:
                 errors.append(f"stale/unmatched consumer allowances: {name}")
         if set(entries) != actual_paths:
             errors.append(f"consumer file-set drift: missing={sorted(actual_paths - set(entries))}; stale={sorted(set(entries) - actual_paths)}")
+        for source, target, kind, explicitly_allowed in local_edges:
+            declaration = entries.get(target)
+            if declaration is None or declaration["role"] == "historical_tooling" and (
+                    entries[source]["role"] not in {"historical_tooling", "audit_fixture"}
+                    or not explicitly_allowed):
+                errors.append(f"active Python binds undeclared/historical tool: {source}:{target}")
         # Gate recipes may reference declared current tools, never opt-in captures.
         recipes = set()
         if "justfile" in entries:
@@ -260,11 +286,11 @@ def validate_inventory(root, inventory, retired_paths):
             if name.endswith(".py") or name not in actual_paths:
                 continue
             for line in (root / name).read_text().splitlines():
-                line = line.split("#", 1)[0]
                 try:
-                    words = shlex.split(line)
+                    words = shlex.split(line, comments=True)
                 except ValueError:
                     words = []  # YAML/shell continuation fragments remain hash-bound.
+                line = " ".join(words) if words else "" if line.lstrip().startswith("#") else line
                 for index, word in enumerate(words):
                     if not re.fullmatch(r"(?:.*/)?python(?:\d+(?:\.\d+)*)?", word):
                         continue

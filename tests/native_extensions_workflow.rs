@@ -223,6 +223,7 @@ fn generated_assets_inert_callbacks_and_cli_routes() {
 }
 
 #[test]
+#[ignore = "User-deferred Pi/OpenCode receiver-to-Kit UI qualification; not a passing result"]
 fn generated_modules_report_through_actual_cli_and_normal_receiver() {
     use std::os::unix::fs::PermissionsExt;
     let root = physical_temp::tempdir();

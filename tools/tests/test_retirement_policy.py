@@ -511,6 +511,13 @@ class HistoricalLifecycleTests(unittest.TestCase):
         self.assertTrue(any("inventory drift" in error for error in report["errors"]))
         self.assertFalse(report["retirement_ready"])
 
+    def test_nested_current_tests_cannot_hide_outside_frozen_supplemental_ids(self):
+        (self.root / "tests/pkg").mkdir()
+        (self.root / "tests/pkg/test_unapproved.py").write_text("class Added:\n    def test_new(self): pass\n")
+        report = coverage.audit(self.root, self.manifest)
+        self.assertTrue(any("inventory drift" in error for error in report["errors"]))
+        self.assertFalse(report["retirement_ready"])
+
 
 if __name__ == "__main__":
     unittest.main()

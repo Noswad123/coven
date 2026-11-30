@@ -36,6 +36,7 @@ class SourceStoreTests(unittest.TestCase):
                     "GIT_AUTHOR_NAME": "Source Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
                     "GIT_COMMITTER_NAME": "Source Fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid"}
         self.git("init", "--quiet", "--template=", "--initial-branch=main")
+        (self.root / ".git/info").mkdir(exist_ok=True)
         self.path = "runner/poison.py"
         (self.root / "runner").mkdir()
         self.old = b"raise RuntimeError('historical source must never execute')\n"
@@ -387,7 +388,7 @@ class SourceStoreTests(unittest.TestCase):
 
     def test_git_redirections_and_critical_directory_aliases_are_rejected(self):
         git_dir = self.root / ".git"
-        for name in ("objects/info/alternates", "objects/info/http-alternates", "commondir", "gitdir"):
+        for name in ("objects/info/alternates", "objects/info/http-alternates", "commondir", "gitdir", "info/grafts"):
             member = git_dir / name
             member.write_text(str(self.root / "external-objects") + "\n")
             try:
@@ -489,6 +490,22 @@ class SourceStoreTests(unittest.TestCase):
         registry["historical_commit"] = tag
         with self.assertRaisesRegex(ValueError, "not a commit"):
             self.store(registry).read(self.path)
+
+    def test_graft_cannot_make_disconnected_same_tree_source_reachable(self):
+        tree = self.git("rev-parse", f"{self.commit}^{{tree}}").decode().strip()
+        disconnected = self.git("commit-tree", tree, input=b"disconnected source\n").decode().strip()
+        registry = copy.deepcopy(self.registry)
+        registry["sources"][1]["git"]["commit"] = disconnected
+        store = self.store(registry)
+        with self.assertRaisesRegex(ValueError, "unreachable"):
+            store.read(self.path)
+        (self.root / ".git/info/grafts").write_text(f"{self.commit} {disconnected}\n")
+        with mock.patch.object(sources.subprocess, "Popen") as popen:
+            with self.assertRaisesRegex(ValueError, "info/grafts"):
+                self.store(registry)
+            with self.assertRaisesRegex(ValueError, "info/grafts"):
+                store.read(self.path)
+            popen.assert_not_called()
 
     def test_git_stdout_stderr_floods_and_timeout_are_bounded_and_reaped(self):
         # Adopt only this test's orphaned pipe-holder, so the fixture reaps it too.

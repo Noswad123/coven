@@ -12,6 +12,8 @@
 
 - [2026-11-28 — Receipt fixture handles unsent connections](2026-11-28-receipt-fixture-empty-connections.md)
   — narrow empty-EOF correction, preserved error/receipt assertions, full-library and strict-lint validation.
+- [2026-11-27 — Historical-Python retirement cutover](2026-11-27-python-retirement-historical-cutover.md)
+  — runner and 44 original test sources removed; verified history, unchanged mapping ledger and parent-approved Linux validation with two explicit UI deferrals.
 - [2026-11-27 — Integration dependency-layer closeout](2026-11-27-python-retirement-integration-layer.md)
   — all 26 former runner-backed targets native; both Cargo legacy-dependency layers closed, historical-audit cutover next.
 - [2026-11-27 — Source-test dependency-layer closeout](2026-11-27-python-retirement-source-layer.md)

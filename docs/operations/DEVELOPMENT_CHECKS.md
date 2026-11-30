@@ -1,9 +1,10 @@
 # Development Checks
 
 Run checks from the repository root. The product is the native Rust `coven`
-binary; retained `runner/` Python is a development test oracle, never a runtime
-fallback. These are source-check recipes, not installation, deployment, provider
-activation or permission to exercise existing user sessions.
+binary; `runner/` and the 44 original Python test sources are absent. Historical
+source is verified local Git data, never a runtime fallback. These are source-check
+recipes, not installation, deployment, provider activation or permission to
+exercise existing user sessions.
 
 ## Check recipes
 
@@ -15,9 +16,11 @@ The [justfile](../../justfile) defines the practical aggregate:
 | `just lint` | `cargo clippy --offline --locked --all-targets -- -D warnings` |
 | `just test-rust` | `CARGO_BUILD_JOBS=2 cargo test --offline --locked` |
 | `just test-python` | `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -q` |
+| `just test-retirement-tools` | Python discovery under `tools/tests` (155 audited tool tests) |
+| `just require-retirement-ready` | Historical audit with `--check --summary --require-retirement-ready` |
 | `just test-web` | `node --test clients/web/*.test.mjs` |
-| `just test` | Rust, Python and Node tests |
-| `just check` | Formatting, lint and all three test recipes |
+| `just test` | Rust, remaining Python, Node, retirement-tool tests and retirement readiness |
+| `just check` | Formatting, lint and the complete `test` aggregate above |
 
 `just format` **changes** Rust formatting; it is not `just fmt`. `just lock`
 regenerates the lockfile offline and is not routine validation. The verbose Rust
@@ -32,10 +35,13 @@ recipe adds `-- --nocapture`; use it selectively rather than keeping unbounded l
   headers/libraries and appropriate discovery tools. macOS builds compile the real
   SDK ACL source through `build.rs`; Rust-target typechecks alone do not validate
   SDK C, linking, APFS behavior or native execution.
-- Python for checkout regressions, fixtures and development tools. The retained
-  migration oracle is qualified against **Python 3.14.8**; the old README's 3.11+
-  statement is not equivalent to that full-oracle qualification. The installer
-  helper also uses Python at build time only.
+- Python for independent comparisons, checkout regressions and development/audit
+  tools; CI retains **Python 3.14.8** for these, not for executing archived runner.
+  The installer helper uses Python at build time only.
+- Local Git objects for the optional checkout historical auditor, not for building
+  or running the source-package application. CI uses `fetch-depth: 0`; preserve
+  the registry's old commits rather than squashing them away unless a separately
+  verified store is provided. The auditor never fetches missing history.
 - Node **20+** for synthetic web tests. No `npm install`, browser framework or
   client build is needed. `node --check clients/web/app.js` is an additional syntax
   check, not part of `just check`.
@@ -78,9 +84,12 @@ dependencies or arrange a custom runtime loader.
 Formatting checks source; Clippy checks all Cargo targets; Rust tests exercise
 native units/integrations without the legacy runner. Five independent stdlib source
 comparisons and two independent integration fixtures still require Python; see the
-[removal plan](../plans/PYTHON_REMOVAL.md) for that boundary. Python discovery retains
-the original legacy assertions separately, and `just check` still includes that
-suite. Node tests use synthetic
+[removal plan](../plans/PYTHON_REMOVAL.md) for that boundary. `test-python` keeps its
+old command spelling but discovers only **38 active methods in three files**:
+wrapper 5, development installer 21 and environment 12. Build the native CLI first
+(`test-rust` does so), or select absolute `COVEN_NATIVE_BIN`. The **941** originals
+are historical; **979** combines historical and supplemental identities, not live
+discovery. Node tests use synthetic
 client fixtures, not live APIs or native agent sessions. A passing aggregate is
 not browser, phone, authentication, deployment or provider-activation acceptance.
 Use the separate [browser acceptance checklist](../../clients/web/README.md#browser-acceptance)
@@ -121,16 +130,30 @@ Cargo registry/toolchain caches; do not download a fresh toolchain per run.
 ### Separate gates
 
 `just check-retirement-coverage` validates the frozen obligation ledger and prints
-its summary. `just require-retirement-complete` additionally refuses unresolved
-obligations and is intentionally red while they remain. Neither is part of
-`just check`; Python source removal is not implied by native route representation.
+its summary. `just require-retirement-ready` is now part of `just check` and verifies
+approved policy, historical bytes, current consumers and source absence. For example:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/retirement_coverage.py --check --summary --require-retirement-ready
+```
+
+`--historical-git-dir /absolute/verified/store.git` optionally selects a verified
+normal/bare local Git store; aliases, grafts and alternates are refused. Missing
+objects/policy/approval/registry or changed consumers fail closed. Metadata-only
+`just inspect-retirement-history` cannot certify readiness. Prepare is a pre-delete
+operation and now fails as expected. `just require-retirement-complete` remains
+separate and intentionally red for 851 unresolved mappings, not a source-retirement
+blocker. See the [cutover record](../changelog/2026-11-27-python-retirement-historical-cutover.md).
 See [retirement requirements](../plans/RUST_RETIREMENT.md) and
 [assertion/provenance rules](../../tests/retirement/README.md).
 
 Never add old milestone totals to current runs or count nested helpers twice.
 Record the actual toolchain, command, scope, failures/reruns and platform with any
 new result. Historical Linux passes do not qualify native macOS or a fresh full
-suite. This extraction ran no tests or builds and makes no new pass claim.
+suite. CI retains macOS and MSRV jobs; their presence is not evidence they passed.
+The cutover's two explicitly deferred Kit UI bodies and five pre-existing opt-in
+producer checks remain open, not default passes. This documentation update ran no
+tests or builds and makes no new pass claim.
 
 ## Choose a proportional check
 

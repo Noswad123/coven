@@ -180,11 +180,11 @@ class HistoricalSourceStore:
 
         for path in (*reversed(self.git_dir.parents), self.git_dir):
             check(path, directory=True, required=True)
-        for name in ("commondir", "gitdir", "objects/info/alternates", "objects/info/http-alternates"):
+        for name in ("commondir", "gitdir", "info/grafts", "objects/info/alternates", "objects/info/http-alternates"):
             if os.path.lexists(self.git_dir / name):
                 raise ValueError(f"unsupported Git store redirection: {name}")
         check(self.git_dir / "info", directory=True)
-        for name in ("HEAD", "config", "packed-refs", "shallow", "config.worktree", "info/grafts"):
+        for name in ("HEAD", "config", "packed-refs", "shallow", "config.worktree"):
             check(self.git_dir / name, required=name == "HEAD")
         objects = self.git_dir / "objects"
         check(objects, directory=True, required=True)

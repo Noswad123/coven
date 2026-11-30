@@ -111,4 +111,4 @@ before changing metadata or choosing owner/lead/runtime selectors.
 - [Storage contract](STORAGE_CONTRACT.md): authority table, locks, commits, recovery.
 - [Task-ledger contract](TASK_LEDGER_CONTRACT.md): activation and projection health.
 - [Checkpoint contract](CHECKPOINT_CONTRACT.md): current local decision authority.
-- [Record validators](../../runner/records.py) and [native workspace loading](../../src/workspace.rs).
+- [HISTORICAL runner/records.py — record validators](../../tests/retirement/historical_sources.json): retired Python API only; current [native record validators](../../src/records.rs) and [native workspace loading](../../src/workspace.rs).

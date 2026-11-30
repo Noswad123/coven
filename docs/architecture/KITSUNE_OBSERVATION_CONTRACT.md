@@ -182,14 +182,18 @@ malformed-legacy payloads from this slice's offline coverage.
 
 ## Related files
 
-- [runner/kitsune_observation.py](../../runner/kitsune_observation.py) — implementation
+The retired Python APIs and original tests below are HISTORICAL only. Current
+native observation is owned by [src/kitsune_observation.rs](../../src/kitsune_observation.rs);
+the CLI, schema and safety requirements remain unchanged.
+
+- [HISTORICAL runner/kitsune_observation.py](../../tests/retirement/historical_sources.json) — historical implementation
   (standard-library imports only; no local types or runtime adapters).
-- [runner/coven.py](../../runner/coven.py) — CLI integration.
-- [tests/test_kitsune_observation.py](../../tests/test_kitsune_observation.py) — private
+- [HISTORICAL runner/coven.py](../../tests/retirement/historical_sources.json) — CLI integration.
+- [HISTORICAL tests/test_kitsune_observation.py](../../tests/retirement/historical_sources.json) — private
    fake-endpoint usage and adversarial fixtures.
-- [tests/test_observe_commands.py](../../tests/test_observe_commands.py) — CLI, wrapper,
+- [HISTORICAL tests/test_observe_commands.py](../../tests/retirement/historical_sources.json) — CLI, wrapper,
   explicit selection, authority independence, and workspace preservation.
-- [tests/test_process_snapshot_contract.py](../../tests/test_process_snapshot_contract.py) — generic projection and strict-path isolation.
+- [HISTORICAL tests/test_process_snapshot_contract.py](../../tests/retirement/historical_sources.json) — generic projection and strict-path isolation.
 - [Observation and groups](../guides/OBSERVATION_AND_GROUPS.md), [APP_BOUNDARIES.md](APP_BOUNDARIES.md).
 - Optional sibling navigation, not a dependency:
   [Kitsune inspection](../../../kitsune/AGENT_TRACKING_INSPECTION.md),

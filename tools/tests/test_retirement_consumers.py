@@ -114,6 +114,32 @@ class ConsumerInventoryTests(unittest.TestCase):
         self.allow_observations(inventory, name, "native_gate")
         self.assertEqual(self.errors(inventory), [])
 
+    def test_current_script_cannot_hide_default_binding_to_opt_in_capture(self):
+        self.write("tools/freeze_example.py", "pass\n")
+        self.write("scripts/current.py", "import importlib.util\n"
+            "spec = importlib.util.spec_from_file_location('capture', 'tools/freeze_example.py')\n"
+            "spec.loader.exec_module(module)\n")
+        inventory = self.reviewed()
+        self.allow_observations(inventory, "tools/freeze_example.py", "historical_tooling")
+        self.allow_observations(inventory, "scripts/current.py", "development_tool")
+        self.assertTrue(any("active Python binds" in error for error in self.errors(inventory)))
+
+    def test_unrelated_safe_spec_cannot_bless_unknown_top_level_loader(self):
+        self.write("scripts/current.py", "pass\n")
+        self.write("tools/freeze_example.py", "import importlib.util\n"
+            "safe = importlib.util.spec_from_file_location('current', 'scripts/current.py')\n"
+            "unknown.loader.exec_module(module)\n")
+        inventory = self.reviewed()
+        self.allow_observations(inventory, "tools/freeze_example.py", "historical_tooling")
+        self.assertTrue(any("top_level_dynamic_load" in error for error in self.errors(inventory)))
+
+    def test_static_current_import_cannot_hide_default_binding_to_capture(self):
+        self.write("tools/freeze_example.py", "pass\n")
+        self.write("scripts/current.py", "import freeze_example\n")
+        inventory = self.reviewed()
+        self.allow_observations(inventory, "tools/freeze_example.py", "historical_tooling")
+        self.assertTrue(any("active Python binds" in error for error in self.errors(inventory)))
+
     def test_actual_retired_path_loader_is_not_a_current_installer_exception(self):
         name = "tests/test_installer.py"
         self.write(name, "import importlib.util\nspec = importlib.util.spec_from_file_location('old', 'runner/coven.py')\n")
@@ -187,6 +213,10 @@ class ConsumerInventoryTests(unittest.TestCase):
         self.write("justfile", "test:\n    python3 -m unittest discover -s tests -q\n")
         self.assertEqual(self.errors(self.reviewed()), [])
         self.write("justfile", 'test:\n    python3 "$SCRIPT"\n')
+        self.assertTrue(self.errors(self.reviewed()))
+        self.write("justfile", 'test:\n    python3 -I -B "$SCRIPT"\n')
+        self.assertTrue(self.errors(self.reviewed()))
+        self.write("justfile", 'test:\n    python3 -c "import coven"\n')
         self.assertTrue(self.errors(self.reviewed()))
 
     def test_recipe_dependencies_cannot_hide_unknown_or_dynamic_macros(self):

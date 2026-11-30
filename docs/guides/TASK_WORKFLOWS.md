@@ -129,5 +129,6 @@ and explicitly rebind enrollment after a source-identity change. See
 and acknowledgement semantics belong to the
 [task-ledger contract](../architecture/TASK_LEDGER_CONTRACT.md) and
 [native task notes](../plans/RUST_MIGRATION.md#native-task-addassign-workflow).
-Implementation entry points include [task services](../../runner/coven.py) and
-[native task mutation](../../src/task_mutation.rs).
+The retired Python task services API is
+[HISTORICAL runner/coven.py](../../tests/retirement/historical_sources.json) only;
+the current implementation entry point is [native task mutation](../../src/task_mutation.rs).

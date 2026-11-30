@@ -1179,12 +1179,15 @@ memory system overlapping Djinn; cross-host cache transport; autonomous deployme
 
 ## Source evidence and implementation entry points
 
-Line ranges describe the inspected baseline and will drift. Prefer the named
-functions when locating current code.
+Line ranges and named functions below describe the historical inspected baseline,
+not current implementation entry points.
 
 ### Coven evidence
 
-All runner references below are in [runner/coven.py](../../runner/coven.py).
+All runner references below identify the retired Python API in
+[HISTORICAL runner/coven.py](../../tests/retirement/historical_sources.json),
+not a live source file. The original function identities and baseline findings
+are retained as historical evidence, not current native ownership claims.
 
 | Finding | Functions / baseline lines |
 | --- | --- |

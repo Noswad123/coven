@@ -3,10 +3,12 @@
 Tracks the frozen original obligations and accepted Session views, records,
 checkpoints, task graphs, session prompts, launch, groups and handoff-schema batches.
 It also inventories later
-supplemental tests and the reviewed active-oracle source. It does not change the
-production entrypoint, remove or move runner code, skip existing tests, introduce
-test features, or replace migration/release validation. No native-suite coverage
-totals or fresh Git-operation authorization are inferred from this ledger.
+supplemental tests and reviewed historical-oracle source. The user-approved
+historical cutover removed the entire runner tree and 44 original test sources;
+the ledger itself remains byte-unchanged. Source retirement is orthogonal to
+native mapping and does not replace release validation or authorize Git operations.
+See the [single closeout](../../docs/changelog/2026-11-27-python-retirement-historical-cutover.md)
+and [current plan](../../docs/plans/PYTHON_REMOVAL.md).
 
 ## Commands
 
@@ -14,22 +16,64 @@ Run from the migration repository, with bytecode disabled:
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 -B tools/retirement_coverage.py --check --summary
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/retirement_coverage.py --check --summary --require-retirement-ready
 PYTHONDONTWRITEBYTECODE=1 python3 -B tools/retirement_coverage.py --json
+PYTHONDONTWRITEBYTECODE=1 python3 -B tools/retirement_coverage.py --inspect-history
 PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tools/tests -v
 PYTHONDONTWRITEBYTECODE=1 python3 -B tools/retirement_coverage.py --require-complete
 ```
 
-The last command MUST currently exit nonzero. A successful `--check` validates
-the inventory, not migration completion. `--json` emits deterministic expanded
-method obligations, file counts, direct and transitive imports, and the static
-native integration inventory. All commands validate; `--check` is an explicit
-spelling for automation, not a weaker inspection mode. The audit is read-only,
-stdlib-only and AST-based for Python. It never imports or executes runner code.
-Audit unit tests live outside `tests/`. The current AST inventory has **979
-methods**: 941 frozen originals plus **38 supplemental methods in three files**
-(five wrapper, 21 development-installer and 12 build-environment tests). Inventory
-is not execution: the recent removal batches ran 53 audit-tool tests, not all 979
-methods.
+The last command MUST currently exit nonzero for **851 unresolved mappings**;
+readiness passes independently. `--check` validates inventory integrity, not
+release completion. `--json` emits expanded obligations, historical/current imports
+and static native inventory. `--inspect-history` reads metadata only: no source-byte
+verification or readiness certification; adding a require flag makes it refuse.
+The read-only, stdlib-based auditor parses archived Python ASTs and uses local Git
+to verify raw bytes, never importing or executing the archived application.
+
+Original-source retrieval requires local Git objects (CI uses `fetch-depth: 0`),
+with no network fetch fallback. Optional `--historical-git-dir /absolute/store.git`
+selects an explicit verified normal/bare store; aliases, grafts and alternates
+are rejected. Preserve registry commits; do not squash away their history unless
+an alternate verified store is supplied. This is a checkout audit prerequisite,
+not a Git/history dependency of the packaged application.
+
+The **979** inventory combines **941 historical methods in 44 absent sources** with
+**38 active methods in three files** (wrapper 5, development installer 21,
+environment 12), not 979 executed tests. `just test-python` discovers only those
+three files. `just check` now includes Rust/web, remaining Python, 155 audit-tool
+tests and `--require-retirement-ready`. CI retains Python 3.14.8 and macOS/MSRV jobs;
+job presence is not a passing qualification result.
+
+## Current historical retirement
+
+The [approved policy](retirement_policy.json) and
+[parent-approved review](reviews/historical_audit_cutover.json) partition all 941
+identities into six historical dispositions. Legacy Python library/import/private
+exception/kwargs/monkeypatch ABI and original test execution retire, not native
+CLI/formats/public SDK/safety obligations. All five wrapper names and native
+callback behavior remain; only two Python-ABI assertions retired.
+
+Actual pre-delete `--prepare-retirement` passed all 85 historical versions, 70
+still-live tracked paths and 20 exact runner caches. Post-delete prepare now fails
+as expected; it is not a recovery or readiness command. Final readiness verifies
+whole-runner absence and all 44 original sources absent. The source registry binds
+**85 versions / 71 paths / 14 reachable commits / 2,452,353 bytes**, anchored at
+`0f5af5af3d81827a995231771faa6e5c715adaee`, with strict commit/blob/size/SHA checks.
+
+The exact consumer inventory pins **90 hashes, 528 observations, 494 specific
+allowances** and 34 current-module edges. Native evidence binds **215 cohort pins,
+168 unique Rust sources and 79 native test references**. Approval binds the whole
+canonical policy payload except its `review` key, and policy pins the complete
+typed approval record. Missing policy/approval/registry, changed evidence or new
+consumers fail closed; metadata inspection cannot bypass this. Original ASTs,
+earlier source transitions and `active_oracle` remain read-only history.
+
+The [validation record](reviews/historical_retirement_validation.json) is
+`parent_approved`, with explicit user deferrals for two Kit UI bodies; it is not
+an all-green UI or release claim. Five existing external-producer opt-ins and
+macOS/MSRV/install/release qualifications remain open. Independent Python remains
+intentional; helper registry **4 active / 1 retired / 5 historical** is unchanged.
 
 ## Frozen Baseline
 
@@ -51,7 +95,7 @@ and, for A, frozen fixtures. Parent and independent review accepted the recorded
 batch fragments; this is not global migration or release acceptance. The original
 IDs/source pins stay frozen; classifications change only through reviewed batches.
 D means no complete substitution has been established, not proof that native
-behavior is missing. All original Python tests remain active.
+behavior is missing. All original Python tests are now historical, not active.
 
 - A proposes frozen inputs/outputs at a known data or codec boundary. Native
   tests must retain mutation independence and every original limit/subcase too.
@@ -61,13 +105,13 @@ behavior is missing. All original Python tests remain active.
   names: four active and one retired with reviewed evidence. They are development
   tools, excluded from the candidate native product gate. The original-method
   category-C count remains zero; helper retirement is not a new method mapping.
-- D needs native assertions or a reviewed equivalence mapping. Fault ordering,
-  concurrency, purity, package isolation and Python-specific API tests remain
-  explicit obligations; they are not silently discarded.
+- D lacks a complete reviewed equivalence mapping. Native fault ordering,
+  concurrency, purity and package-isolation obligations remain retained;
+  Python-specific ABI/execution dispositions are explicit in the separate policy.
 
-The validator checks current AST-discovered IDs against the disjoint union of
-the frozen original list and the explicit supplemental cohort, and
-hashes the complete original files. Thus removing assertions without changing a
+The validator checks verified historical AST IDs and active supplemental IDs
+against their disjoint frozen cohorts, and hashes complete original source bytes
+from Git. Thus removing assertions without changing a
 method name also fails. It validates selector references/overlaps, counts,
 candidate native test names, review IDs and all fixture references/digests.
 Do not regenerate this baseline to make a failure green. Review a source change
@@ -97,7 +141,8 @@ disjoint and together equal that baseline. Each retired entry requires an absent
 non-aliased source path, a source-hash-linked approved review, existing native
 replacement tests and intact fixture hashes. Missing/pending/tampered evidence,
 helper resurrection or removing history fails the audit. The helper's historical
-source hash is reviewed against Git; the auditor does not execute Git or old code.
+source hash is reviewed against Git; the historical auditor invokes Git only for
+local verified data retrieval, never old application code.
 
 ## Candidate Native Inventory
 
@@ -158,6 +203,8 @@ This removes one live oracle dependency; it maps none of the 941 obligations.
 
 ## Source dependency-layer closeout — 2026-11-27
 
+Historical milestone; subsequent historical cutover supersedes its remaining-work status.
+
 The [approved review](reviews/source_dependency_layer.json) closes all 34 remaining
 runner-backed source constructor sites across 25 callers, with 18 fixture/provenance
 pins and eight retired helpers (one regeneration-only). Complete expected bytes and
@@ -175,6 +222,8 @@ remain. See the [layer record](../../docs/changelog/2026-11-27-python-retirement
 and [phased plan](../../docs/plans/PYTHON_REMOVAL.md), not per-helper gate records.
 
 ## Integration dependency-layer closeout — 2026-11-27
+
+Historical milestone; subsequent historical cutover supersedes its remaining-work status.
 
 The [parent-approved record](reviews/integration_dependency_layer.json) closes all
 26 former runner-backed Cargo integration targets and deletes their 26 old parent
@@ -202,15 +251,20 @@ Linux isolation and qualification limits. Phase 3 in the
 dispositions, including original Python API/compatibility and development recipes,
 before historical-audit cutover and runner deletion; frozen IDs/source hashes remain.
 
-## Remaining Scope
+## Current remaining scope versus dated evidence
 
-The Python helper inventory includes `tests/_*.py` and source-local oracles, but
-their internal cases are NOT counted as additional original methods or mapped
-obligations. Rust inline oracle call sites and helper scenario assertion IDs
-still need a later ledger expansion. Production Python must remain until those
-obligations, all 941 originals and the platform/package gates are resolved.
-Moving the runner under tests or retaining a copied implementation is not an
-acceptable retirement mechanism.
+Source, integration and historical-cutover phases are done. Independent stdlib
+comparisons/utilities remain; optional historical assertion mapping is not a new
+851-item deletion backlog. The two UI deferrals and release qualifications above
+remain open without restoring runner or inventing mapping credit. Internal helper
+cases are not extra original methods. No copied implementation is retained.
+
+The dated sections above and capture/transition/batch records below describe their
+own earlier states and approvals. References there to live originals, old totals,
+manual Git verification or runner consumers are historical, not current discovery
+instructions or authorization to execute historical sources. Current audit commands
+verify archived bytes as data; optional explicit reference captures are not default
+gate dependencies and need their own reviewed historical-source selection.
 
 ## Session Views Batch
 

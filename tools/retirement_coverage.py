@@ -571,8 +571,10 @@ def audit(root, manifest, *, prepare_retirement=False, historical_git_dir=None, 
             errors.append(f"{name}: supplemental assertion source drift")
         supplemental_ids.update(identities)
         supplemental_files[name] = len(baseline)
+    discovery = (root / "tests").rglob("test_*.py") if context is not None else root.glob("tests/test_*.py")
     discovered = {f"python::{path.relative_to(root).as_posix()}::{key.replace('.', '::', 1)}"
-                  for path in sorted(root.glob("tests/test_*.py")) for key in methods(path)}
+                  for path in sorted(discovery) if not {"__pycache__", "target", ".git", ".cache"} & set(path.relative_to(root).parts)
+                  for key in methods(path)}
     approved_ids = expected_ids | supplemental_ids if store is None or prepare_retirement else supplemental_ids
     if discovered != approved_ids:
         errors.append(f"original ID drift / supplemental inventory drift: missing={sorted(approved_ids - discovered)}, added={sorted(discovered - approved_ids)}")
@@ -630,6 +632,8 @@ def audit(root, manifest, *, prepare_retirement=False, historical_git_dir=None, 
                 "active_python_method_count": len(discovered),
                 "historical_python_inventory": historical_imports,
                 "historical_sources": historical_records,
+                "consumer_inventory_reference": context["policy"].get("consumer_inventory"),
+                "consumer_inventory_scope": "hash-pinned current file set and lexical/AST consumers; not universal execution denial or native execution proof",
                 "source_lifecycle": "prepared_live" if prepare_retirement else "retired",
                 "release_qualifications": context["policy"]["release_qualifications"]} if context is not None else
                {"mode": "live_audit", "certifying": False, "retirement_ready": False}),
