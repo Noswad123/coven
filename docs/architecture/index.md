@@ -92,6 +92,8 @@ Current contracts take precedence over historical migration summaries.
   records, controlled local decisions and read-only progress; no native dispatch.
 - [Context packets v1](CONTEXT_PACKETS_V1.md): bounded role-specific selected-source
   library API with injected controller authority; structural readiness is not a grant.
+- [Local handoff reporting v1](HANDOFF_REPORTING_V1.md): immutable claims, derived
+  reports and one-shot fixture delivery; production parent delivery remains manual.
 
 - [Workspace records](WORKSPACE_RECORDS.md): managed paths, persisted record shapes,
   configuration authority and editable labels versus stable identity.

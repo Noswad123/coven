@@ -125,6 +125,24 @@ impl Fixture {
 }
 
 #[test]
+fn guarded_progress_matches_public_view_and_rejects_foreign_guard() {
+    let fixture = Fixture::prepared(json!([]));
+    let other = Fixture::new();
+    let expected = progress(fixture.root(), &query(1003)).unwrap();
+    let guard = WorkspaceGuard::existing(fixture.root(), Duration::ZERO).unwrap();
+    assert_eq!(
+        progress_with_guard(fixture.root(), &query(1003), &guard).unwrap(),
+        expected
+    );
+    assert_eq!(
+        progress_with_guard(other.root(), &query(1003), &guard)
+            .unwrap_err()
+            .code(),
+        "invalid_workspace_lock_owner"
+    );
+}
+
+#[test]
 fn common_exact_fixture_codec_bytes_and_materialized_chain() {
     assert_eq!(bytes_hash(FIXTURE), FIXTURE_SHA);
     let v = vectors();

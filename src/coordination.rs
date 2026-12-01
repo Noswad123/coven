@@ -5,6 +5,7 @@ mod model;
 pub mod wire;
 pub use authority::{
     LocalOperator, MutationReport, TrustedLocalCaller, apply, command, lookup, progress,
+    progress_with_guard,
 };
 
 #[cfg(test)]

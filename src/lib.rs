@@ -34,6 +34,7 @@ pub mod group_presenter;
 pub mod group_publisher;
 pub mod groups;
 pub mod handoff;
+pub mod handoff_reporting;
 #[cfg(unix)]
 mod hook_files;
 pub mod init;

@@ -288,6 +288,17 @@ pub fn lookup(root: &Path, raw: &[u8]) -> Result<Value> {
 /// Pure derived view. Planning observations are supplied by the caller, never
 /// read from or written back to planning Markdown. Missing authority is unknown.
 pub fn progress(root: &Path, raw: &[u8]) -> Result<Value> {
+    progress_impl(root, raw, None)
+}
+
+/// The same pure projection under an already-held matching workspace guard.
+/// Allows a controller to publish a derived snapshot without recursively locking.
+/// Does not grant mutation, native dispatch or reporting delivery authority.
+pub fn progress_with_guard(root: &Path, raw: &[u8], guard: &WorkspaceGuard) -> Result<Value> {
+    progress_impl(root, raw, Some(guard))
+}
+
+fn progress_impl(root: &Path, raw: &[u8], guard: Option<&WorkspaceGuard>) -> Result<Value> {
     let q = decode(raw)?;
     fields(&q, "contract authority_id now_unix_ms max_age_ms planning")?;
     require(q["contract"] == LOCAL, "coordination_local_version")?;
@@ -310,7 +321,13 @@ pub fn progress(root: &Path, raw: &[u8]) -> Result<Value> {
         "coordination_planning_order",
     )?;
     let root = read_fs::workspace(root)?;
-    let _guard = WorkspaceGuard::existing(&root, WAIT)?;
+    let _owned_guard = match guard {
+        Some(guard) => {
+            guard.validate_for(&root)?;
+            None
+        }
+        None => Some(WorkspaceGuard::existing(&root, WAIT)?),
+    };
     let h = checked_history(&root)?;
     require(
         !h.frames.is_empty() && q["authority_id"] == h.state.authority,
