@@ -18,6 +18,7 @@ pub mod claude_hooks;
 pub mod codex_hooks;
 pub mod collection;
 pub mod console;
+pub mod coordination;
 pub mod copilot_hooks;
 mod decision_native;
 pub mod djinn_live_observation;

@@ -88,6 +88,9 @@ Current contracts take precedence over historical migration summaries.
 
 ### Workspace authority and preparation
 
+- [Coordination v1](COORDINATION_V1.md): separate fixture-backed run/assignment
+  records, controlled local decisions and read-only progress; no native dispatch.
+
 - [Workspace records](WORKSPACE_RECORDS.md): managed paths, persisted record shapes,
   configuration authority and editable labels versus stable identity.
 - [Snapshot storage](STORAGE_CONTRACT.md): local task authority, cooperative

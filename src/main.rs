@@ -11,6 +11,9 @@ use coven::{
 use std::io::Write;
 use std::path::PathBuf;
 mod cli_operands;
+#[cfg(test)]
+#[path = "coordination/cli_tests.rs"]
+mod coordination_cli_tests;
 
 #[derive(Parser)]
 #[command(name = "coven", version, about = "Manage multi-agent coven workspaces")]
@@ -21,6 +24,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Fixture-backed coordination records; never dispatches native work.
+    Coordination {
+        #[command(subcommand)]
+        command: Coordination,
+    },
     /// Serve a private, read-only fleet observer and its Coven Web browser client.
     Observer {
         #[command(subcommand)]
@@ -1526,8 +1534,59 @@ enum Observer {
     },
 }
 
+#[derive(Subcommand)]
+enum Coordination {
+    /// Explicit cooperative local-operator mutation of the separate authority.
+    Apply {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        request: PathBuf,
+        #[arg(long)]
+        operator: String,
+        #[arg(long)]
+        trust_local_operator: bool,
+    },
+    /// Read-only derived planning/operational view; never repairs or initializes.
+    Progress {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        request: PathBuf,
+    },
+    /// Read the immutable decision for the original local request key.
+    Lookup {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[arg(long)]
+        request: PathBuf,
+    },
+}
+
 fn run(cli: Cli) -> Result<TaskOutput> {
     let report = match cli.command {
+        Command::Coordination { command } => {
+            return Ok(match command {
+                Coordination::Apply {
+                    workspace,
+                    request,
+                    operator,
+                    trust_local_operator,
+                } => coven::coordination::command(
+                    "apply",
+                    &workspace,
+                    &request,
+                    Some(&operator),
+                    trust_local_operator,
+                ),
+                Coordination::Progress { workspace, request } => {
+                    coven::coordination::command("progress", &workspace, &request, None, false)
+                }
+                Coordination::Lookup { workspace, request } => {
+                    coven::coordination::command("lookup", &workspace, &request, None, false)
+                }
+            });
+        }
         Command::Observer { command } => {
             let value = match command {
                 Observer::Check { config } => {

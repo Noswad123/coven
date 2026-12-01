@@ -1,0 +1,11 @@
+//! Bounded fixture-backed coordination authority. Never a native executor.
+mod authority;
+pub mod codec;
+mod model;
+pub mod wire;
+pub use authority::{
+    LocalOperator, MutationReport, TrustedLocalCaller, apply, command, lookup, progress,
+};
+
+#[cfg(test)]
+mod tests;
