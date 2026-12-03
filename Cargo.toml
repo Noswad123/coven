@@ -30,6 +30,7 @@ include = [
     "/clients/web/service-worker.js",
     "/src/execution/inspection/projection/vectors.json",
     "/src/coordination/pilot-contract-v1-vectors.json",
+    "/src/native_delivery/native-delivery-contract-v1-vectors.json",
     "/examples/**/*.json",
     "/examples/**/*.md",
     "/tests/retirement/fixtures/*.json",

@@ -58,6 +58,7 @@ pub mod ledger;
 #[path = "group_live/tests/frozen.rs"]
 mod live_observation_test_fixture;
 mod logs;
+pub mod native_delivery;
 pub mod native_extensions;
 mod observation_socket;
 mod observation_time;
