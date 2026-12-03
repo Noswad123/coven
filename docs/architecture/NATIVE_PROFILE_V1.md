@@ -245,4 +245,6 @@ doctests preserve the no-Deserialize/no-public-data-constructor boundaries.
 These are controlled component/process and separate Djinn runtime tests, not real
 Coven-to-Djinn executable interoperability, installed user-state access, actual
 operator provisioning, source qualification, provider spend or end-to-end native
-qualification. Fresh parent review and independent QA remain required.
+qualification. Subsequent integration, operator provisioning and qualification
+candidates require their own fresh review and QA; the bounded source component's
+independent review and focused QA are complete as recorded above.
