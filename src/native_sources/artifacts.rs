@@ -1,0 +1,718 @@
+use super::*;
+use crate::{
+    context_packets, ledger,
+    native_delivery::wire::Workspace,
+    storage::{self, Delivery, EvidenceIo, WorkspaceGuard},
+};
+use std::{
+    cell::{Cell, RefCell},
+    path::{Path, PathBuf},
+    rc::Rc,
+};
+
+/// The host's shared K budget, serialized by the supplied workspace guard.
+/// reserve must atomically charge retained+reserved+temporary bytes against 64 MiB
+/// and <=16 temps across ALL K users, not just this store. No default budget exists.
+/// Once a temp exists, a failed/uncertain write retains its final reservation.
+/// Temp space is released only after positive cleanup. Definite pre-creation
+/// failures restore their charge. No filesystem discovery or orphan adoption.
+#[derive(Clone)]
+pub(crate) struct ArtifactBudget(Rc<RefCell<BudgetState>>);
+struct BudgetState {
+    root: PathBuf,
+    retained: usize,
+    reserved: usize,
+    temps: usize,
+    frames: usize,
+    selected: (usize, usize),
+}
+impl ArtifactBudget {
+    /// Counts come from the trusted parent's complete owned inventory/reservations,
+    /// never directory discovery or a worker's reported usage. Share this handle
+    /// with all K writers; do not provision independent budgets for one authority.
+    pub(crate) fn provision(
+        guard: &WorkspaceGuard,
+        retained: usize,
+        reserved: usize,
+        temps: usize,
+        frames: usize,
+        selected: (usize, usize),
+    ) -> Result<Self> {
+        guard.validate_for(guard.root())?;
+        require(
+            retained
+                .checked_add(reserved)
+                .is_some_and(|n| n <= 64 * MIB)
+                && temps <= 16
+                && frames <= 256
+                && selected.0 <= 4
+                && selected.1 <= 4 * MIB,
+            "native_sources_storage_limit",
+        )?;
+        Ok(Self(Rc::new(RefCell::new(BudgetState {
+            root: guard.root().to_owned(),
+            retained,
+            reserved,
+            temps,
+            frames,
+            selected,
+        }))))
+    }
+    fn reserve(&self, guard: &WorkspaceGuard, final_bytes: usize, temp_bytes: usize) -> Result<()> {
+        let mut b = self.0.borrow_mut();
+        guard.validate_for(&b.root)?;
+        require(
+            b.retained
+                .checked_add(b.reserved)
+                .and_then(|n| n.checked_add(final_bytes))
+                .and_then(|n| n.checked_add(temp_bytes))
+                .is_some_and(|n| n <= 64 * MIB)
+                && b.temps < 16
+                && b.frames <= 256,
+            "native_sources_storage_limit",
+        )?;
+        b.reserved += final_bytes;
+        b.retained += temp_bytes;
+        b.temps += 1;
+        Ok(())
+    }
+    fn temp_removed(&self, temp_bytes: usize) {
+        let mut b = self.0.borrow_mut();
+        b.retained -= temp_bytes;
+        b.temps -= 1;
+    }
+    fn committed(&self, bytes: usize) {
+        let mut b = self.0.borrow_mut();
+        b.reserved -= bytes;
+        b.retained += bytes;
+    }
+}
+pub(crate) struct SelectedRaw {
+    pub reference: ExactRef,
+    pub bytes: usize,
+}
+struct Leaf {
+    selected: SelectedRaw,
+    published: Option<context_packets::SelectedFile>,
+    attempted: bool,
+    settled: bool,
+}
+/// An owned immutable leaf descriptor, NOT native evidence or result provenance.
+pub struct RawArtifact {
+    reference: ExactRef,
+    relative: PathBuf,
+    bytes: usize,
+}
+impl RawArtifact {
+    pub fn reference(&self) -> &ExactRef {
+        &self.reference
+    }
+    pub fn relative_path(&self) -> &Path {
+        &self.relative
+    }
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+pub struct ArtifactStore {
+    root: PathBuf,
+    binding: Workspace,
+    root_identity: Value,
+    directory: PathBuf,
+    directory_identity: Value,
+    leaves: Vec<Leaf>,
+    budget: ArtifactBudget,
+}
+fn identity(path: &Path) -> Result<Value> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(path)?;
+        require(
+            m.is_dir() && !m.file_type().is_symlink(),
+            "native_sources_storage_directory",
+        )?;
+        Ok(json!({"device":m.dev().to_string(),"inode":m.ino().to_string()}))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(crate::Error("native_sources_platform"))
+    }
+}
+fn binding(root: &Path, expected: &Workspace) -> Result<()> {
+    let view =
+        ledger::read(root)?.ok_or(crate::Error("native_sources_existing_workspace_required"))?;
+    require(
+        view.workspace_id() == expected.workspace_id && view.epoch_id() == expected.epoch_id,
+        "native_sources_workspace_changed",
+    )
+}
+impl ArtifactStore {
+    /// Explicit mutation only. The parent K directory and workspace/epoch must
+    /// already exist. A new owned directory cannot adopt preexisting leaves.
+    pub(crate) fn provision(
+        guard: &WorkspaceGuard,
+        expected: Workspace,
+        name: &str,
+        selected: Vec<SelectedRaw>,
+        budget: ArtifactBudget,
+    ) -> Result<Self> {
+        guard.validate_for(guard.root())?;
+        guard.validate_for(&budget.0.borrow().root)?;
+        binding(guard.root(), &expected)?;
+        require(
+            !name.is_empty()
+                && name.len() <= 128
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "native_sources_storage_name",
+        )?;
+        require(
+            !selected.is_empty()
+                && selected.len() <= 4
+                && selected.iter().all(|s| s.bytes <= MIB)
+                && selected.iter().map(|s| s.bytes).sum::<usize>() <= 4 * MIB,
+            "native_sources_artifact_limit",
+        )?;
+        for s in &selected {
+            exact(&s.reference)?;
+        }
+        let directory = Path::new("state/coordination-native-v1").join(format!("raw-{name}"));
+        let target = crate::read_fs::managed(guard.root(), &directory, true)?;
+        let selected_bytes = selected.iter().map(|s| s.bytes).sum::<usize>();
+        {
+            let b = budget.0.borrow();
+            require(
+                b.selected.0 + selected.len() <= 4 && b.selected.1 + selected_bytes <= 4 * MIB,
+                "native_sources_artifact_limit",
+            )?;
+        }
+        // mkdir, not prepare_directory's existing-directory behavior: no adoption.
+        crate::platform::mkdir_private(&target)?;
+        {
+            let mut b = budget.0.borrow_mut();
+            b.selected.0 += selected.len();
+            b.selected.1 += selected_bytes;
+        }
+        storage::prepare_directory(guard, &directory)?;
+        Ok(Self {
+            root: guard.root().to_owned(),
+            binding: expected,
+            root_identity: identity(guard.root())?,
+            directory_identity: identity(&target)?,
+            directory,
+            leaves: selected
+                .into_iter()
+                .map(|selected| Leaf {
+                    selected,
+                    published: None,
+                    attempted: false,
+                    settled: false,
+                })
+                .collect(),
+            budget,
+        })
+    }
+    fn validate(&self, guard: &WorkspaceGuard) -> Result<()> {
+        guard.validate_for(&self.root)?;
+        binding(&self.root, &self.binding)?;
+        let directory = crate::read_fs::managed(&self.root, &self.directory, true)?;
+        require(
+            identity(&self.root)? == self.root_identity
+                && identity(&directory)? == self.directory_identity,
+            "native_sources_storage_identity",
+        )
+    }
+    pub fn materialize(
+        &mut self,
+        guard: &WorkspaceGuard,
+        index: usize,
+        bytes: &[u8],
+    ) -> Result<(RawArtifact, Delivery)> {
+        self.materialize_with(guard, index, bytes, &storage::SystemEvidenceIo)
+    }
+    pub(super) fn materialize_with(
+        &mut self,
+        guard: &WorkspaceGuard,
+        index: usize,
+        bytes: &[u8],
+        io: &impl EvidenceIo,
+    ) -> Result<(RawArtifact, Delivery)> {
+        self.validate(guard)?;
+        let leaf = self
+            .leaves
+            .get(index)
+            .ok_or(crate::Error("native_sources_raw_not_selected"))?;
+        require(
+            bytes.len() == leaf.selected.bytes
+                && bytes.len() <= MIB
+                && codec::bytes_hash(bytes) == leaf.selected.reference.sha256,
+            "native_sources_raw_mismatch",
+        )?;
+        let relative = self.directory.join(format!("{index}.raw"));
+        let root = self
+            .root
+            .to_str()
+            .ok_or(crate::Error("native_sources_storage_path"))?;
+        let path = relative
+            .to_str()
+            .ok_or(crate::Error("native_sources_storage_path"))?;
+        let artifact = RawArtifact {
+            reference: leaf.selected.reference.clone(),
+            relative: relative.clone(),
+            bytes: bytes.len(),
+        };
+        if let Some(original) = &leaf.published {
+            require(
+                context_packets::read_selected(root, path, MIB)? == *original,
+                "native_sources_artifact_changed",
+            )?;
+            let delivery = storage::confirm_existing_with(guard, &relative, bytes, io)?;
+            self.validate(guard)?;
+            require(
+                context_packets::read_selected(root, path, MIB)? == *original,
+                "native_sources_artifact_changed",
+            )?;
+            if delivery == Delivery::Committed && !leaf.settled {
+                self.budget.committed(bytes.len());
+                self.leaves[index].settled = true;
+            }
+            return Ok((artifact, delivery));
+        }
+        require(!leaf.attempted, "native_sources_publication_unresolved")?;
+        let target = crate::read_fs::managed(&self.root, &relative, false)?;
+        match std::fs::symlink_metadata(target) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(crate::Error("native_sources_foreign_leaf")),
+        }
+        self.budget.reserve(guard, bytes.len(), bytes.len())?;
+        self.leaves[index].attempted = true;
+        // Track cleanup even on failed publication. The shared primitive otherwise
+        // deliberately ignores cleanup errors, so assuming release would undercount.
+        let tracked = TrackedIo {
+            inner: io,
+            created: Cell::new(false),
+            removed: Cell::new(false),
+        };
+        let publication = storage::publish_new_with(guard, &relative, bytes, &tracked);
+        if publication.is_err() && !tracked.created.get() {
+            // No entry or write was possible; undo only this attempt's charges.
+            self.budget.temp_removed(bytes.len());
+            self.budget.0.borrow_mut().reserved -= bytes.len();
+            self.leaves[index].attempted = false;
+        } else if tracked.removed.get() {
+            self.budget.temp_removed(bytes.len());
+        }
+        let delivery = publication?;
+        self.validate(guard)?;
+        let observed = context_packets::read_selected(root, path, MIB)?;
+        require(observed.bytes == bytes, "native_sources_artifact_changed")?;
+        require(
+            context_packets::read_selected(root, path, MIB)? == observed,
+            "native_sources_artifact_changed",
+        )?;
+        self.leaves[index].published = Some(observed);
+        if delivery == Delivery::Committed {
+            self.budget.committed(bytes.len());
+            self.leaves[index].settled = true;
+        }
+        Ok((artifact, delivery))
+    }
+}
+struct TrackedIo<'a, T> {
+    inner: &'a T,
+    created: Cell<bool>,
+    removed: Cell<bool>,
+}
+impl<T: EvidenceIo> EvidenceIo for TrackedIo<'_, T> {
+    fn temporary(&self, p: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+        let temp = self.inner.temporary(p)?;
+        self.created.set(true);
+        Ok(temp)
+    }
+    fn write(&self, f: &mut std::fs::File, b: &[u8]) -> std::io::Result<()> {
+        self.inner.write(f, b)
+    }
+    fn sync_file(&self, f: &std::fs::File) -> std::io::Result<()> {
+        self.inner.sync_file(f)
+    }
+    fn link(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        self.inner.link(a, b)
+    }
+    fn sync_dir(&self, p: &Path) -> std::io::Result<()> {
+        self.inner.sync_dir(p)
+    }
+    fn cleanup(&self, t: tempfile::NamedTempFile) -> std::io::Result<()> {
+        let result = self.inner.cleanup(t);
+        self.removed.set(result.is_ok());
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_sources::tests::WorkspaceFixture;
+    fn selected(body: &[u8]) -> SelectedRaw {
+        SelectedRaw {
+            reference: raw_ref(body),
+            bytes: body.len(),
+        }
+    }
+    fn usage(b: &ArtifactBudget) -> (usize, usize, usize) {
+        let b = b.0.borrow();
+        (b.retained, b.reserved, b.temps)
+    }
+    struct Uncertain;
+    impl EvidenceIo for Uncertain {
+        fn sync_dir(&self, _: &Path) -> std::io::Result<()> {
+            Err(std::io::Error::other("injected"))
+        }
+    }
+    struct CleanupFailure;
+    impl EvidenceIo for CleanupFailure {
+        fn cleanup(&self, t: tempfile::NamedTempFile) -> std::io::Result<()> {
+            let (file, _path) = t.keep().map_err(|e| e.error)?;
+            drop(file);
+            Err(std::io::Error::other("injected"))
+        }
+    }
+    struct TemporaryFailure;
+    impl EvidenceIo for TemporaryFailure {
+        fn temporary(&self, _: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+            Err(std::io::Error::other("injected before creation"))
+        }
+        fn cleanup(&self, _: tempfile::NamedTempFile) -> std::io::Result<()> {
+            panic!("no temporary exists to clean up")
+        }
+    }
+    #[test]
+    fn temporary_creation_failure_restores_budget_and_retry_at_fifteen_temps() {
+        let f = WorkspaceFixture::new();
+        let b = ArtifactBudget::provision(&f.guard, 17, 19, 15, 7, (0, 0)).unwrap();
+        let mut store = ArtifactStore::provision(
+            &f.guard,
+            f.binding.clone(),
+            "noentry",
+            vec![selected(b"abc"), selected(b"d")],
+            b.clone(),
+        )
+        .unwrap();
+        let directory = f
+            .dir
+            .path()
+            .join("state/coordination-native-v1/raw-noentry");
+        let before = usage(&b);
+        let selected_before = b.0.borrow().selected;
+        assert!(
+            store
+                .materialize_with(&f.guard, 0, b"abc", &TemporaryFailure)
+                .is_err()
+        );
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0);
+        assert_eq!(usage(&b), before);
+        assert_eq!(b.0.borrow().frames, 7);
+        assert_eq!(b.0.borrow().selected, selected_before);
+        assert!(!store.leaves[0].attempted);
+        assert!(!store.leaves[0].settled);
+        assert!(store.leaves[0].published.is_none());
+        assert_eq!(
+            store.materialize(&f.guard, 0, b"abc").unwrap().1,
+            Delivery::Committed
+        );
+        assert_eq!(usage(&b), (20, 19, 15));
+        assert_eq!(
+            store.materialize(&f.guard, 1, b"d").unwrap().1,
+            Delivery::Committed
+        );
+        assert_eq!(usage(&b), (21, 19, 15));
+        assert_eq!(std::fs::read_dir(directory).unwrap().count(), 2);
+    }
+
+    struct PublicationFailure {
+        stage: u8,
+        cleanup_fails: bool,
+    }
+    impl EvidenceIo for PublicationFailure {
+        fn write(&self, file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+            use std::io::Write;
+            if self.stage == 0 {
+                file.write_all(&bytes[..1])?;
+                Err(std::io::Error::other("injected partial write"))
+            } else {
+                file.write_all(bytes)
+            }
+        }
+        fn link(&self, source: &Path, target: &Path) -> std::io::Result<()> {
+            if self.stage == 2 {
+                std::fs::hard_link(source, target)?;
+            }
+            Err(std::io::Error::other("injected link failure"))
+        }
+        fn cleanup(&self, temp: tempfile::NamedTempFile) -> std::io::Result<()> {
+            if self.cleanup_fails {
+                let (file, _) = temp.keep().map_err(|e| e.error)?;
+                drop(file);
+                Err(std::io::Error::other("injected retained temp"))
+            } else {
+                temp.close()
+            }
+        }
+    }
+    #[test]
+    fn write_and_link_failures_keep_final_reservations_and_only_release_cleaned_temps() {
+        for stage in 0..3 {
+            for cleanup_fails in [false, true] {
+                let f = WorkspaceFixture::new();
+                let b = ArtifactBudget::provision(&f.guard, 17, 19, 0, 0, (0, 0)).unwrap();
+                let mut store = ArtifactStore::provision(
+                    &f.guard,
+                    f.binding.clone(),
+                    "failure",
+                    vec![selected(b"abc"), selected(b"d")],
+                    b.clone(),
+                )
+                .unwrap();
+                let fault = PublicationFailure {
+                    stage,
+                    cleanup_fails,
+                };
+                assert!(store.materialize_with(&f.guard, 0, b"abc", &fault).is_err());
+                let expected = if cleanup_fails {
+                    (20, 22, 1)
+                } else {
+                    (17, 22, 0)
+                };
+                assert_eq!(usage(&b), expected);
+                assert!(store.leaves[0].attempted);
+                assert!(!store.leaves[0].settled);
+                assert!(store.leaves[0].published.is_none());
+                let directory = f
+                    .dir
+                    .path()
+                    .join("state/coordination-native-v1/raw-failure");
+                let entries = usize::from(cleanup_fails) + usize::from(stage == 2);
+                assert_eq!(std::fs::read_dir(&directory).unwrap().count(), entries);
+                assert_eq!(directory.join("0.raw").exists(), stage == 2);
+                if stage == 2 {
+                    assert_eq!(std::fs::read(directory.join("0.raw")).unwrap(), b"abc");
+                }
+                assert!(store.materialize(&f.guard, 0, b"abc").is_err());
+                assert_eq!(usage(&b), expected);
+                assert_eq!(std::fs::read_dir(&directory).unwrap().count(), entries);
+                assert_eq!(
+                    store.materialize(&f.guard, 1, b"d").unwrap().1,
+                    Delivery::Committed
+                );
+                assert_eq!(usage(&b), (expected.0 + 1, expected.1, expected.2));
+            }
+        }
+    }
+
+    #[test]
+    fn dropping_store_never_allows_reprovision_to_adopt_committed_uncertain_or_inert_temps() {
+        for state in 0..3 {
+            let f = WorkspaceFixture::new();
+            let b = ArtifactBudget::provision(&f.guard, 0, 0, 0, 0, (0, 0)).unwrap();
+            let mut store = ArtifactStore::provision(
+                &f.guard,
+                f.binding.clone(),
+                "retained",
+                vec![selected(b"abc")],
+                b.clone(),
+            )
+            .unwrap();
+            match state {
+                0 => assert_eq!(
+                    store.materialize(&f.guard, 0, b"abc").unwrap().1,
+                    Delivery::Committed
+                ),
+                1 => assert_eq!(
+                    store
+                        .materialize_with(&f.guard, 0, b"abc", &Uncertain)
+                        .unwrap()
+                        .1,
+                    Delivery::DurabilityUncertain
+                ),
+                _ => assert!(
+                    store
+                        .materialize_with(
+                            &f.guard,
+                            0,
+                            b"abc",
+                            &PublicationFailure {
+                                stage: 0,
+                                cleanup_fails: true
+                            }
+                        )
+                        .is_err()
+                ),
+            }
+            drop(store);
+            let directory = f
+                .dir
+                .path()
+                .join("state/coordination-native-v1/raw-retained");
+            let snapshot = || {
+                let mut files: Vec<_> = std::fs::read_dir(&directory)
+                    .unwrap()
+                    .map(|e| {
+                        let e = e.unwrap();
+                        let metadata = e.metadata().unwrap();
+                        (
+                            e.file_name(),
+                            std::fs::read(e.path()).unwrap(),
+                            metadata.len(),
+                            metadata.modified().unwrap(),
+                        )
+                    })
+                    .collect();
+                files.sort();
+                (identity(&directory).unwrap(), files)
+            };
+            let before = snapshot();
+            let counts = usage(&b);
+            let selected_before = b.0.borrow().selected;
+            assert!(
+                ArtifactStore::provision(
+                    &f.guard,
+                    f.binding.clone(),
+                    "retained",
+                    vec![selected(b"abc")],
+                    b.clone()
+                )
+                .is_err()
+            );
+            assert_eq!(snapshot(), before);
+            assert_eq!(usage(&b), counts);
+            assert_eq!(b.0.borrow().selected, selected_before);
+        }
+    }
+    #[test]
+    fn accounting_transfers_once_and_uncertainty_keeps_exact_reservation() {
+        let f = WorkspaceFixture::new();
+        let b = ArtifactBudget::provision(&f.guard, 17, 19, 0, 0, (0, 0)).unwrap();
+        let mut store = ArtifactStore::provision(
+            &f.guard,
+            f.binding.clone(),
+            "account",
+            vec![selected(b"abc")],
+            b.clone(),
+        )
+        .unwrap();
+        assert!(store.materialize(&f.guard, 0, b"bad").is_err());
+        assert_eq!(usage(&b), (17, 19, 0));
+        assert_eq!(
+            store
+                .materialize_with(&f.guard, 0, b"abc", &Uncertain)
+                .unwrap()
+                .1,
+            Delivery::DurabilityUncertain
+        );
+        assert_eq!(usage(&b), (17, 22, 0));
+        assert_eq!(
+            store.materialize(&f.guard, 0, b"abc").unwrap().1,
+            Delivery::Committed
+        );
+        assert_eq!(usage(&b), (20, 19, 0));
+        store.materialize(&f.guard, 0, b"abc").unwrap();
+        assert_eq!(usage(&b), (20, 19, 0));
+    }
+    #[test]
+    fn failed_cleanup_retains_temp_and_no_foreign_leaf_adoption_or_counter_poison() {
+        let f = WorkspaceFixture::new();
+        let b = ArtifactBudget::provision(&f.guard, 0, 0, 0, 0, (0, 0)).unwrap();
+        let mut store = ArtifactStore::provision(
+            &f.guard,
+            f.binding.clone(),
+            "cleanup",
+            vec![selected(b"a"), selected(b"b")],
+            b.clone(),
+        )
+        .unwrap();
+        assert!(
+            store
+                .materialize_with(&f.guard, 0, b"a", &CleanupFailure)
+                .is_err()
+        );
+        assert_eq!(usage(&b), (1, 1, 1));
+        let foreign = f
+            .dir
+            .path()
+            .join("state/coordination-native-v1/raw-cleanup/1.raw");
+        std::fs::write(&foreign, b"b").unwrap();
+        assert!(store.materialize(&f.guard, 1, b"b").is_err());
+        assert_eq!(usage(&b), (1, 1, 1));
+        assert_eq!(std::fs::read(foreign).unwrap(), b"b");
+    }
+    #[test]
+    fn shared_four_selection_limit_and_quota_refusal_are_no_effects() {
+        let f = WorkspaceFixture::new();
+        let b = ArtifactBudget::provision(&f.guard, 64 * MIB - 1, 0, 0, 256, (0, 0)).unwrap();
+        let mut store = ArtifactStore::provision(
+            &f.guard,
+            f.binding.clone(),
+            "four",
+            vec![selected(b"a"), selected(b""), selected(b""), selected(b"")],
+            b.clone(),
+        )
+        .unwrap();
+        assert!(store.materialize(&f.guard, 0, b"a").is_err()); // temp + final, not final alone
+        assert_eq!(usage(&b), (64 * MIB - 1, 0, 0));
+        assert!(
+            ArtifactStore::provision(&f.guard, f.binding.clone(), "fifth", vec![selected(b"")], b)
+                .is_err()
+        );
+        assert!(
+            !f.dir
+                .path()
+                .join("state/coordination-native-v1/raw-fifth")
+                .exists()
+        );
+        assert!(
+            !f.dir
+                .path()
+                .join("state/coordination-native-v1/raw-four/0.raw")
+                .exists()
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn root_directory_leaf_identity_and_alias_changes_are_not_replay() {
+        use std::os::unix::fs::symlink;
+        for kind in 0..4 {
+            let f = WorkspaceFixture::new();
+            let b = ArtifactBudget::provision(&f.guard, 0, 0, 0, 0, (0, 0)).unwrap();
+            let mut store = ArtifactStore::provision(
+                &f.guard,
+                f.binding.clone(),
+                "identity",
+                vec![selected(b"a")],
+                b,
+            )
+            .unwrap();
+            let (artifact, _) = store.materialize(&f.guard, 0, b"a").unwrap();
+            let path = f.dir.path().join(artifact.relative_path());
+            match kind {
+                0 => {
+                    std::fs::hard_link(&path, path.with_extension("alias")).unwrap();
+                }
+                1 => {
+                    std::fs::rename(&path, path.with_extension("old")).unwrap();
+                    symlink("0.old", &path).unwrap();
+                }
+                2 => {
+                    std::fs::rename(&path, path.with_extension("old")).unwrap();
+                    std::fs::write(&path, b"a").unwrap();
+                }
+                _ => {
+                    let dir = path.parent().unwrap();
+                    std::fs::rename(dir, dir.with_extension("old")).unwrap();
+                    std::fs::create_dir(dir).unwrap();
+                    std::fs::write(&path, b"a").unwrap();
+                }
+            }
+            assert!(store.materialize(&f.guard, 0, b"a").is_err());
+        }
+    }
+}

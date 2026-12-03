@@ -5,6 +5,13 @@
 mod read;
 mod schema;
 
+pub(crate) use read::SelectedFile;
+
+/// Shared anchored traversal; callers must establish their own selection authority.
+pub(crate) fn read_selected(root: &str, path: &str, limit: usize) -> crate::Result<SelectedFile> {
+    read::selected(root, path, limit)
+}
+
 use crate::coordination::{codec, wire};
 use crate::{Result, error::require};
 use schema::*;

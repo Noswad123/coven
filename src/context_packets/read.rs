@@ -3,7 +3,7 @@
 use super::*;
 
 #[derive(Debug, PartialEq)]
-pub(super) struct SelectedFile {
+pub(crate) struct SelectedFile {
     pub bytes: Vec<u8>,
     pub root_identity: Value,
     pub file_identity: Value,
@@ -12,7 +12,7 @@ pub(super) struct SelectedFile {
 }
 
 #[cfg(unix)]
-pub(super) fn selected(root: &str, relative: &str, limit: usize) -> Result<SelectedFile> {
+pub(crate) fn selected(root: &str, relative: &str, limit: usize) -> Result<SelectedFile> {
     use std::ffi::CString;
     use std::fs::File;
     use std::io::Read;
@@ -90,6 +90,6 @@ pub(super) fn selected(root: &str, relative: &str, limit: usize) -> Result<Selec
 }
 
 #[cfg(not(unix))]
-pub(super) fn selected(_: &str, _: &str, _: usize) -> Result<SelectedFile> {
+pub(crate) fn selected(_: &str, _: &str, _: usize) -> Result<SelectedFile> {
     Err(crate::Error("context_packets_platform_unsupported"))
 }

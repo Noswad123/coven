@@ -97,6 +97,9 @@ Current contracts take precedence over historical migration summaries.
 - [Native profile and evidence capabilities](NATIVE_PROFILE_V1.md): selected
   executable/store-bound read verification, sealed proof construction and explicit
   controlled/native provenance; operator provisioning and qualification remain separate.
+- [Native selected sources](NATIVE_SOURCES_V1.md): host-selected complete role inputs,
+  anchored currentness checks and immutable generic raw artifacts; no native-provenance
+  promotion or restart-integrated storage authority.
 
 - [Workspace records](WORKSPACE_RECORDS.md): managed paths, persisted record shapes,
   configuration authority and editable labels versus stable identity.
