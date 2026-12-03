@@ -1,16 +1,18 @@
 # Native Profile And Evidence Capabilities
 
 ARC-0033 supplies private profile/evidence capabilities, the Linux selected native
-read adapter, and its parent-approved additive Djinn read-selection seam. Parent
-review and independent QA are pending; this document does not claim acceptance or
-native qualification. There is no dependency on ARC-0040. No operator profile,
+read adapter, and its parent-approved additive Djinn read-selection seam. Independent
+code review and focused QA cleared the bounded source component, accepted by the
+parent on 2026-12-03; this is not native qualification. There is no dependency on
+ARC-0040. No operator profile,
 operator-native execution or imported coordination state is provisioned here.
 
 The implementation follows sections 2 and 4 of `native-coordination-api-v1`, the
 pilot v1 DTOs, and the reviewed `djinn.worker-result-read.v1` contract. The Djinn
 source basis inspected for result-read and native ownership/transcript semantics
-is `73042ba54ebc44920fbd5350614855ffd94ca0de`, extended by the explicitly assigned
-read-selection implementation described below. Existing pilot/native-delivery
+is `73042ba54ebc44920fbd5350614855ffd94ca0de`, extended by the read-selection
+checkpoint `c7d8f61fcde0dc7dae7e47fa022d46d2a24e630b`. Coven's reviewed source
+checkpoint is `48d823eb3011100c1fe8ca68761aa6ded5206065`. Existing pilot/native-delivery
 wire schemas, hashes and fixture evidence classes are unchanged.
 
 ## Trust Boundary
