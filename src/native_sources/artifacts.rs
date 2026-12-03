@@ -18,15 +18,167 @@ use std::{
 /// failures restore their charge. No filesystem discovery or orphan adoption.
 #[derive(Clone)]
 pub(crate) struct ArtifactBudget(Rc<RefCell<BudgetState>>);
+/// Immutable accounting DATA, never a restart ownership attestation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BudgetInventory {
+    pub retained: usize,
+    pub reserved: usize,
+    pub temps: usize,
+    /// Actual plus reserved final frame entries.
+    pub frames: usize,
+    pub reserved_frames: usize,
+    pub selected: (usize, usize),
+}
+/// A charge is settled explicitly. Drop never releases uncertain ownership.
+pub(crate) struct BudgetReservation {
+    budget: ArtifactBudget,
+    bytes: usize,
+    frames: usize,
+    refundable: bool,
+}
+pub(crate) struct PublicationCharge {
+    reservation: BudgetReservation,
+    temp_bytes: usize,
+    temporary: bool,
+    settled: bool,
+}
 struct BudgetState {
     root: PathBuf,
     retained: usize,
     reserved: usize,
     temps: usize,
     frames: usize,
+    reserved_frames: usize,
+    claimed_bytes: usize,
+    claimed_frames: usize,
     selected: (usize, usize),
 }
 impl ArtifactBudget {
+    pub(crate) fn inventory(&self, guard: &WorkspaceGuard) -> Result<BudgetInventory> {
+        let b = self.0.borrow();
+        guard.validate_for(&b.root)?;
+        Ok(BudgetInventory {
+            retained: b.retained,
+            reserved: b.reserved,
+            temps: b.temps,
+            frames: b.frames,
+            reserved_frames: b.reserved_frames,
+            selected: b.selected,
+        })
+    }
+    /// Trusted complete inventory input only. This constructor does NOT prove
+    /// durability/ownership; the coordination inventory host must validate it.
+    pub(crate) fn provision_inventory(
+        guard: &WorkspaceGuard,
+        inventory: BudgetInventory,
+    ) -> Result<Self> {
+        require(
+            inventory.reserved_frames <= inventory.frames,
+            "native_sources_storage_limit",
+        )?;
+        let budget = Self::provision(
+            guard,
+            inventory.retained,
+            inventory.reserved,
+            inventory.temps,
+            inventory.frames,
+            inventory.selected,
+        )?;
+        budget.0.borrow_mut().reserved_frames = inventory.reserved_frames;
+        Ok(budget)
+    }
+    /// Lease existing headroom only after trusted durable-inventory validation.
+    /// Lease bookkeeping prevents two live tokens from claiming the same space;
+    /// dropping a token releases its lease, NEVER the underlying reservation.
+    pub(crate) fn claim_metadata(
+        &self,
+        guard: &WorkspaceGuard,
+        bytes: usize,
+        frames: usize,
+    ) -> Result<BudgetReservation> {
+        let mut b = self.0.borrow_mut();
+        guard.validate_for(&b.root)?;
+        require(
+            bytes <= b.reserved - b.claimed_bytes && frames <= b.reserved_frames - b.claimed_frames,
+            "native_sources_storage_limit",
+        )?;
+        b.claimed_bytes += bytes;
+        b.claimed_frames += frames;
+        Ok(BudgetReservation {
+            budget: self.clone(),
+            bytes,
+            frames,
+            refundable: false,
+        })
+    }
+    /// Long-lived operation/stop headroom. No automatic release on failure/drop.
+    pub(crate) fn reserve_metadata(
+        &self,
+        guard: &WorkspaceGuard,
+        bytes: usize,
+        frames: usize,
+    ) -> Result<BudgetReservation> {
+        let mut b = self.0.borrow_mut();
+        guard.validate_for(&b.root)?;
+        require(
+            b.retained
+                .checked_add(b.reserved)
+                .and_then(|n| n.checked_add(bytes))
+                .is_some_and(|n| n <= 64 * MIB)
+                && b.frames.checked_add(frames).is_some_and(|n| n <= 256),
+            "native_sources_storage_limit",
+        )?;
+        b.reserved += bytes;
+        b.frames += frames;
+        b.reserved_frames += frames;
+        b.claimed_bytes += bytes;
+        b.claimed_frames += frames;
+        Ok(BudgetReservation {
+            budget: self.clone(),
+            bytes,
+            frames,
+            refundable: true,
+        })
+    }
+    /// Charge BOTH encoded final bytes and worst-case temporary bytes before creation.
+    pub(crate) fn charge_publication(
+        &self,
+        guard: &WorkspaceGuard,
+        bytes: usize,
+        frame: bool,
+    ) -> Result<PublicationCharge> {
+        let mut b = self.0.borrow_mut();
+        guard.validate_for(&b.root)?;
+        require(
+            b.retained
+                .checked_add(b.reserved)
+                .and_then(|n| n.checked_add(bytes.checked_mul(2)?))
+                .is_some_and(|n| n <= 64 * MIB)
+                && b.frames
+                    .checked_add(usize::from(frame))
+                    .is_some_and(|n| n <= 256)
+                && b.temps < 16,
+            "native_sources_storage_limit",
+        )?;
+        b.reserved += bytes;
+        b.retained += bytes;
+        b.frames += usize::from(frame);
+        b.reserved_frames += usize::from(frame);
+        b.claimed_bytes += bytes;
+        b.claimed_frames += usize::from(frame);
+        b.temps += 1;
+        Ok(PublicationCharge {
+            reservation: BudgetReservation {
+                budget: self.clone(),
+                bytes,
+                frames: usize::from(frame),
+                refundable: true,
+            },
+            temp_bytes: bytes,
+            temporary: true,
+            settled: false,
+        })
+    }
     /// Counts come from the trusted parent's complete owned inventory/reservations,
     /// never directory discovery or a worker's reported usage. Share this handle
     /// with all K writers; do not provision independent budgets for one authority.
@@ -55,6 +207,9 @@ impl ArtifactBudget {
             reserved,
             temps,
             frames,
+            reserved_frames: 0,
+            claimed_bytes: 0,
+            claimed_frames: 0,
             selected,
         }))))
     }
@@ -85,6 +240,118 @@ impl ArtifactBudget {
         let mut b = self.0.borrow_mut();
         b.reserved -= bytes;
         b.retained += bytes;
+    }
+}
+impl BudgetReservation {
+    /// The predecessor is now durable: even a definite pre-creation denial of
+    /// its successor must preserve this already-retained completion reservation.
+    pub(crate) fn preserve(&mut self, guard: &WorkspaceGuard) -> Result<()> {
+        guard.validate_for(&self.budget.0.borrow().root)?;
+        self.refundable = false;
+        Ok(())
+    }
+    /// Settlement after explicit exact-byte durability confirmation by the owner.
+    /// No temporary/final entry is created and the existing frame charge is kept.
+    pub(crate) fn confirmed_existing(mut self, guard: &WorkspaceGuard) -> Result<()> {
+        let mut b = self.budget.0.borrow_mut();
+        guard.validate_for(&b.root)?;
+        b.reserved -= self.bytes;
+        b.retained += self.bytes;
+        b.reserved_frames -= self.frames;
+        b.claimed_bytes -= self.bytes;
+        b.claimed_frames -= self.frames;
+        self.bytes = 0;
+        self.frames = 0;
+        Ok(())
+    }
+    /// Transfer already-reserved result/metadata space, rather than double charge it.
+    pub(crate) fn publication(
+        &mut self,
+        guard: &WorkspaceGuard,
+        bytes: usize,
+        frame: bool,
+    ) -> Result<PublicationCharge> {
+        let mut b = self.budget.0.borrow_mut();
+        guard.validate_for(&b.root)?;
+        let frames = usize::from(frame);
+        require(
+            bytes <= self.bytes
+                && frames <= self.frames
+                && b.temps < 16
+                && b.retained
+                    .checked_add(b.reserved)
+                    .and_then(|n| n.checked_add(bytes))
+                    .is_some_and(|n| n <= 64 * MIB),
+            "native_sources_storage_limit",
+        )?;
+        b.retained += bytes;
+        b.temps += 1;
+        self.bytes -= bytes;
+        self.frames -= frames;
+        Ok(PublicationCharge {
+            reservation: Self {
+                budget: self.budget.clone(),
+                bytes,
+                frames,
+                refundable: self.refundable,
+            },
+            temp_bytes: bytes,
+            temporary: true,
+            settled: false,
+        })
+    }
+    /// Valid only when no entry creation was attempted, e.g. a denied transaction.
+    pub(crate) fn rollback_uncreated(mut self, guard: &WorkspaceGuard) -> Result<()> {
+        let mut b = self.budget.0.borrow_mut();
+        guard.validate_for(&b.root)?;
+        if self.refundable {
+            b.reserved -= self.bytes;
+            b.frames -= self.frames;
+            b.reserved_frames -= self.frames;
+        }
+        b.claimed_bytes -= self.bytes;
+        b.claimed_frames -= self.frames;
+        self.bytes = 0;
+        self.frames = 0;
+        Ok(())
+    }
+}
+impl Drop for BudgetReservation {
+    fn drop(&mut self) {
+        let mut b = self.budget.0.borrow_mut();
+        b.claimed_bytes -= self.bytes;
+        b.claimed_frames -= self.frames;
+    }
+}
+impl PublicationCharge {
+    pub(crate) fn rollback_uncreated(mut self, guard: &WorkspaceGuard) -> Result<()> {
+        self.cleaned(guard)?;
+        self.reservation.rollback_uncreated(guard)
+    }
+    pub(crate) fn cleaned(&mut self, guard: &WorkspaceGuard) -> Result<()> {
+        let mut b = self.reservation.budget.0.borrow_mut();
+        guard.validate_for(&b.root)?;
+        if self.temporary {
+            b.retained -= self.temp_bytes;
+            b.temps -= 1;
+            self.temporary = false;
+        }
+        Ok(())
+    }
+    pub(crate) fn committed(&mut self, guard: &WorkspaceGuard) -> Result<()> {
+        let mut b = self.reservation.budget.0.borrow_mut();
+        guard.validate_for(&b.root)?;
+        if !self.settled {
+            b.reserved -= self.reservation.bytes;
+            b.retained += self.reservation.bytes;
+            b.reserved_frames -= self.reservation.frames;
+            b.claimed_bytes -= self.reservation.bytes;
+            b.claimed_frames -= self.reservation.frames;
+            self.reservation.bytes = 0;
+            self.reservation.frames = 0;
+            self.settled = true;
+        }
+        Ok(())
     }
 }
 pub(crate) struct SelectedRaw {
@@ -362,6 +629,69 @@ mod tests {
     fn usage(b: &ArtifactBudget) -> (usize, usize, usize) {
         let b = b.0.borrow();
         (b.retained, b.reserved, b.temps)
+    }
+    #[test]
+    fn metadata_headroom_transfer_and_uncreated_denial_at_fifteen_temps() {
+        let f = WorkspaceFixture::new();
+        let b = ArtifactBudget::provision(&f.guard, 17, 19, 15, 7, (0, 0)).unwrap();
+        let before = b.inventory(&f.guard).unwrap();
+        let mut reservation = b.reserve_metadata(&f.guard, 2 * MIB, 8).unwrap();
+        let held = b.inventory(&f.guard).unwrap();
+        let charge = reservation.publication(&f.guard, 123, true).unwrap();
+        assert!(reservation.publication(&f.guard, 123, true).is_err());
+        charge.rollback_uncreated(&f.guard).unwrap();
+        // Definite no-creation returns exactly the child charge, not the rest.
+        let now = b.inventory(&f.guard).unwrap();
+        assert_eq!(now.reserved, held.reserved - 123);
+        assert_eq!(now.temps, 15);
+        reservation.rollback_uncreated(&f.guard).unwrap();
+        assert_eq!(b.inventory(&f.guard).unwrap(), before);
+        let mut result = b.reserve_metadata(&f.guard, MIB, 0).unwrap();
+        let mut publication = result.publication(&f.guard, 456, false).unwrap();
+        publication.cleaned(&f.guard).unwrap();
+        publication.cleaned(&f.guard).unwrap();
+        publication.committed(&f.guard).unwrap();
+        publication.committed(&f.guard).unwrap();
+        let a = b.inventory(&f.guard).unwrap();
+        assert_eq!(a.retained, before.retained + 456);
+        assert_eq!(a.reserved, before.reserved + MIB - 456);
+        assert_eq!(
+            a.retained + a.reserved,
+            before.retained + before.reserved + MIB
+        );
+        assert_eq!(a.temps, 15); // no second 1 MiB charge for the result transfer
+    }
+    #[test]
+    fn inventory_leases_hold_on_drop_and_reject_foreign_guard_and_overflow_without_poison() {
+        let f = WorkspaceFixture::new();
+        let foreign = WorkspaceFixture::new();
+        let b = ArtifactBudget::provision(&f.guard, 0, 0, 0, 0, (0, 0)).unwrap();
+        drop(b.reserve_metadata(&f.guard, 8 * MIB, 16).unwrap());
+        let before = b.inventory(&f.guard).unwrap();
+        assert!(
+            b.reserve_metadata(&f.guard, usize::MAX, usize::MAX)
+                .is_err()
+        );
+        assert!(b.charge_publication(&f.guard, usize::MAX, true).is_err());
+        assert!(b.inventory(&foreign.guard).is_err());
+        assert_eq!(b.inventory(&f.guard).unwrap(), before);
+        let mut token = b.claim_metadata(&f.guard, 8 * MIB, 16).unwrap();
+        assert!(b.claim_metadata(&f.guard, 1, 1).is_err());
+        let charge = token.publication(&f.guard, 17, true).unwrap();
+        charge.rollback_uncreated(&f.guard).unwrap();
+        drop(token);
+        assert_eq!(b.inventory(&f.guard).unwrap(), before);
+        let mut token = b.claim_metadata(&f.guard, 8 * MIB, 16).unwrap();
+        let charge = token.publication(&f.guard, 17, true).unwrap();
+        drop(charge);
+        drop(token);
+        let after = b.inventory(&f.guard).unwrap();
+        assert_eq!(after.reserved, before.reserved);
+        assert_eq!(after.frames, before.frames);
+        assert_eq!(after.retained, 17);
+        assert_eq!(after.temps, 1);
+        let reopened = ArtifactBudget::provision_inventory(&f.guard, after).unwrap();
+        assert_eq!(reopened.inventory(&f.guard).unwrap(), after);
     }
     struct Uncertain;
     impl EvidenceIo for Uncertain {

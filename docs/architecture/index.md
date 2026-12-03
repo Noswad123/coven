@@ -90,6 +90,9 @@ Current contracts take precedence over historical migration summaries.
 
 - [Coordination v1](COORDINATION_V1.md): separate fixture-backed run/assignment
   records, controlled local decisions and read-only progress; no native dispatch.
+- [Native slot coordination](NATIVE_COORDINATION_V1.md): private metadata authority,
+  causal stage/confirm history, pending finalization and shared reservations; native
+  import, semantic review and execution remain separate integrations.
 - [Context packets v1](CONTEXT_PACKETS_V1.md): bounded role-specific selected-source
   library API with injected controller authority; structural readiness is not a grant.
 - [Local handoff reporting v1](HANDOFF_REPORTING_V1.md): immutable claims, derived

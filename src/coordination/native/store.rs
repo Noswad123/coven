@@ -1,0 +1,927 @@
+use super::{
+    reducer::{self, State},
+    trust::*,
+    types::*,
+    *,
+};
+use crate::{
+    native_sources::artifacts::{BudgetReservation, PublicationCharge},
+    storage::{self, Delivery, EvidenceIo, WorkspaceGuard},
+};
+use std::{
+    cell::Cell,
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+const DIRECTORY: &str = "state/coordination-native-v1";
+const WAIT: Duration = Duration::from_secs(3);
+pub(super) struct Entry {
+    pub stage: Frame,
+    pub stage_bytes: Vec<u8>,
+    pub stage_ref: ExactRef,
+    pub confirmed: bool,
+}
+pub(super) struct History {
+    pub state: State,
+    pub entries: BTreeMap<String, Entry>,
+    pub tip: Option<ExactRef>,
+    pub frames: usize,
+    pub bytes: usize,
+    pub time: u64,
+    pub pending: Option<String>,
+    pub temps: usize,
+    pub temp_bytes: usize,
+    pub holds_bytes: usize,
+    pub holds_frames: usize,
+    pub stop_bytes: usize,
+    pub stop_frames: usize,
+}
+fn path(revision: u64) -> PathBuf {
+    Path::new(DIRECTORY).join(format!("{revision:06}.json"))
+}
+fn journal_bytes(root: &Path, revision: u64) -> crate::Result<Vec<u8>> {
+    // Journal publication itself uses hard links. A crash/failed cleanup may
+    // leave the inert publication temp linked to the final frame. This is NOT a
+    // selected-source read or native ownership proof; validate the entire causal
+    // history and require the complete trusted inventory before mutation.
+    let selected = crate::read_fs::managed(root, &path(revision), false)?;
+    crate::read_fs::read_regular(&selected, LIMIT)
+}
+fn corrupt<T>(r: crate::Result<T>) -> NativeResult<T> {
+    r.map_err(|_| Error::new(Reason::AuthorityCorrupt))
+}
+fn storage_error<T>(r: crate::Result<T>) -> NativeResult<T> {
+    r.map_err(|_| Error::new(Reason::StorageUncertain))
+}
+fn hash<T: serde::Serialize>(domain: Domain, v: &T) -> NativeResult<ExactRef> {
+    corrupt(reference(domain, v))
+}
+fn encoded<T: serde::Serialize>(v: &T) -> NativeResult<Vec<u8>> {
+    corrupt(encode(v))
+}
+fn publication(delivery: Delivery) -> Durability {
+    if delivery == Delivery::Committed {
+        Durability::Committed
+    } else {
+        Durability::DurabilityUncertain
+    }
+}
+fn decision(
+    r: &Request,
+    record: &StoredRecord,
+    revision: u64,
+    reason: Option<Reason>,
+) -> NativeResult<Receipt> {
+    Ok(Receipt {
+        contract: CONTRACT.into(),
+        authority_id: r.authority_id.clone(),
+        request_id: r.request_id.clone(),
+        request_sha256: hash(Domain::Request, r)?.sha256,
+        revision,
+        outcome: if reason.is_some() {
+            Outcome::Rejected
+        } else {
+            Outcome::Recorded
+        },
+        reason,
+        record_ref: if reason.is_none() {
+            Some(hash(Domain::Record, record)?)
+        } else {
+            None
+        },
+    })
+}
+pub(super) fn load(caller: &TrustedCoordinationCaller) -> NativeResult<History> {
+    let mut h = History {
+        state: State::default(),
+        entries: BTreeMap::new(),
+        tip: None,
+        frames: 0,
+        bytes: 0,
+        time: 0,
+        pending: None,
+        temps: 0,
+        temp_bytes: 0,
+        holds_bytes: 8 * MIB,
+        holds_frames: 16,
+        stop_bytes: 8 * MIB,
+        stop_frames: 16,
+    };
+    let directory = corrupt(crate::read_fs::managed(
+        &caller.root,
+        Path::new(DIRECTORY),
+        true,
+    ))?;
+    let iter = match std::fs::read_dir(directory) {
+        Ok(i) => i,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(h),
+        Err(_) => return Err(Error::new(Reason::AuthorityCorrupt)),
+    };
+    let mut names = Vec::new();
+    for (i, e) in iter.enumerate() {
+        if i >= 256 + 16 + 4 {
+            return Err(Error::new(Reason::StorageLimit));
+        }
+        let e = e.map_err(|_| Error::new(Reason::AuthorityCorrupt))?;
+        let name = e
+            .file_name()
+            .into_string()
+            .map_err(|_| Error::new(Reason::AuthorityCorrupt))?;
+        if name.starts_with(".handoff-") && name.ends_with(".tmp") {
+            // Conservative occupancy only, never ownership, evidence or adoption.
+            let m = e
+                .path()
+                .symlink_metadata()
+                .map_err(|_| Error::new(Reason::AuthorityCorrupt))?;
+            if !m.is_file() || m.file_type().is_symlink() || m.len() > LIMIT as u64 || h.temps >= 16
+            {
+                return Err(Error::new(Reason::AuthorityCorrupt));
+            }
+            h.temps += 1;
+            h.temp_bytes += m.len() as usize;
+        } else if name.starts_with("raw-") {
+            // ARC-0035 does not adopt these directories. Only the selected trusted
+            // durable inventory can establish their accounting; do not inspect bodies.
+            if !e
+                .file_type()
+                .map_err(|_| Error::new(Reason::AuthorityCorrupt))?
+                .is_dir()
+            {
+                return Err(Error::new(Reason::AuthorityCorrupt));
+            }
+        } else {
+            names.push(name)
+        }
+    }
+    names.sort();
+    if names.len() > 256 {
+        return Err(Error::new(Reason::StorageLimit));
+    }
+    for (i, name) in names.iter().enumerate() {
+        let revision = (i + 1) as u64;
+        if path(revision).file_name().and_then(|n| n.to_str()) != Some(name) {
+            return Err(Error::new(Reason::AuthorityCorrupt));
+        }
+        let raw = corrupt(journal_bytes(&caller.root, revision))?;
+        let f: Frame = corrupt(decode(&raw))?;
+        if encoded(&f)? != raw
+            || f.contract != CONTRACT
+            || f.authority_id != caller.authority
+            || f.revision != revision
+            || f.previous_ref != h.tip
+            || f.at_unix_ms > SAFE
+            || f.at_unix_ms < h.time
+        {
+            return Err(Error::new(Reason::AuthorityCorrupt));
+        }
+        let frame_ref = hash(Domain::Frame, &f)?;
+        match f.phase {
+            Phase::Stage => {
+                if h.pending.is_some() || f.stage_ref.is_some() {
+                    return Err(Error::new(Reason::AuthorityCorrupt));
+                }
+                let r = f
+                    .request
+                    .as_ref()
+                    .ok_or_else(|| Error::new(Reason::AuthorityCorrupt))?;
+                let record = f
+                    .record
+                    .as_ref()
+                    .ok_or_else(|| Error::new(Reason::AuthorityCorrupt))?;
+                let receipt = f
+                    .receipt
+                    .as_ref()
+                    .ok_or_else(|| Error::new(Reason::AuthorityCorrupt))?;
+                corrupt(r.validate())?;
+                if r.authority_id != caller.authority
+                    || r.expected_revision != i as u64
+                    || r.at_unix_ms != f.at_unix_ms
+                    || hash(Domain::Request, r)? != f.request_ref
+                    || h.entries.contains_key(&r.request_id)
+                    || record.kind != r.operation()
+                    || record.payload != corrupt(r.payload())?
+                    || record.source_checks.len() > 1
+                {
+                    return Err(Error::new(Reason::AuthorityCorrupt));
+                }
+                for c in &record.source_checks {
+                    corrupt(c.validate())?;
+                }
+                if decision(r, record, revision, receipt.reason)? != *receipt {
+                    return Err(Error::new(Reason::AuthorityCorrupt));
+                }
+                let mut next = h.state.clone();
+                let result = next.reduce(r, &record.source_checks, caller);
+                if receipt.outcome == Outcome::Recorded && result.is_err() {
+                    return Err(Error::new(Reason::AuthorityCorrupt));
+                }
+                if receipt.outcome == Outcome::Rejected && receipt.reason.is_none() {
+                    return Err(Error::new(Reason::AuthorityCorrupt));
+                }
+                h.pending = Some(r.request_id.clone());
+                if matches!(r.control, Control::MarkUnknown(_)) {
+                    let pending = Entry {
+                        stage: f.clone(),
+                        stage_bytes: raw.clone(),
+                        stage_ref: frame_ref.clone(),
+                        confirmed: false,
+                    };
+                    let cost = raw.len() + encoded(&confirmation(&pending))?.len();
+                    h.holds_bytes = h
+                        .holds_bytes
+                        .checked_sub(cost)
+                        .ok_or_else(|| Error::new(Reason::AuthorityCorrupt))?;
+                    h.holds_frames = h
+                        .holds_frames
+                        .checked_sub(2)
+                        .ok_or_else(|| Error::new(Reason::AuthorityCorrupt))?;
+                    h.stop_bytes = h
+                        .stop_bytes
+                        .checked_sub(cost)
+                        .ok_or_else(|| Error::new(Reason::AuthorityCorrupt))?;
+                    h.stop_frames = h
+                        .stop_frames
+                        .checked_sub(2)
+                        .ok_or_else(|| Error::new(Reason::AuthorityCorrupt))?;
+                }
+                // A prepared operation's reservation survives stage uncertainty.
+                if receipt.outcome == Outcome::Recorded
+                    && let Control::PrepareEffect(p) = corrupt(r.control())?
+                {
+                    h.holds_bytes +=
+                        2 * MIB + usize::from(p.operation == PilotOperation::Admit) * MIB;
+                    h.holds_frames += 8;
+                }
+                h.entries.insert(
+                    r.request_id.clone(),
+                    Entry {
+                        stage: f.clone(),
+                        stage_bytes: raw.clone(),
+                        stage_ref: frame_ref.clone(),
+                        confirmed: false,
+                    },
+                );
+            }
+            Phase::Confirm => {
+                if f.request.is_some() || f.record.is_some() || f.receipt.is_some() {
+                    return Err(Error::new(Reason::AuthorityCorrupt));
+                }
+                let key = h
+                    .pending
+                    .take()
+                    .ok_or_else(|| Error::new(Reason::AuthorityCorrupt))?;
+                let e = h.entries.get_mut(&key).unwrap();
+                if f.stage_ref.as_ref() != Some(&e.stage_ref)
+                    || f.request_ref != e.stage.request_ref
+                    || f.at_unix_ms != e.stage.at_unix_ms
+                    || e.stage.revision + 1 != revision
+                {
+                    return Err(Error::new(Reason::AuthorityCorrupt));
+                }
+                if e.stage.receipt.as_ref().unwrap().outcome == Outcome::Recorded {
+                    h.state
+                        .reduce(
+                            e.stage.request.as_ref().unwrap(),
+                            &e.stage.record.as_ref().unwrap().source_checks,
+                            caller,
+                        )
+                        .map_err(|_| Error::new(Reason::AuthorityCorrupt))?;
+                }
+                e.confirmed = true;
+            }
+        }
+        h.frames += 1;
+        h.bytes += raw.len();
+        h.tip = Some(frame_ref);
+        h.time = f.at_unix_ms;
+        if h.bytes > 64 * MIB {
+            return Err(Error::new(Reason::StorageLimit));
+        }
+    }
+    Ok(h)
+}
+fn inventory(
+    caller: &TrustedCoordinationCaller,
+    guard: &WorkspaceGuard,
+    h: &History,
+) -> NativeResult<Vec<u64>> {
+    let a = storage_error(caller.budget.inventory(guard))?;
+    let pending_confirm = if let Some(key) = &h.pending {
+        encoded(&confirmation(h.entries.get(key).unwrap()))?.len()
+    } else {
+        0
+    };
+    let required = InventoryRequirement {
+        root: &caller.root,
+        workspace: &caller.workspace,
+        root_identity: &caller.root_identity,
+        authority_id: &caller.authority,
+        history_tip: h.tip.as_ref(),
+        journal_bytes: h.bytes,
+        journal_frames: h.frames,
+        reserved_bytes_floor: h.holds_bytes + pending_confirm,
+        reserved_frames_floor: h.holds_frames + usize::from(h.pending.is_some()),
+        inert_temp_bytes: h.temp_bytes,
+        inert_temps: h.temps,
+    };
+    // Uncertain final bytes can be represented as reservations, not necessarily
+    // retained. Never insist that replay silently settles them to actual usage.
+    if a.retained
+        .checked_add(a.reserved)
+        .is_none_or(|n| n < h.bytes + h.temp_bytes + required.reserved_bytes_floor)
+        || a.frames < h.frames + required.reserved_frames_floor
+        || a.reserved_frames < required.reserved_frames_floor
+        || a.temps < h.temps
+    {
+        return Err(Error::new(Reason::StorageUncertain));
+    }
+    let unsettled = caller
+        .inventory
+        .validate(&required, a)
+        .map_err(|_| Error::new(Reason::StorageUncertain))?;
+    if !unsettled.windows(2).all(|w| w[0] < w[1])
+        || unsettled.iter().any(|r| *r == 0 || *r > h.frames as u64)
+    {
+        return Err(Error::new(Reason::StorageUncertain));
+    }
+    Ok(unsettled)
+}
+pub(super) fn confirmation(e: &Entry) -> Frame {
+    Frame {
+        contract: CONTRACT.into(),
+        authority_id: e.stage.authority_id.clone(),
+        revision: e.stage.revision + 1,
+        previous_ref: Some(e.stage_ref.clone()),
+        phase: Phase::Confirm,
+        request_ref: e.stage.request_ref.clone(),
+        request: None,
+        record: None,
+        receipt: None,
+        stage_ref: Some(e.stage_ref.clone()),
+        at_unix_ms: e.stage.at_unix_ms,
+    }
+}
+
+/// Selected metadata authority. No method imports native facts or starts work.
+pub struct NativeCoordination {
+    caller: TrustedCoordinationCaller,
+    // Charges stay alive across retry, never refunded by Drop. A restart instead
+    // requires a host-validated durable inventory; it does not adopt these tokens.
+    pending_charges: BTreeMap<u64, PublicationCharge>,
+    blocked: bool,
+}
+impl NativeCoordination {
+    #[cfg(test)]
+    pub(super) fn into_caller(self) -> TrustedCoordinationCaller {
+        self.caller
+    }
+    #[cfg(test)]
+    // Live-owner lease handoff only. Durable restart tests drop this entire
+    // caller and provision a fresh one from independent persisted owner records.
+    pub(super) fn reset_live_handle(
+        self,
+        budget: crate::native_sources::artifacts::ArtifactBudget,
+    ) -> Self {
+        let mut caller = self.caller;
+        caller.budget = budget;
+        Self::provision(caller)
+    }
+    pub(crate) fn provision(caller: TrustedCoordinationCaller) -> Self {
+        Self {
+            caller,
+            pending_charges: BTreeMap::new(),
+            blocked: false,
+        }
+    }
+    pub fn apply(&mut self, raw: &[u8]) -> NativeResult<MutationReport> {
+        self.apply_with(raw, &storage::SystemEvidenceIo)
+    }
+    pub(super) fn apply_with(
+        &mut self,
+        raw: &[u8],
+        io: &impl EvidenceIo,
+    ) -> NativeResult<MutationReport> {
+        let r = Request::decode(raw).map_err(|_| Error::new(Reason::SchemaInvalid))?;
+        if r.authority_id != self.caller.authority {
+            return Err(Error::new(Reason::Unauthorized));
+        }
+        let control = r.control().map_err(|_| Error::new(Reason::SchemaInvalid))?;
+        self.caller
+            .host
+            .authorize_control(&r, &control)
+            .map_err(|_| Error::new(Reason::Unauthorized))?;
+        // First keyed lookup must precede ALL readiness, CAS and clock checks.
+        let guard = storage_error(WorkspaceGuard::existing(&self.caller.root, WAIT))?;
+        storage_error(self.caller.binding(&guard))?;
+        let h = load(&self.caller)?;
+        if let Some(e) = h.entries.get(&r.request_id) {
+            return self.replay(&guard, &h, e, &r, io);
+        }
+        if self.blocked || !self.pending_charges.is_empty() {
+            return Err(Error::new(Reason::StorageUncertain));
+        }
+        if h.pending.is_some() {
+            return Err(Error::new(Reason::StorageUncertain));
+        }
+        if r.expected_revision != h.frames as u64 {
+            return Err(Error::new(Reason::RevisionConflict));
+        }
+        if r.at_unix_ms < h.time {
+            return Err(Error::new(Reason::ClockRegression));
+        }
+        // Precompute overflow/closed state before asking the host for target data.
+        if let Control::FinalizeSlot(p) = &control {
+            h.state.target(p).map_err(Error::new)?;
+        }
+        let profile_ref = match &control {
+            Control::DeclareSlot(p) => Some(p.profile_ref.clone()),
+            Control::FinalizeSlot(p) => Some(
+                h.state
+                    .slot(&p.caller)
+                    .map_err(Error::new)?
+                    .declaration
+                    .profile_ref
+                    .clone(),
+            ),
+            Control::PrepareEffect(p) => Some(
+                h.state
+                    .slot(&p.caller)
+                    .map_err(Error::new)?
+                    .declaration
+                    .profile_ref
+                    .clone(),
+            ),
+            _ => None,
+        };
+        drop(guard);
+        // This may invoke selected native read I/O. NO workspace guard is held.
+        let mut validated_profile = None;
+        let profile_error = profile_ref.as_ref().and_then(|rf| {
+            self.caller
+                .host
+                .profile(rf)
+                .and_then(|p| {
+                    validated_profile = Some(p);
+                    require(
+                        p.profile_ref() == &serde_json::json!(rf)
+                            && p.store_binding().authority_id == self.caller.authority
+                            && p.store_binding().workspace_binding == self.caller.workspace,
+                        "profile_unqualified",
+                    )?;
+                    p.validate_selected()
+                })
+                .err()
+                .map(|_| Reason::ProfileUnqualified)
+        });
+        let guard = storage_error(WorkspaceGuard::existing(&self.caller.root, WAIT))?;
+        storage_error(self.caller.binding(&guard))?;
+        let h = load(&self.caller)?;
+        if let Some(e) = h.entries.get(&r.request_id) {
+            return self.replay(&guard, &h, e, &r, io);
+        }
+        if h.pending.is_some() {
+            return Err(Error::new(Reason::StorageUncertain));
+        }
+        if r.expected_revision != h.frames as u64 {
+            return Err(Error::new(Reason::RevisionConflict));
+        }
+        if r.at_unix_ms < h.time {
+            return Err(Error::new(Reason::ClockRegression));
+        }
+        // Compare the actual immutable capability selected outside the guard,
+        // not just its serializable profile DTO. A host selection change loses
+        // this preflight; no native revalidation is performed under the guard.
+        let selection_error = match (validated_profile, profile_ref.as_ref()) {
+            (Some(validated), Some(rf))
+                if self
+                    .caller
+                    .host
+                    .profile(rf)
+                    .is_ok_and(|selected| std::ptr::eq(validated, selected)) =>
+            {
+                None
+            }
+            (None, None) => None,
+            _ => Some(Reason::ProfileUnqualified),
+        };
+        if profile_error.is_none() && selection_error.is_some() {
+            return Err(Error::new(Reason::ProfileUnqualified));
+        }
+        if !inventory(&self.caller, &guard, &h)?.is_empty() {
+            return Err(Error::new(Reason::StorageUncertain));
+        }
+        if h.frames == 0 && !matches!(control, Control::BindBatch(_)) {
+            return Err(Error::new(Reason::AuthorityUnknown));
+        }
+        let (checks, external_error) = if let Some(reason) = profile_error {
+            (vec![], Some(reason))
+        } else {
+            match reducer::selected_checks(&h.state, &r, &self.caller, validated_profile) {
+                Ok(c) => (c, None),
+                Err(e) => (vec![], Some(e)),
+            }
+        };
+        let record = StoredRecord {
+            kind: r.operation().into(),
+            payload: corrupt(r.payload())?,
+            source_checks: checks,
+        };
+        let mut next = h.state.clone();
+        let reason =
+            external_error.or_else(|| next.reduce(&r, &record.source_checks, &self.caller).err());
+        // Source and inventory callbacks may change host selection. Never borrow
+        // their replacement registry, and check selection again AFTER them all.
+        if profile_error.is_none()
+            && let (Some(validated), Some(rf)) = (validated_profile, profile_ref.as_ref())
+            && !self
+                .caller
+                .host
+                .profile(rf)
+                .is_ok_and(|selected| std::ptr::eq(validated, selected))
+        {
+            return Err(Error::new(Reason::ProfileUnqualified));
+        }
+        let receipt = decision(&r, &record, h.frames as u64 + 1, reason)?;
+        let at_unix_ms = r.at_unix_ms;
+        let stage = Frame {
+            contract: CONTRACT.into(),
+            authority_id: self.caller.authority.clone(),
+            revision: h.frames as u64 + 1,
+            previous_ref: h.tip.clone(),
+            phase: Phase::Stage,
+            request_ref: hash(Domain::Request, &r)?,
+            request: Some(r),
+            record: Some(record),
+            receipt: Some(receipt.clone()),
+            stage_ref: None,
+            at_unix_ms,
+        };
+        let stage_bytes = encoded(&stage)?;
+        let e = Entry {
+            stage_ref: hash(Domain::Frame, &stage)?,
+            stage,
+            stage_bytes,
+            confirmed: false,
+        };
+        let confirm = confirmation(&e);
+        let confirm_bytes = encoded(&confirm)?;
+        if e.stage_bytes.len() > LIMIT || confirm_bytes.len() > LIMIT {
+            return Err(Error::new(Reason::StorageLimit));
+        }
+        let mut holds: Vec<BudgetReservation> = Vec::new();
+        // Reserve complete metadata pair before any entry creation. These bytes
+        // transfer to actual usage; they are NOT extra operation headroom.
+        let pair_bytes = e.stage_bytes.len() + confirm_bytes.len();
+        let pair = if matches!(control, Control::MarkUnknown(_)) {
+            if h.stop_frames < 2 || h.stop_bytes < pair_bytes {
+                return Err(Error::new(Reason::StorageLimit));
+            }
+            self.caller.budget.claim_metadata(&guard, pair_bytes, 2)
+        } else {
+            self.caller.budget.reserve_metadata(&guard, pair_bytes, 2)
+        }
+        .map_err(|_| Error::new(Reason::StorageLimit))?;
+        holds.push(pair);
+        if receipt.outcome == Outcome::Recorded
+            && let Control::PrepareEffect(p) = &control
+        {
+            match self.caller.budget.reserve_metadata(
+                &guard,
+                2 * MIB + usize::from(p.operation == PilotOperation::Admit) * MIB,
+                8,
+            ) {
+                Ok(hold) => holds.push(hold),
+                Err(_) => {
+                    for hold in holds {
+                        storage_error(hold.rollback_uncreated(&guard))?;
+                    }
+                    return Err(Error::new(Reason::StorageLimit));
+                }
+            }
+        }
+        let stage_charge = match holds[0].publication(&guard, e.stage_bytes.len(), true) {
+            Ok(c) => c,
+            Err(_) => {
+                for hold in holds {
+                    storage_error(hold.rollback_uncreated(&guard))?;
+                }
+                return Err(Error::new(Reason::StorageLimit));
+            }
+        };
+        if let Err(error) = storage::prepare_directory_with(&guard, Path::new(DIRECTORY), io) {
+            storage_error(stage_charge.rollback_uncreated(&guard))?;
+            for hold in holds {
+                storage_error(hold.rollback_uncreated(&guard))?;
+            }
+            return Err(Error::new(
+                if error.code() == "native_sources_storage_limit" {
+                    Reason::StorageLimit
+                } else {
+                    Reason::StorageUncertain
+                },
+            ));
+        }
+        let (delivery, created) =
+            self.publish(&guard, &e.stage, &e.stage_bytes, stage_charge, io)?;
+        if !created {
+            for hold in holds {
+                storage_error(hold.rollback_uncreated(&guard))?;
+            }
+            return Err(Error::new(Reason::StorageUncertain));
+        }
+        // Only a known durable exact stage may causally publish its confirm.
+        if delivery != Delivery::Committed {
+            return Ok(MutationReport {
+                receipt,
+                durability: Durability::DurabilityUncertain,
+                current_revision: e.stage.revision,
+            });
+        }
+        storage_error(holds[0].preserve(&guard))?;
+        let charge = holds[0]
+            .publication(&guard, confirm_bytes.len(), true)
+            .map_err(|_| Error::new(Reason::StorageLimit))?;
+        let (d, created) = self.publish(&guard, &confirm, &confirm_bytes, charge, io)?;
+        Ok(MutationReport {
+            receipt,
+            durability: publication(d),
+            current_revision: if created {
+                confirm.revision
+            } else {
+                e.stage.revision
+            },
+        })
+    }
+    fn publish(
+        &mut self,
+        guard: &WorkspaceGuard,
+        frame: &Frame,
+        bytes: &[u8],
+        mut charge: PublicationCharge,
+        io: &impl EvidenceIo,
+    ) -> NativeResult<(Delivery, bool)> {
+        let tracked = TrackedIo {
+            inner: io,
+            created: Cell::new(false),
+            cleaned: Cell::new(false),
+        };
+        let result = storage::publish_new_with(guard, &path(frame.revision), bytes, &tracked);
+        if !tracked.created.get() {
+            storage_error(charge.rollback_uncreated(guard))?;
+            return Ok((Delivery::DurabilityUncertain, false));
+        }
+        if tracked.cleaned.get() {
+            storage_error(charge.cleaned(guard))?;
+        }
+        match result {
+            Ok(d) => {
+                // Exact selected bytes must be visible even after link publication.
+                let seen = corrupt(journal_bytes(&self.caller.root, frame.revision))?;
+                if seen != bytes {
+                    self.blocked = true;
+                    return Err(Error::new(Reason::AuthorityCorrupt));
+                }
+                if d == Delivery::Committed {
+                    storage_error(charge.committed(guard))?;
+                } else {
+                    self.pending_charges.insert(frame.revision, charge);
+                }
+                Ok((d, true))
+            }
+            Err(_) => {
+                self.pending_charges.insert(frame.revision, charge);
+                self.blocked = true;
+                Err(Error::new(Reason::StorageUncertain))
+            }
+        }
+    }
+    fn replay(
+        &mut self,
+        guard: &WorkspaceGuard,
+        h: &History,
+        e: &Entry,
+        r: &Request,
+        io: &impl EvidenceIo,
+    ) -> NativeResult<MutationReport> {
+        let receipt = e.stage.receipt.as_ref().unwrap().clone();
+        if e.stage.request.as_ref() != Some(r) {
+            let mut error = Error::new(Reason::KeyConflict);
+            error.prior_receipt_ref = Some(hash(Domain::Receipt, &receipt)?);
+            return Err(error);
+        }
+        if e.confirmed {
+            // Missing accounting cannot prevent historical exact-byte sync, but
+            // cannot authorize any reservation transfer or successor either.
+            let unsettled = inventory(&self.caller, guard, h).ok();
+            // Original frozen decision is returned before all CAS/time/readiness
+            // checks. No unrelated prefix synchronization or repair is performed.
+            let stage = storage_error(storage::confirm_existing_with(
+                guard,
+                &path(e.stage.revision),
+                &e.stage_bytes,
+                io,
+            ))?;
+            if stage != Delivery::Committed {
+                return Ok(MutationReport {
+                    receipt,
+                    durability: publication(stage),
+                    current_revision: h.frames as u64,
+                });
+            }
+            self.settle(
+                guard,
+                e.stage.revision,
+                e.stage_bytes.len(),
+                unsettled.as_deref().unwrap_or(&[]),
+            )?;
+            let confirm = confirmation(e);
+            let bytes = encoded(&confirm)?;
+            let d = storage_error(storage::confirm_existing_with(
+                guard,
+                &path(confirm.revision),
+                &bytes,
+                io,
+            ))?;
+            if d == Delivery::Committed {
+                self.settle(
+                    guard,
+                    confirm.revision,
+                    bytes.len(),
+                    unsettled.as_deref().unwrap_or(&[]),
+                )?;
+                self.blocked = false;
+            }
+            return Ok(MutationReport {
+                receipt,
+                durability: publication(d),
+                current_revision: h.frames as u64,
+            });
+        }
+        let unsettled = inventory(&self.caller, guard, h)?;
+        let d = storage_error(storage::confirm_existing_with(
+            guard,
+            &path(e.stage.revision),
+            &e.stage_bytes,
+            io,
+        ))?;
+        if d != Delivery::Committed {
+            return Ok(MutationReport {
+                receipt,
+                durability: publication(d),
+                current_revision: h.frames as u64,
+            });
+        }
+        self.settle(guard, e.stage.revision, e.stage_bytes.len(), &unsettled)?;
+        let confirm = confirmation(e);
+        let bytes = encoded(&confirm)?;
+        // A loaded pending stage's confirmation space is already in the trusted
+        // durable inventory. Do not silently charge a replacement budget or spend
+        // an unowned reservation. Host must provide a reservation token below.
+        let mut reserved = self
+            .caller
+            .budget
+            .claim_metadata(guard, bytes.len(), 1)
+            .map_err(|_| Error::new(Reason::StorageUncertain))?;
+        let charge = reserved
+            .publication(guard, bytes.len(), true)
+            .map_err(|_| Error::new(Reason::StorageLimit))?;
+        let (delivery, created) = self.publish(guard, &confirm, &bytes, charge, io)?;
+        if delivery == Delivery::Committed {
+            self.blocked = false;
+        }
+        Ok(MutationReport {
+            receipt,
+            durability: publication(delivery),
+            current_revision: if created {
+                confirm.revision
+            } else {
+                h.frames as u64
+            },
+        })
+    }
+    fn settle(
+        &mut self,
+        guard: &WorkspaceGuard,
+        revision: u64,
+        bytes: usize,
+        unsettled: &[u64],
+    ) -> NativeResult<()> {
+        if let Some(mut charge) = self.pending_charges.remove(&revision) {
+            storage_error(charge.committed(guard))?;
+        } else if unsettled.contains(&revision) {
+            let token = storage_error(self.caller.budget.claim_metadata(guard, bytes, 1))?;
+            storage_error(token.confirmed_existing(guard))?;
+        }
+        Ok(())
+    }
+    pub fn caller(&self) -> &TrustedCoordinationCaller {
+        &self.caller
+    }
+}
+struct TrackedIo<'a, T> {
+    inner: &'a T,
+    created: Cell<bool>,
+    cleaned: Cell<bool>,
+}
+impl<T: EvidenceIo> EvidenceIo for TrackedIo<'_, T> {
+    fn temporary(&self, p: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+        let t = self.inner.temporary(p)?;
+        self.created.set(true);
+        Ok(t)
+    }
+    fn write(&self, f: &mut std::fs::File, b: &[u8]) -> std::io::Result<()> {
+        self.inner.write(f, b)
+    }
+    fn sync_file(&self, f: &std::fs::File) -> std::io::Result<()> {
+        self.inner.sync_file(f)
+    }
+    fn link(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        self.inner.link(a, b)
+    }
+    fn sync_dir(&self, p: &Path) -> std::io::Result<()> {
+        self.inner.sync_dir(p)
+    }
+    fn cleanup(&self, t: tempfile::NamedTempFile) -> std::io::Result<()> {
+        let r = self.inner.cleanup(t);
+        self.cleaned.set(r.is_ok());
+        r
+    }
+}
+
+pub fn lookup(root: &Path, raw: &[u8], caller: &TrustedCoordinationCaller) -> NativeResult<Lookup> {
+    let q: LookupQuery = decode(raw).map_err(|_| Error::new(Reason::SchemaInvalid))?;
+    if q.contract != CONTRACT
+        || q.authority_id != caller.authority
+        || crate::coordination::codec::id(&serde_json::json!(q.request_id)).is_err()
+    {
+        return Err(Error::new(Reason::SchemaInvalid));
+    }
+    caller
+        .host
+        .authorize_read(&q.authority_id)
+        .map_err(|_| Error::new(Reason::Unauthorized))?;
+    let guard = storage_error(WorkspaceGuard::existing(root, WAIT))?;
+    storage_error(guard.validate_for(&caller.root))?;
+    storage_error(caller.binding(&guard))?;
+    let h = load(caller)?;
+    if h.frames == 0 {
+        return Err(Error::new(Reason::AuthorityUnknown));
+    }
+    let e = h.entries.get(&q.request_id);
+    let unsettled = inventory(caller, &guard, &h).ok();
+    Ok(Lookup {
+        contract: CONTRACT.into(),
+        outcome: if e.is_some() { "found" } else { "not_found" }.into(),
+        receipt: e.and_then(|e| e.stage.receipt.clone()),
+        publication: e
+            .map(|e| {
+                if e.confirmed
+                    && unsettled.as_ref().is_some_and(|u| {
+                        !u.contains(&e.stage.revision) && !u.contains(&(e.stage.revision + 1))
+                    })
+                {
+                    Publication::Confirmed
+                } else {
+                    Publication::Pending
+                }
+            })
+            .unwrap_or(Publication::Absent),
+        import_metadata: (),
+    })
+}
+pub fn progress(
+    root: &Path,
+    raw: &[u8],
+    caller: &TrustedCoordinationCaller,
+) -> NativeResult<Progress> {
+    let guard = storage_error(WorkspaceGuard::existing(root, WAIT))?;
+    progress_with_guard(root, raw, &guard, caller)
+}
+pub fn progress_with_guard(
+    root: &Path,
+    raw: &[u8],
+    guard: &WorkspaceGuard,
+    caller: &TrustedCoordinationCaller,
+) -> NativeResult<Progress> {
+    storage_error(guard.validate_for(root))?;
+    storage_error(guard.validate_for(&caller.root))?;
+    storage_error(caller.binding(guard))?;
+    let q: ProgressQuery = decode(raw).map_err(|_| Error::new(Reason::SchemaInvalid))?;
+    if q.contract != CONTRACT
+        || q.authority_id != caller.authority
+        || q.now_unix_ms > SAFE
+        || q.max_age_ms > SAFE
+        || crate::native_delivery::WireData::validate(&q.batch_ref).is_err()
+    {
+        return Err(Error::new(Reason::SchemaInvalid));
+    }
+    caller
+        .host
+        .authorize_read(&q.authority_id)
+        .map_err(|_| Error::new(Reason::Unauthorized))?;
+    let h = load(caller)?;
+    let accounting = inventory(caller, guard, &h).ok();
+    super::projection::project(&h, &q, caller, accounting.as_deref())
+}

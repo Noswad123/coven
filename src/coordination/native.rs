@@ -1,0 +1,70 @@
+//! Bounded native coordination metadata, never an execution permit.
+//! Provisioning is intentionally restricted to trusted in-crate host wiring.
+#![allow(dead_code)]
+mod projection;
+mod reducer;
+mod store;
+mod trust;
+pub mod types;
+
+pub use store::{NativeCoordination, lookup, progress, progress_with_guard};
+pub use trust::TrustedCoordinationCaller;
+pub use types::{Error, MutationReport, Request};
+
+use crate::{coordination::codec, error::require, native_delivery::wire::ExactRef};
+use serde::Serialize;
+
+pub const CONTRACT: &str = "coven.coordination-native.v1";
+const SAFE: u64 = 9_007_199_254_740_991;
+const MIB: usize = 1_048_576;
+const LIMIT: usize = 256 * 1024;
+
+#[derive(Clone, Copy)]
+enum Domain {
+    Request,
+    Receipt,
+    Record,
+    Frame,
+    SourceCheck,
+    Effect,
+}
+fn reference<T: Serialize>(kind: Domain, data: &T) -> crate::Result<ExactRef> {
+    use sha2::{Digest, Sha256};
+    let name = match kind {
+        Domain::Request => "request",
+        Domain::Receipt => "receipt",
+        Domain::Record => "record",
+        Domain::Frame => "frame",
+        Domain::SourceCheck => "source-check",
+        Domain::Effect => "effect",
+    };
+    let mut h = Sha256::new();
+    h.update(format!("{CONTRACT}/{name}\n"));
+    h.update(encode(data)?);
+    let sha256 = format!("{:x}", h.finalize());
+    Ok(ExactRef {
+        id: sha256.clone(),
+        sha256,
+    })
+}
+fn encode<T: Serialize>(data: &T) -> crate::Result<Vec<u8>> {
+    codec::canonical(&serde_json::to_value(data)?)
+}
+fn c_hash<T: Serialize>(
+    domain: crate::native_delivery::ReportingDomain,
+    data: &T,
+) -> crate::Result<String> {
+    crate::native_delivery::structured_hash(
+        crate::native_delivery::Domain::Reporting(domain),
+        &serde_json::to_value(data)?,
+    )
+}
+fn decode<T: serde::de::DeserializeOwned>(raw: &[u8]) -> crate::Result<T> {
+    require(raw.len() <= LIMIT, "schema_invalid")?;
+    Ok(serde_json::from_value(crate::native_delivery::parse_json(
+        raw,
+    )?)?)
+}
+
+#[cfg(test)]
+mod tests;

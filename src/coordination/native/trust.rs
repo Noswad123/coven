@@ -1,0 +1,220 @@
+use super::{types::*, *};
+use crate::{
+    native_delivery::{
+        self as c, WireData,
+        wire::{AuthorizedRole, AuthorizedVector, Batch, Caller, Workspace},
+    },
+    native_profile::NativeProfile,
+    native_sources::{
+        ResolvedSources, SourceCheck, SourceResolver,
+        artifacts::{ArtifactBudget, BudgetInventory},
+    },
+    storage::WorkspaceGuard,
+};
+use std::path::PathBuf;
+
+/// Host-selected immutable role pins. Not deserializable and not a worker API.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RolePin {
+    pub role: AuthorizedRole,
+    pub owner_ref: ExactRef,
+    pub ticket_revision: u64,
+    pub scope_ref: ExactRef,
+    pub profile_ref: ExactRef,
+}
+pub(crate) trait BatchHost {
+    /// Approve completeness, source/rule constraints, actions, audience,
+    /// applicability, owner and verifier separation of this exact selection.
+    fn approve(
+        &self,
+        batch: &Batch,
+        vector: &AuthorizedVector,
+        pins: &[RolePin; 4],
+    ) -> crate::Result<()>;
+}
+#[derive(Clone)]
+pub(crate) struct SelectedBatchAuthority {
+    pub(super) batch: Batch,
+    pub(super) vector: AuthorizedVector,
+    pub(super) batch_ref: ExactRef,
+    pub(super) pins: [RolePin; 4],
+}
+impl SelectedBatchAuthority {
+    pub(crate) fn provision(
+        batch: Batch,
+        vector: AuthorizedVector,
+        batch_ref: ExactRef,
+        pins: [RolePin; 4],
+        host: &impl BatchHost,
+    ) -> crate::Result<Self> {
+        batch.validate()?;
+        vector.validate()?;
+        batch_ref.validate()?;
+        require(
+            batch.sender == vector.sender
+                && batch.authorized_batch_vector_ref.sha256
+                    == c_hash(c::ReportingDomain::AuthorizedVector, &vector)?
+                && batch_ref.sha256 == c_hash(c::ReportingDomain::Batch, &batch)?
+                && pins.iter().zip(&vector.roles).all(|(p, r)| p.role == *r),
+            "binding_mismatch",
+        )?;
+        for p in &pins {
+            p.owner_ref.validate()?;
+            p.scope_ref.validate()?;
+            p.profile_ref.validate()?;
+            require(p.ticket_revision <= SAFE, "schema_invalid")?;
+        }
+        host.approve(&batch, &vector, &pins)?;
+        Ok(Self {
+            batch,
+            vector,
+            batch_ref,
+            pins,
+        })
+    }
+}
+pub(crate) struct SelectedSources<'a> {
+    pub resolver: &'a SourceResolver,
+    pub resolved: &'a ResolvedSources,
+    pub check: &'a SourceCheck,
+}
+/// All callbacks are trusted in-crate wiring; there is no public implementation
+/// trait, actor-name constructor, JSON catalog or default approval.
+pub(crate) trait CoordinationHost {
+    /// Authorize the exact selected control operation and its trusted timestamp.
+    /// Historical exact-key confirmation is not an execution-readiness check.
+    fn authorize_control(&self, request: &Request, operation: &Control) -> crate::Result<()>;
+    fn authorize_read(&self, authority: &str) -> crate::Result<()>;
+    fn profile(&self, reference: &ExactRef) -> crate::Result<&NativeProfile>;
+    /// Local bounded source selection only. Must not call the native runtime or
+    /// acquire the workspace guard. Target revision has already been checked.
+    fn sources(
+        &self,
+        caller: &Caller,
+        target_revision: u64,
+        now: u64,
+    ) -> crate::Result<SelectedSources<'_>>;
+}
+/// A complete durable-inventory obligation, not a process-local snapshot claim.
+/// The host must bind its durable ownership records to ALL these selected pins,
+/// account external artifacts/failed writes/temps, and reject incomplete history.
+/// Directory discovery, PID and matching bytes never establish ownership.
+pub(crate) struct InventoryRequirement<'a> {
+    pub root: &'a std::path::Path,
+    pub workspace: &'a Workspace,
+    pub root_identity: &'a crate::native_profile::FileIdentity,
+    pub authority_id: &'a str,
+    pub history_tip: Option<&'a ExactRef>,
+    pub journal_bytes: usize,
+    pub journal_frames: usize,
+    pub reserved_bytes_floor: usize,
+    pub reserved_frames_floor: usize,
+    pub inert_temp_bytes: usize,
+    pub inert_temps: usize,
+}
+pub(crate) trait InventoryHost {
+    /// Validate a COMPLETE inventory against durable selected host records and
+    /// verified causal history. Absence/uncertainty MUST fail closed. This is not
+    /// satisfied by returning the supplied process-local counts unchanged.
+    /// Return sorted unique visible journal revisions whose publication is still
+    /// uncertain in the durable inventory. Unpublished unresolved writes must
+    /// reject validation entirely. A new key cannot settle any of these entries.
+    /// Bounded local reads only: no native I/O, nested acquisition, sync, repair
+    /// or inventory writes. Pure lookup/progress call this same callback.
+    fn validate(
+        &self,
+        required: &InventoryRequirement<'_>,
+        actual: BudgetInventory,
+    ) -> crate::Result<Vec<u64>>;
+}
+/// Sealed host provisioning, not deserializable authority.
+/// ```compile_fail
+/// use coven::coordination::native::TrustedCoordinationCaller;
+/// let _: TrustedCoordinationCaller = serde_json::from_str("{}").unwrap();
+/// ```
+pub struct TrustedCoordinationCaller {
+    pub(super) root: PathBuf,
+    pub(super) workspace: Workspace,
+    pub(super) root_identity: crate::native_profile::FileIdentity,
+    pub(super) authority: String,
+    pub(super) batches: Vec<SelectedBatchAuthority>,
+    pub(super) host: Box<dyn CoordinationHost>,
+    pub(super) inventory: Box<dyn InventoryHost>,
+    pub(super) budget: ArtifactBudget,
+}
+pub(super) fn root_identity(
+    root: &std::path::Path,
+) -> crate::Result<crate::native_profile::FileIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(root)?;
+        require(
+            m.is_dir() && !m.file_type().is_symlink(),
+            "binding_mismatch",
+        )?;
+        Ok(crate::native_profile::FileIdentity {
+            device: m.dev().to_string(),
+            inode: m.ino().to_string(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        Err(crate::Error("native_coordination_platform"))
+    }
+}
+impl TrustedCoordinationCaller {
+    pub(crate) fn provision(
+        guard: &WorkspaceGuard,
+        authority: String,
+        workspace: Workspace,
+        batches: Vec<SelectedBatchAuthority>,
+        host: Box<dyn CoordinationHost>,
+        inventory: Box<dyn InventoryHost>,
+        budget: ArtifactBudget,
+    ) -> crate::Result<Self> {
+        guard.validate_for(guard.root())?;
+        crate::coordination::codec::id(&serde_json::json!(authority))?;
+        workspace.validate()?;
+        require(
+            !batches.is_empty()
+                && batches.len() <= 16
+                && batches.iter().all(|b| {
+                    b.vector.workspace_binding == workspace
+                        && b.batch.sender.controller_authority_id == authority
+                })
+                && batches
+                    .iter()
+                    .enumerate()
+                    .all(|(i, b)| batches[..i].iter().all(|p| p.batch_ref != b.batch_ref)),
+            "binding_mismatch",
+        )?;
+        budget.inventory(guard)?;
+        let s = Self {
+            root: guard.root().to_owned(),
+            workspace,
+            root_identity: root_identity(guard.root())?,
+            authority,
+            batches,
+            host,
+            inventory,
+            budget,
+        };
+        s.binding(guard)?;
+        Ok(s)
+    }
+    pub(super) fn binding(&self, guard: &WorkspaceGuard) -> crate::Result<()> {
+        guard.validate_for(&self.root)?;
+        let view = crate::ledger::read(&self.root)?.ok_or(crate::Error("authority_unknown"))?;
+        require(
+            view.workspace_id() == self.workspace.workspace_id
+                && view.epoch_id() == self.workspace.epoch_id
+                && root_identity(&self.root)? == self.root_identity,
+            "binding_mismatch",
+        )
+    }
+    pub(super) fn batch(&self, r: &ExactRef) -> Option<&SelectedBatchAuthority> {
+        self.batches.iter().find(|b| &b.batch_ref == r)
+    }
+}

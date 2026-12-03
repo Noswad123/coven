@@ -329,6 +329,24 @@ impl NativeProfile {
     pub fn profile_ref(&self) -> &Value {
         &self.profile_ref
     }
+    /// Revalidate the selected capability outside a workspace guard: the selected
+    /// runtime reader may perform I/O. This grants no execution permission.
+    pub(crate) fn validate_selected(&self) -> Result<()> {
+        self.check()
+    }
+    /// Immutable selected binding data, not a constructor or authorization grant.
+    pub(crate) fn store_binding(&self) -> &StoreBinding {
+        &self.store
+    }
+    /// Original selected registry data only; finding a request grants no effect.
+    pub(crate) fn selected_request(&self, operation: &str, request_id: &str) -> Option<&Value> {
+        std::iter::once(&self.attempt.reserve)
+            .chain(self.attempt.admit.iter())
+            .chain(&self.attempt.cancellations)
+            .find(|request| {
+                request["operation"] == operation && request["request_id"] == request_id
+            })
+    }
     pub(super) fn check(&self) -> Result<()> {
         require(
             self.reader.provenance() == self.data.mode,
