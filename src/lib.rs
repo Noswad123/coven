@@ -60,6 +60,7 @@ mod live_observation_test_fixture;
 mod logs;
 pub mod native_delivery;
 pub mod native_extensions;
+pub mod native_profile;
 mod observation_socket;
 mod observation_time;
 mod observation_wire;
