@@ -1,14 +1,20 @@
 //! Bounded native coordination metadata, never an execution permit.
 //! Provisioning is intentionally restricted to trusted in-crate host wiring.
 #![allow(dead_code)]
+mod imports;
 mod projection;
 mod reducer;
+mod responses;
+mod semantics;
 mod store;
 mod trust;
 pub mod types;
 
 pub use store::{NativeCoordination, lookup, progress, progress_with_guard};
-pub use trust::TrustedCoordinationCaller;
+pub use trust::{
+    TrustedContributionReview, TrustedCoordinationCaller, TrustedHumanDecision,
+    TrustedIndependentReview, TrustedRunOwner,
+};
 pub use types::{Error, MutationReport, Request};
 
 use crate::{coordination::codec, error::require, native_delivery::wire::ExactRef};
@@ -27,6 +33,7 @@ enum Domain {
     Frame,
     SourceCheck,
     Effect,
+    ProofKey,
 }
 fn reference<T: Serialize>(kind: Domain, data: &T) -> crate::Result<ExactRef> {
     use sha2::{Digest, Sha256};
@@ -37,6 +44,7 @@ fn reference<T: Serialize>(kind: Domain, data: &T) -> crate::Result<ExactRef> {
         Domain::Frame => "frame",
         Domain::SourceCheck => "source-check",
         Domain::Effect => "effect",
+        Domain::ProofKey => "proof-key",
     };
     let mut h = Sha256::new();
     h.update(format!("{CONTRACT}/{name}\n"));

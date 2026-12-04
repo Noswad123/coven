@@ -26,6 +26,21 @@ use std::{
     time::Duration,
 };
 mod durable;
+mod historical;
+mod review;
+
+fn controlled_producer() -> ReceiptResponseProducer {
+    static PRODUCER: std::sync::OnceLock<ReceiptResponseProducer> = std::sync::OnceLock::new();
+    PRODUCER
+        .get_or_init(|| {
+            ReceiptResponseProducer::provision(vec![
+                "controlled capacity refusal".into(),
+                "controlled refusal".into(),
+            ])
+            .unwrap()
+        })
+        .clone()
+}
 
 fn identity(file: &File) -> crate::Result<FileIdentity> {
     use std::os::unix::fs::MetadataExt;
@@ -127,6 +142,21 @@ struct Host {
     twin: Option<NativeProfile>,
     choice: Rc<ProfileChoice>,
 }
+impl ReceiptBoundAuthority for Host {
+    fn approve_receipt_producer(
+        &self,
+        profile: &NativeProfile,
+        _: &serde_json::Value,
+        producer: &ReceiptResponseProducer,
+    ) -> crate::Result<()> {
+        require(
+            producer.same_source(&controlled_producer())
+                && (self.profiles.iter().any(|p| std::ptr::eq(p, profile))
+                    || self.twin.as_ref().is_some_and(|p| std::ptr::eq(p, profile))),
+            "controlled_response_source",
+        )
+    }
+}
 #[derive(Default)]
 struct ProfileChoice {
     calls: Cell<usize>,
@@ -135,6 +165,13 @@ struct ProfileChoice {
     on_sources: Cell<bool>,
 }
 impl CoordinationHost for Host {
+    fn receipt_response_bound(
+        &self,
+        profile: &NativeProfile,
+        request: &serde_json::Value,
+    ) -> crate::Result<ReceiptResponseBound> {
+        controlled_producer().qualify(profile, request, self)
+    }
     fn authorize_control(&self, _: &Request, _: &Control) -> crate::Result<()> {
         require(self.authorized.get(), "unauthorized")
     }
@@ -324,7 +361,7 @@ impl Fixture {
                 adapter_ref:rf(&format!("adapter-{name}")),store_binding_ref:ExactRef{id:"store-binding".into(),sha256:codec::bytes_hash(&encode(&store).unwrap())},conformance_ref:rf("conformance")};
             let reserve=json!({"contract":codec::CONTRACT,"operation":"reserve","caller":who(name),"request_id":format!("reserve-{name}"),"payload":{"purpose":purpose,"pool":"pool","units":1}});
             let attempt=AttemptSelection{reserve,admit:None,cancellations:vec![],source_manifest_ref:source_list.iter().find(|s|s.caller==who(name)).map(|s|s.resolved.manifest_ref().clone())};
-            NativeProfile::provision(data,store.clone(),root,executables,Box::new(Reader{workspace:dir.path().into(),store,calls:calls.clone(),approved:approved.clone()}),attempt,Box::new(Approval)).unwrap()
+            NativeProfile::provision(data,store.clone(),root,executables,controlled_producer().wrap(Box::new(Reader{workspace:dir.path().into(),store,calls:calls.clone(),approved:approved.clone()})),attempt,Box::new(Approval)).unwrap()
         }).collect();
         let twin_calls = Arc::new(AtomicUsize::new(0));
         let twin = twin_name.map(|name| {
@@ -363,12 +400,12 @@ impl Fixture {
                 store.clone(),
                 root,
                 executables,
-                Box::new(Reader {
+                controlled_producer().wrap(Box::new(Reader {
                     workspace: dir.path().into(),
                     store,
                     calls: twin_calls.clone(),
                     approved: approved.clone(),
-                }),
+                })),
                 attempt,
                 Box::new(Approval),
             )

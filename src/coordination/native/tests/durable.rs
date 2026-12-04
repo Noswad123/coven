@@ -3,8 +3,16 @@
 use super::*;
 use serde_json::Value;
 use std::{cell::RefCell, io::Write};
+mod imports;
 
 fn write_owned(path: &Path, v: &Value) {
+    if path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.starts_with("runtime-") && s.ends_with(".json"))
+    {
+        imports::validate_runtime_publication(v).unwrap();
+    }
     let raw = encode(v).unwrap();
     let temp = path.with_extension("writing");
     let mut file = fs::OpenOptions::new()
@@ -97,6 +105,8 @@ impl DiskInventory {
         for artifact in artifacts {
             check_leaf(&self.root, artifact)?;
         }
+        let (raw_bytes, raw_count, raw_selected_bytes) =
+            imports::verify_raw(self, &catalog, &evidence)?;
         let frames = evidence["frames"]
             .as_array()
             .ok_or(crate::Error("owner_frames"))?;
@@ -159,12 +169,15 @@ impl DiskInventory {
             .map(|a| a["bytes"].as_u64().unwrap() as usize)
             .sum();
         let expected = BudgetInventory {
-            retained: frame_bytes - uncertain_bytes + temp_charge + artifact_bytes,
-            reserved: r.reserved_bytes_floor + uncertain_bytes,
+            retained: frame_bytes - uncertain_bytes + temp_charge + artifact_bytes + raw_bytes,
+            reserved: r.reserved_bytes_floor + uncertain_bytes - raw_bytes,
             temps: temps.len(),
             frames: r.journal_frames + r.reserved_frames_floor,
             reserved_frames: r.reserved_frames_floor + unsettled.len(),
-            selected: (artifacts.len(), artifact_bytes),
+            selected: (
+                artifacts.len() + raw_count,
+                artifact_bytes + raw_selected_bytes,
+            ),
         };
         require(
             a == expected && temps.len() >= r.inert_temps && temp_charge >= r.inert_temp_bytes,
@@ -201,7 +214,7 @@ impl<T: EvidenceIo> EvidenceIo for OwnedIo<'_, T> {
     }
     fn write(&self, f: &mut File, bytes: &[u8]) -> std::io::Result<()> {
         let id = json!(identity(f).unwrap());
-        let frame: Frame = decode(bytes).unwrap();
+        let frame: Option<Frame> = decode(bytes).ok();
         let mut e = self.disk.evidence().unwrap();
         e["temps"]
             .as_array_mut()
@@ -212,7 +225,7 @@ impl<T: EvidenceIo> EvidenceIo for OwnedIo<'_, T> {
         e["unpublished_holds"]
             .as_array_mut()
             .unwrap()
-            .push(json!({"frame":frame,"identity":id}));
+            .push(json!({"frame":frame,"identity":id,"bytes":bytes.len(),"sha256":codec::bytes_hash(bytes)}));
         self.disk.save(&e);
         self.inner.write(f, bytes)
     }
@@ -240,13 +253,41 @@ impl<T: EvidenceIo> EvidenceIo for OwnedIo<'_, T> {
                 .position(|v| v["identity"] == id)
                 .unwrap();
             let intent = e["unpublished_holds"].as_array_mut().unwrap().remove(i);
-            let frame: Frame = serde_json::from_value(intent["frame"].clone()).unwrap();
-            let bytes = encode(&frame).unwrap();
-            e["frames"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!({"leaf":leaf(&self.disk.root,b,&bytes),"durable":false}));
-            e["tip"] = json!(reference(Domain::Frame, &frame).unwrap());
+            if intent["frame"].is_null() {
+                let catalog = self.disk.catalog().unwrap();
+                let selected = if let Some(selections) = catalog["raw_selections"].as_array() {
+                    selections
+                        .iter()
+                        .find(|s| {
+                            s["leaf"].as_str() == b.strip_prefix(&self.disk.root).unwrap().to_str()
+                        })
+                        .unwrap()
+                } else {
+                    &catalog["raw_selection"]
+                };
+                let bytes = fs::read(b).unwrap();
+                assert_eq!(
+                    b.strip_prefix(&self.disk.root).unwrap().to_str().unwrap(),
+                    selected["leaf"]
+                );
+                assert_eq!(intent["bytes"], selected["bytes"]);
+                assert_eq!(intent["sha256"], selected["reference"]["sha256"]);
+                assert_eq!(stamp(b.parent().unwrap()), selected["directory_identity"]);
+                let publication = json!({"leaf":leaf(&self.disk.root,b,&bytes),"durable":false});
+                if let Some(publications) = e["raw_publications"].as_array_mut() {
+                    publications.push(publication);
+                } else {
+                    e["raw_publication"] = publication;
+                }
+            } else {
+                let frame: Frame = serde_json::from_value(intent["frame"].clone()).unwrap();
+                let bytes = encode(&frame).unwrap();
+                e["frames"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"leaf":leaf(&self.disk.root,b,&bytes),"durable":false}));
+                e["tip"] = json!(reference(Domain::Frame, &frame).unwrap());
+            }
             self.disk.save(&e);
         }
         result
@@ -264,6 +305,16 @@ impl<T: EvidenceIo> EvidenceIo for OwnedIo<'_, T> {
                 .find(|v| v["leaf"]["identity"] == *id)
             {
                 frame["durable"] = json!(true);
+            }
+            if e["raw_publication"]["leaf"]["identity"] == *id {
+                e["raw_publication"]["durable"] = json!(true);
+            }
+            if let Some(publications) = e["raw_publications"].as_array_mut() {
+                for publication in publications {
+                    if publication["leaf"]["identity"] == *id {
+                        publication["durable"] = json!(true);
+                    }
+                }
             }
             self.disk.save(&e);
         }

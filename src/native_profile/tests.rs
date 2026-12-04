@@ -939,3 +939,244 @@ fn reserved_cancellation_is_causal_but_unrelated_rejections_are_not_ordered() {
     }
     f.verify("result", 2000).unwrap();
 }
+
+fn fresh_historical_profile(f: &Fixture) -> NativeProfile {
+    let executables = ["coven", "djinn"].map(|name| {
+        let file = File::open(f._dir.path().join(name)).unwrap();
+        SelectedExecutable {
+            identity: identity(&file).unwrap(),
+            file,
+            source_ref: r(&format!("{name}-inventory")),
+            build_ref: r(name),
+        }
+    });
+    NativeProfile::provision(
+        f.profile.data().clone(),
+        f.profile.store.clone(),
+        File::open(f._dir.path().join("store")).unwrap(),
+        executables,
+        Box::new(Reader(f.state.clone())),
+        AttemptSelection {
+            reserve: f.profile.attempt.reserve.clone(),
+            admit: f.profile.attempt.admit.clone(),
+            cancellations: f.profile.attempt.cancellations.clone(),
+            source_manifest_ref: f.profile.attempt.source_manifest_ref.clone(),
+        },
+        Box::new(Host {
+            approved: f.approved.clone(),
+            native: false,
+        }),
+    )
+    .unwrap()
+}
+
+#[test]
+fn historical_receipt_key_survives_admit_seal_and_unselected_late_cancel() {
+    let mut f = Fixture::new();
+    f.profile.attempt.admit = None;
+    f.profile.attempt.cancellations.clear();
+    f.profile.attempt.source_manifest_ref = None;
+    let chain = f.state.lock().unwrap().chain.clone();
+    let mut pending = chain["lookup_completed"]["current"].clone();
+    for key in [
+        "admission_ref",
+        "execution_id",
+        "cancellation_ref",
+        "result_ref",
+        "terminal_cause",
+    ] {
+        pending[key] = Value::Null;
+    }
+    pending["state"] = json!("reserved");
+    pending["local_termination"] = json!("not_observed");
+    pending["authority_revision"] = chain["reserve_receipt"]["authority_revision"].clone();
+    {
+        let mut state = f.state.lock().unwrap();
+        state.sealed = false;
+        state.chain["lookup_completed"]["current"] = pending;
+    }
+    let selector = json!({"kind":"receipt","request":chain["reserve_request"]});
+    let proof = || ProofSelector::decode(&codec::canonical(&selector).unwrap()).unwrap();
+    let original = NativeVerifier.verify(&f.profile, proof(), 2000).unwrap();
+    let key = original.proof_key_ref().clone();
+    let retained = original.record().clone();
+    for stage in ["admitted", "sealed", "late_cancel"] {
+        let mut observation = chain["lookup_completed"]["current"].clone();
+        if stage != "late_cancel" {
+            observation["cancellation_ref"] = Value::Null;
+        }
+        if stage == "admitted" {
+            observation["state"] = json!("admitted");
+            observation["local_termination"] = json!("not_observed");
+            observation["terminal_cause"] = Value::Null;
+            observation["result_ref"] = Value::Null;
+        }
+        observation["observed_at_unix_ms"] = json!(2100);
+        {
+            let mut state = f.state.lock().unwrap();
+            state.sealed = stage != "admitted";
+            state.chain["lookup_completed"]["current"] = observation;
+        }
+        let fresh = NativeVerifier
+            .reverify(&f.profile, &original, 3000)
+            .unwrap();
+        assert_eq!(*fresh.proof_key_ref(), key, "{stage}");
+        assert_eq!(*original.record(), retained);
+        assert!(fresh.record()["seal"].is_null());
+        assert!(fresh.record()["result_artifact_ref"].is_null());
+        assert!(fresh.result_bytes().is_none());
+        let history = f.profile.history.lock().unwrap();
+        let mut receipt_only = verifier::History::default();
+        receipt_only.receipts = history.receipts.clone();
+        assert_eq!(*history, receipt_only);
+        drop(history);
+        let profile = fresh_historical_profile(&f);
+        let restarted = NativeVerifier.verify(&profile, proof(), 3100).unwrap();
+        assert_eq!(*restarted.proof_key_ref(), key);
+        for kind in ["observation", "result"] {
+            assert!(
+                NativeVerifier
+                    .verify(&profile, super::tests::proof(kind, &chain), 3200)
+                    .is_err()
+            );
+        }
+    }
+    drop(original);
+    let profile = fresh_historical_profile(&f);
+    assert_eq!(
+        *NativeVerifier
+            .verify(&profile, proof(), 4000)
+            .unwrap()
+            .proof_key_ref(),
+        key
+    );
+}
+
+#[test]
+fn receipt_audit_neither_raises_nor_clears_explicit_observation_and_seal_history() {
+    let f = Fixture::new();
+    f.verify("result", 2000).unwrap();
+    let history = f.profile.history.lock().unwrap().clone();
+    f.state.lock().unwrap().chain["lookup_completed"]["current"]["observed_at_unix_ms"] =
+        json!(2100);
+    f.verify("receipt", 3000).unwrap();
+    assert_eq!(*f.profile.history.lock().unwrap(), history);
+    f.state.lock().unwrap().chain["lookup_completed"]["current"]["observed_at_unix_ms"] =
+        json!(1500);
+    f.verify("observation", 3000).unwrap();
+    let history = f.profile.history.lock().unwrap().clone();
+    {
+        let mut s = f.state.lock().unwrap();
+        s.sealed = false;
+        s.chain["lookup_completed"]["current"]["state"] = json!("terminated");
+        s.chain["lookup_completed"]["current"]["result_ref"] = Value::Null;
+    }
+    assert!(f.verify("receipt", 4000).is_err());
+    assert_eq!(*f.profile.history.lock().unwrap(), history);
+}
+
+#[test]
+fn receipt_retains_selected_admission_integrity_raw_checks_and_frozen_floors() {
+    for tamper in [
+        "selector",
+        "raw",
+        "offset",
+        "octet",
+        "extra",
+        "receipt",
+        "owner",
+        "transcript",
+        "not_available",
+    ] {
+        let f = Fixture::new();
+        let history = f.profile.history.lock().unwrap().clone();
+        f.state.lock().unwrap().tamper = tamper;
+        assert!(f.verify("receipt", 2000).is_err(), "{tamper}");
+        assert_eq!(*f.profile.history.lock().unwrap(), history);
+    }
+    for field in [
+        "request_sha256",
+        "policy_sha256",
+        "context_sha256",
+        "inputs_sha256",
+        "native_session_id",
+        "native_task_id",
+        "execution_id",
+    ] {
+        let f = Fixture::new();
+        {
+            let mut s = f.state.lock().unwrap();
+            s.chain["result_seal"][field] = if field.ends_with("sha256") {
+                json!("0".repeat(64))
+            } else {
+                json!("foreign")
+            };
+            s.chain["lookup_completed"]["current"]["result_ref"] =
+                wire::seal_ref(&s.chain["result_seal"]).unwrap();
+        }
+        assert!(f.verify("receipt", 2000).is_err(), "{field}");
+        assert!(f.profile.history.lock().unwrap().receipts.is_empty());
+    }
+    let f = Fixture::new();
+    f.verify("receipt", 2000).unwrap();
+    let history = f.profile.history.lock().unwrap().clone();
+    f.state.lock().unwrap().chain["cancel_receipt"]["authority_revision"] = json!(999);
+    assert!(f.verify("receipt", 3000).is_err());
+    assert_eq!(*f.profile.history.lock().unwrap(), history);
+}
+
+#[test]
+fn receipt_malformed_future_foreign_and_below_floor_audit_preserves_history() {
+    for change in [
+        "extra",
+        "future",
+        "floor",
+        "caller",
+        "native_session_id",
+        "native_task_id",
+        "terminal",
+    ] {
+        let f = Fixture::new();
+        let history = f.profile.history.lock().unwrap().clone();
+        {
+            let mut state = f.state.lock().unwrap();
+            let observation = &mut state.chain["lookup_completed"]["current"];
+            match change {
+                "extra" => observation["unexpected"] = Value::Null,
+                "future" => observation["observed_at_unix_ms"] = json!(3000),
+                "floor" => observation["authority_revision"] = json!(0),
+                "caller" => observation["caller"]["attempt_id"] = json!("foreign"),
+                "terminal" => observation["terminal_cause"] = json!("failed"),
+                field => observation[field] = json!("foreign"),
+            }
+        }
+        assert!(f.verify("receipt", 2000).is_err(), "{change}");
+        assert_eq!(*f.profile.history.lock().unwrap(), history);
+    }
+}
+
+#[test]
+fn receipt_audit_does_not_hide_selected_rejection_floor_from_later_observation() {
+    let f = Fixture::new();
+    {
+        let mut state = f.state.lock().unwrap();
+        state.chain["cancel_receipt"]["outcome"] = json!("rejected");
+        state.chain["cancel_receipt"]["reason"] = json!("already_terminal");
+        state.chain["cancel_receipt"]["authority_revision"] = json!(6);
+        state.chain["cancel_receipt"]["facts"] = json!({"execution_authorized":false,
+            "execution_id":null,"reservation_ref":state.chain["reservation_ref"]});
+        state.chain["lookup_completed"]["current"]["cancellation_ref"] = Value::Null;
+        state.chain["lookup_completed"]["current"]["authority_revision"] = json!(6);
+    }
+    f.verify("receipt", 2000).unwrap();
+    let history = f.profile.history.lock().unwrap().clone();
+    let mut receipt_only = verifier::History::default();
+    receipt_only.receipts = history.receipts.clone();
+    assert_eq!(history, receipt_only);
+    f.state.lock().unwrap().chain["lookup_completed"]["current"]["authority_revision"] = json!(5);
+    assert_eq!(
+        f.verify("observation", 3000).err().unwrap().code(),
+        "coordination_lookup_revision"
+    );
+    assert_eq!(*f.profile.history.lock().unwrap(), history);
+}

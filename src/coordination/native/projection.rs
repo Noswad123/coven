@@ -2,8 +2,10 @@ use super::{store::History, trust::TrustedCoordinationCaller, types::*, *};
 use crate::native_delivery::{WireData, wire::Row};
 
 // A claim occurs twice in its <=256 KiB stage (request and stored record), so
-// four accepted claims occupy <512 KiB. Other fields are bounded scalar/ref
-// projections, not expanded manifests/checks/vectors. Keep C's 1 MiB ceiling;
+// four accepted claims occupy <512 KiB. Four closed pilot observations add
+// <64 KiB even with JSON-escaped 128-byte IDs. Decision Ref sets add <40 KiB,
+// two escaped exclusion reasons <192 KiB, and other bounded projections <64 KiB.
+// Other fields are bounded scalar/ref projections, not expanded manifests/checks/vectors. Keep C's 1 MiB ceiling;
 // the request/frame ceilings remain 256 KiB and no Row is truncated.
 const PROGRESS_LIMIT: usize = MIB;
 
@@ -53,7 +55,8 @@ pub(super) fn project(
                         })
                     })
                 });
-        let mut blockers = vec!["native import and semantic gates are not established".into()];
+        let mut blockers =
+            vec!["native availability alone is not consumption or human acceptance".into()];
         let (mut phase, mut freshness, mut source) = ("pending", "unestablished", "unestablished");
         if let Some(s) = s {
             if s.selection.is_none() {
@@ -64,6 +67,22 @@ pub(super) fn project(
                 blockers.push("explicit reconciliation required; do not retry".into())
             } else if s.usable_reservation() {
                 phase = "reserved"
+            }
+            if s.unknown.is_none()
+                && let Some(o) = &s.facts.observation
+            {
+                phase = match o["state"].as_str() {
+                    Some("running") => "running",
+                    Some("result_available") => "submitted",
+                    Some("failed") => "failed",
+                    Some("terminated") => "terminated",
+                    Some("start_unknown") => "unknown",
+                    _ => phase,
+                };
+                if !s.observation_covers_receipts(o) {
+                    phase = "unknown";
+                    blockers.push("explicit observation does not cover receipt floors".into());
+                }
             }
             if let Some(check) = &s.check {
                 source = match check.currentness {
@@ -88,8 +107,18 @@ pub(super) fn project(
                         .sources(&pin.role.caller, s.revision, q.now_unix_ms);
                     match live {
                         Ok(live)
-                            if serde_json::to_value(check).ok().as_ref()
-                                == Some(live.check.data()) =>
+                            if live.check.data()["caller"] == serde_json::json!(check.caller)
+                                && live.check.data()["assignment_revision"]
+                                    == check.assignment_revision
+                                && live.check.data()["source_manifest_ref"]
+                                    == serde_json::json!(check.source_manifest_ref)
+                                && live.check.data()["applicability_generation"]
+                                    == serde_json::json!(check.applicability_generation)
+                                && live.check.data()["applicability_refs"]
+                                    == serde_json::json!(check.applicability_refs)
+                                && live.check.data()["decision_refs"]
+                                    == serde_json::json!(check.decision_refs)
+                                && *live.resolved.manifest_ref() == check.source_manifest_ref =>
                         {
                             if live
                                 .resolver
@@ -110,12 +139,31 @@ pub(super) fn project(
                     blockers.push("source check is negative, future or stale".into())
                 }
             }
+            if let Some(o) = &s.facts.observation {
+                let observed = o["observed_at_unix_ms"].as_u64().unwrap();
+                if observed > q.now_unix_ms {
+                    freshness = "future";
+                } else if q.now_unix_ms - observed > q.max_age_ms.min(h.state.freshness) {
+                    freshness = "stale";
+                }
+            }
         } else {
             blockers.push("slot not declared".into())
         }
         if pending.is_some() {
             phase = "unknown";
             blockers.push("pending publication; reads do not confirm".into())
+        }
+        if pending.is_none()
+            && let Some(exclusion) = h
+                .state
+                .exclusions
+                .iter()
+                .find(|e| e.assignment_id == pin.role.caller.assignment_id)
+        {
+            phase = "excluded";
+            blockers.push("explicit run-owner exclusion".into());
+            blockers.push(exclusion.reason.clone());
         }
         let selection = s.and_then(|s| s.selection.clone());
         let row = Row {
@@ -126,13 +174,25 @@ pub(super) fn project(
             freshness: freshness.into(),
             source_state: source.into(),
             source_manifest_ref: selection.as_ref().map(|s| s.source_manifest_ref.clone()),
-            candidate_seal_ref: None,
-            result_artifact_ref: None,
+            candidate_seal_ref: s.and_then(|s| s.facts.seal.as_ref())
+                .and_then(|seal| crate::coordination::wire::seal_ref(seal).ok())
+                .and_then(|r| serde_json::from_value(r).ok()),
+            result_artifact_ref: s.and_then(|s| s.facts.seal.as_ref())
+                .and_then(|seal| serde_json::from_value(serde_json::json!({"id":seal["result"]["id"],"sha256":seal["result"]["sha256"]})).ok()),
             claim: s.and_then(|s| s.claims.last().map(|(_, c)| c.claim.clone())),
-            verification_refs: vec![],
-            human_decision_refs: vec![],
+            verification_refs: {
+                let mut refs:Vec<_>=h.state.decisions.iter().filter(|(_,r,_)|r.operation=="verify"
+                    && (r.payload["candidate"]["caller"]==serde_json::json!(pin.role.caller)
+                        || r.payload["verifier"]["caller"]==serde_json::json!(pin.role.caller))).map(|(reference,_,_)|reference.clone()).collect();refs.sort();refs.dedup();refs
+            },
+            human_decision_refs: {
+                let mut refs:Vec<_>=h.state.decisions.iter().filter(|(_,r,_)|r.operation=="human_decision"
+                    && r.payload["candidate"]["caller"]==serde_json::json!(pin.role.caller)).map(|(reference,_,_)|reference.clone()).collect();refs.sort();refs.dedup();refs
+            },
             blockers,
-            next_gate: "ARC-0036 verified import and explicit semantic services".into(),
+            next_gate: if pending.is_none() && unsettled.is_some_and(|u|u.is_empty()) && h.state.candidate.as_ref().is_some_and(|c|c.caller==pin.role.caller && super::semantics::acceptance_at_age(&h.state,c,q.now_unix_ms,q.max_age_ms,caller)) {
+                "current explicit human acceptance; not native qualification".into()
+            } else { "explicit current source-bound review; no dispatch permission".into() },
         };
         row.validate()
             .map_err(|_| Error::new(Reason::AuthorityCorrupt))?;

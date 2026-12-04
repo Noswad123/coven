@@ -300,7 +300,7 @@ impl NativeVerifier {
                     .is_some_and(|t| t <= verified_at_unix_ms),
                 "native_profile_future_observation",
             )?;
-            if !o["cancellation_ref"].is_null() {
+            if selector["kind"] != "receipt" && !o["cancellation_ref"].is_null() {
                 require(
                     lookups.iter().any(|(_, l)| {
                         l["receipt"]["outcome"] == "cancel_acknowledged"
@@ -339,7 +339,7 @@ impl NativeVerifier {
                         "native_profile_seal_admission",
                     )?;
                 }
-            } else {
+            } else if selector["kind"] != "receipt" {
                 require(
                     o["admission_ref"].is_null() && o["execution_id"].is_null() && seal.is_none(),
                     "native_profile_unselected_admission",
@@ -447,8 +447,10 @@ impl NativeVerifier {
         for (key, l) in lookups {
             history.receipts.insert(key, l["receipt"].clone());
         }
-        history.observation = observation;
-        history.seal = seal;
+        if kind != "receipt" {
+            history.observation = observation;
+            history.seal = seal;
+        }
         Ok(VerifiedNativeEvidence {
             record,
             proof_key_ref,

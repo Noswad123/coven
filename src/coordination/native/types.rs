@@ -9,9 +9,6 @@ use serde::{Deserialize, Deserializer, Serialize};
 fn required<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
     Option::deserialize(d)
 }
-fn required_null<'de, D: Deserializer<'de>>(d: D) -> Result<(), D::Error> {
-    <()>::deserialize(d)
-}
 macro_rules! data {
     ($name:ident { $($(#[$attr:meta])* $field:ident: $ty:ty),* $(,)? }) => {
         #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +139,58 @@ data!(RecordClaim {
     caller: Caller, assignment_revision: u64,
     #[serde(deserialize_with="required")] previous_claim_ref: Option<ExactRef>, claim: Claim
 });
+data!(ImportHeader {
+    contract: String, authority_id: String, request_id: String, expected_revision: u64,
+    at_unix_ms: u64, caller: Caller, assignment_revision: u64,
+    #[serde(deserialize_with="required")] source_manifest_ref: Option<ExactRef>, profile_ref: ExactRef
+});
+data!(ImportMetadata {
+    header: ImportHeader,
+    proof_selector: serde_json::Value,
+    proof_key_ref: ExactRef
+});
+data!(EvidenceRecord {
+    kind: String, origin: Origin, profile_ref: ExactRef, store_binding_ref: ExactRef,
+    #[serde(deserialize_with="required")] source_manifest_ref: Option<ExactRef>, selector: serde_json::Value,
+    #[serde(deserialize_with="required")] request_ref: Option<ExactRef>,
+    #[serde(deserialize_with="required")] receipt: Option<serde_json::Value>,
+    #[serde(deserialize_with="required")] observation: Option<serde_json::Value>,
+    #[serde(deserialize_with="required")] seal: Option<serde_json::Value>,
+    #[serde(deserialize_with="required")] result_artifact_ref: Option<ExactRef>, verified_at_unix_ms: u64
+});
+data!(Consume {
+    caller: Caller,
+    assignment_revision: u64,
+    seal_ref: ExactRef,
+    result_artifact_ref: ExactRef,
+    source_manifest_ref: ExactRef
+});
+data!(Exclude {
+    assignment_id: String,
+    reason: String
+});
+choices!(ReviewDecision {
+    Pass,
+    Fail,
+    Deferred
+});
+choices!(HumanDecision {
+    Accept,
+    Reject,
+    Deferred
+});
+data!(Verify { candidate: CandidateBinding, verifier: CandidateBinding,
+    composition_vector_ref: ExactRef, decision: ReviewDecision, evidence_refs: Vec<ExactRef> });
+data!(HumanReview { candidate: CandidateBinding, composition_vector_ref: ExactRef,
+    #[serde(deserialize_with="required")] supporting_verification_ref: Option<ExactRef>,
+    decision: HumanDecision, evidence_refs: Vec<ExactRef> });
+data!(ConsumptionRecord { payload: Consume, operator_ref: ExactRef, at_unix_ms: u64,
+    source_check_refs: Vec<ExactRef>, evidence_observed_at_unix_ms: u64, valid_until_unix_ms: u64 });
+data!(DecisionRecord { operation: String, payload: serde_json::Value, operator_ref: ExactRef,
+    at_unix_ms: u64, source_check_refs: Vec<ExactRef>,
+    #[serde(deserialize_with="required")] evidence_observed_at_unix_ms: Option<u64>,
+    #[serde(deserialize_with="required")] valid_until_unix_ms: Option<u64>,
+    #[serde(deserialize_with="required")] supporting_verification_ref: Option<ExactRef> });
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "operation",
@@ -156,6 +205,11 @@ pub enum Control {
     PrepareEffect(PrepareEffect),
     MarkUnknown(MarkUnknown),
     RecordClaim(RecordClaim),
+    ImportNative(Box<ImportMetadata>),
+    Consume(Consume),
+    Exclude(Exclude),
+    Verify(Box<Verify>),
+    HumanDecision(Box<HumanReview>),
 }
 // Explicit fields, rather than flatten, preserve rejection of unknown envelope keys.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -229,6 +283,11 @@ impl Request {
             Control::PrepareEffect(_) => "prepare_effect",
             Control::MarkUnknown(_) => "mark_unknown",
             Control::RecordClaim(_) => "record_claim",
+            Control::ImportNative(_) => "import_native",
+            Control::Consume(_) => "consume",
+            Control::Exclude(_) => "exclude",
+            Control::Verify(_) => "verify",
+            Control::HumanDecision(_) => "human_decision",
         }
     }
     pub(super) fn payload(&self) -> crate::Result<serde_json::Value> {
@@ -246,6 +305,61 @@ impl Request {
         uint(&serde_json::json!(self.at_unix_ms))?;
         let c = self.control()?;
         match &c {
+            Control::Consume(p) => {
+                p.caller.validate()?;
+                uint(&serde_json::json!(p.assignment_revision))?;
+                for r in [&p.seal_ref, &p.result_artifact_ref, &p.source_manifest_ref] {
+                    r.validate()?;
+                }
+            }
+            Control::Exclude(p) => {
+                id(&serde_json::json!(p.assignment_id))?;
+                require(
+                    !p.reason.is_empty() && p.reason.len() <= 16000,
+                    "schema_invalid",
+                )?;
+            }
+            Control::Verify(p) => {
+                p.candidate.validate()?;
+                p.verifier.validate()?;
+                p.composition_vector_ref.validate()?;
+                refs(&p.evidence_refs)?;
+            }
+            Control::HumanDecision(p) => {
+                p.candidate.validate()?;
+                p.composition_vector_ref.validate()?;
+                if let Some(r) = &p.supporting_verification_ref {
+                    r.validate()?;
+                }
+                require(
+                    p.decision == HumanDecision::Accept || p.supporting_verification_ref.is_none(),
+                    "schema_invalid",
+                )?;
+                refs(&p.evidence_refs)?;
+            }
+            Control::ImportNative(p) => {
+                let h = &p.header;
+                require(
+                    h.contract == self.contract
+                        && h.authority_id == self.authority_id
+                        && h.request_id == self.request_id
+                        && h.expected_revision == self.expected_revision
+                        && h.at_unix_ms == self.at_unix_ms,
+                    "schema_invalid",
+                )?;
+                h.caller.validate()?;
+                uint(&serde_json::json!(h.assignment_revision))?;
+                h.profile_ref.validate()?;
+                if let Some(r) = &h.source_manifest_ref {
+                    r.validate()?;
+                }
+                p.proof_key_ref.validate()?;
+                require(
+                    p.proof_key_ref.id == p.proof_key_ref.sha256,
+                    "schema_invalid",
+                )?;
+                crate::native_profile::ProofSelector::decode(&encode(&p.proof_selector)?)?;
+            }
             Control::BindBatch(p) => {
                 p.batch_ref.validate()?;
                 p.authorized_batch_vector_ref.validate()?;
@@ -306,7 +420,42 @@ impl Control {
             Self::PrepareEffect(p) => Some(&p.caller),
             Self::MarkUnknown(p) => Some(&p.caller),
             Self::RecordClaim(p) => Some(&p.caller),
+            Self::ImportNative(p) => Some(&p.header.caller),
+            Self::Consume(p) => Some(&p.caller),
+            Self::Exclude(_) => None,
+            Self::Verify(p) => Some(&p.candidate.caller),
+            Self::HumanDecision(p) => Some(&p.candidate.caller),
         }
+    }
+    pub(super) fn semantic(&self) -> bool {
+        matches!(
+            self,
+            Self::Consume(_) | Self::Exclude(_) | Self::Verify(_) | Self::HumanDecision(_)
+        )
+    }
+}
+fn refs(list: &[ExactRef]) -> crate::Result<()> {
+    require(
+        list.len() <= 256 && list.windows(2).all(|w| w[0] < w[1]),
+        "schema_invalid",
+    )?;
+    for r in list {
+        r.validate()?;
+    }
+    Ok(())
+}
+impl CandidateBinding {
+    pub(super) fn validate(&self) -> crate::Result<()> {
+        self.caller.validate()?;
+        require(self.assignment_revision <= SAFE, "schema_invalid")?;
+        for r in [
+            &self.seal_ref,
+            &self.result_artifact_ref,
+            &self.source_manifest_ref,
+        ] {
+            r.validate()?;
+        }
+        Ok(())
     }
 }
 impl Selection {
@@ -397,9 +546,10 @@ impl Error {
             Reason::KeyConflict | Reason::RevisionConflict | Reason::ClockRegression => {
                 ErrorOutcome::Conflict
             }
-            Reason::AuthorityUnknown | Reason::AuthorityCorrupt | Reason::StorageUncertain => {
-                ErrorOutcome::Unknown
-            }
+            Reason::AuthorityUnknown
+            | Reason::AuthorityCorrupt
+            | Reason::StorageUncertain
+            | Reason::NativeUnknown => ErrorOutcome::Unknown,
             _ => ErrorOutcome::InvalidRequest,
         };
         Self {
@@ -428,8 +578,7 @@ data!(LookupQuery {
 data!(Lookup {
     contract: String, outcome: String,
     #[serde(deserialize_with="required")] receipt: Option<Receipt>, publication: Publication,
-    // ARC-0036 owns import. This field is always required null in this component.
-    #[serde(deserialize_with="required_null")] import_metadata: ()
+    #[serde(deserialize_with="required")] import_metadata: Option<ImportMetadata>
 });
 data!(ProgressQuery {
     contract: String,
@@ -472,7 +621,8 @@ impl Progress {
             composition_vector_ref: self.composition_vector_ref.clone(),
             rows: self.rows.clone(),
             blockers: self.blockers.clone(),
-            next_gate: "ARC-0036 verified import and explicit semantic services".into(),
+            next_gate: "explicit source-bound review and human decision; no dispatch permission"
+                .into(),
         };
         basis.validate()?;
         Ok(basis)

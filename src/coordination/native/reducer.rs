@@ -11,12 +11,15 @@ pub(super) struct State {
     pub batch: Option<SelectedBatchAuthority>,
     pub freshness: u64,
     pub slots: BTreeMap<Caller, Slot>,
-    // ARC-0036 owns integration of verified import/consumption. There is no data
-    // setter or import verb here. Tests construct predecessor states explicitly.
+    // Only confirmed typed services populate consumption/decision history.
+    // Native result import establishes availability, never review or acceptance.
     pub contributions: Vec<Contribution>,
     pub exclusions: Vec<Exclusion>,
     pub candidate: Option<CandidateBinding>,
     pub consumed_vector: Option<CompositionVector>,
+    pub pending_vectors: BTreeMap<Caller, CompositionVector>,
+    pub consumptions: Vec<(ExactRef, ConsumptionRecord, Vec<SourceCheckData>)>,
+    pub decisions: Vec<(ExactRef, DecisionRecord, Vec<SourceCheckData>)>,
 }
 #[derive(Clone)]
 pub(super) struct Slot {
@@ -27,10 +30,14 @@ pub(super) struct Slot {
     pub effects: Vec<PrepareEffect>,
     pub claims: Vec<(ExactRef, RecordClaim)>,
     pub unknown: Option<UnknownReason>,
+    pub unknown_at: Option<u64>,
     pub facts: Facts,
 }
 #[derive(Clone)]
 pub(super) struct Facts {
+    pub receipts: Vec<Value>,
+    pub store_binding_ref: Option<ExactRef>,
+    pub admission_request: Option<Value>,
     pub reservation: Option<Value>,
     pub admission: Option<Value>,
     pub cancellation: Option<Value>,
@@ -41,6 +48,9 @@ pub(super) struct Facts {
 impl Default for Facts {
     fn default() -> Self {
         Self {
+            receipts: vec![],
+            store_binding_ref: None,
+            admission_request: None,
             reservation: None,
             admission: None,
             cancellation: None,
@@ -66,6 +76,11 @@ impl Slot {
         self.open()
             && self
                 .facts
+                .observation
+                .as_ref()
+                .is_none_or(|o| self.observation_covers_receipts(o))
+            && self
+                .facts
                 .reservation
                 .as_ref()
                 .is_some_and(|r| r["outcome"] == "reserved")
@@ -74,14 +89,22 @@ impl Slot {
     pub fn terminal(&self) -> bool {
         self.unknown.is_none()
             && self.facts.observation.as_ref().is_some_and(|o| {
-                matches!(
-                    o["state"].as_str(),
-                    Some("result_available" | "failed" | "terminated")
-                ) && matches!(
-                    o["local_termination"].as_str(),
-                    Some("observed" | "observed_no_execution")
-                )
+                self.observation_covers_receipts(o)
+                    && matches!(
+                        o["state"].as_str(),
+                        Some("result_available" | "failed" | "terminated")
+                    )
+                    && matches!(
+                        o["local_termination"].as_str(),
+                        Some("observed" | "observed_no_execution")
+                    )
             })
+    }
+    pub fn observation_covers_receipts(&self, o: &Value) -> bool {
+        self.facts
+            .receipts
+            .iter()
+            .all(|r| o["authority_revision"].as_u64() >= r["authority_revision"].as_u64())
     }
     pub fn proven_no_execution(&self) -> bool {
         self.unknown.is_none()
@@ -256,6 +279,11 @@ impl State {
     ) -> Result<(), Reason> {
         let control = request.control().map_err(|_| Reason::SchemaInvalid)?;
         match control {
+            Control::ImportNative(_)
+            | Control::Consume(_)
+            | Control::Exclude(_)
+            | Control::Verify(_)
+            | Control::HumanDecision(_) => return Err(Reason::Unauthorized),
             Control::BindBatch(p) => {
                 if !checks.is_empty() {
                     return Err(Reason::SchemaInvalid);
@@ -306,6 +334,11 @@ impl State {
                     if p.previous_attempt_id.as_ref()
                         != Some(&previous.declaration.caller.attempt_id)
                         || !(previous.terminal() || previous.proven_no_execution())
+                        || previous.facts.observation.as_ref().is_some_and(|o| {
+                            o["observed_at_unix_ms"]
+                                .as_u64()
+                                .is_some_and(|at| at > request.at_unix_ms)
+                        })
                     {
                         return Err(Reason::NativeUnknown);
                     }
@@ -339,6 +372,12 @@ impl State {
                     }
                     None
                 };
+                let frozen = if p.purpose == Purpose::Compose && p.selection.is_some() {
+                    Some(self.composition(&p.caller, revision)?)
+                } else {
+                    None
+                };
+                let who = p.caller.clone();
                 self.slots.insert(
                     p.caller.clone(),
                     Slot {
@@ -349,9 +388,13 @@ impl State {
                         effects: vec![],
                         claims: vec![],
                         unknown: None,
+                        unknown_at: None,
                         facts: Facts::default(),
                     },
                 );
+                if let Some(vector) = frozen {
+                    self.pending_vectors.insert(who, vector);
+                }
             }
             Control::FinalizeSlot(p) => {
                 let target = self.target(&p)?;
@@ -370,6 +413,10 @@ impl State {
                 s.revision = target;
                 s.selection = Some(p.selection);
                 s.check = Some(check);
+                if purpose == Purpose::Compose {
+                    let vector = self.composition(&p.caller, target)?;
+                    self.pending_vectors.insert(p.caller.clone(), vector);
+                }
                 // Facts (R, native IDs and real capacity) are deliberately untouched.
             }
             Control::PrepareEffect(p) => {
@@ -449,6 +496,7 @@ impl State {
                     return Err(Reason::SchemaInvalid);
                 }
                 s.unknown = Some(p.reason);
+                s.unknown_at = Some(request.at_unix_ms);
             }
             Control::RecordClaim(p) => {
                 let s = self
@@ -492,7 +540,9 @@ pub(super) fn selected_checks(
     r: &Request,
     caller: &TrustedCoordinationCaller,
     validated_profile: Option<&crate::native_profile::NativeProfile>,
+    response_bound: Option<&ReceiptResponseBound>,
 ) -> Result<Vec<SourceCheckData>, Reason> {
+    super::semantics::dependencies(state, r, caller)?;
     let control = r.control().map_err(|_| Reason::SchemaInvalid)?;
     let (who, revision, selection, profile_ref, scope_ref) = match &control {
         Control::DeclareSlot(p) => {
@@ -553,6 +603,13 @@ pub(super) fn selected_checks(
             {
                 return Err(Reason::BindingMismatch);
             }
+            let bound = response_bound.ok_or(Reason::ProfileUnqualified)?;
+            bound
+                .validate(profile, req)
+                .map_err(|_| Reason::ProfileUnqualified)?;
+            bound
+                .preflight(profile, &r.authority_id)
+                .map_err(|_| Reason::StorageLimit)?;
             match p.operation {
                 PilotOperation::Reserve => {
                     if req["payload"]["purpose"] != json!(s.declaration.purpose) {
@@ -601,9 +658,20 @@ pub(super) fn selected_checks(
                     {
                         return Err(Reason::BindingMismatch);
                     }
-                    // No effect-specific consent capability is installed by ARC-0034.
-                    // The registry and profile are historical-read selections only.
-                    return Err(Reason::ProfileUnqualified);
+                    caller
+                        .host
+                        .admission_consent(&p.caller, s.revision)
+                        .and_then(|consent| {
+                            consent.authorize(profile, req, s.revision, selection, r.at_unix_ms)
+                        })
+                        .map_err(|_| Reason::ProfileUnqualified)?;
+                    (
+                        &p.caller,
+                        s.revision,
+                        selection,
+                        &s.declaration.profile_ref,
+                        &s.declaration.scope_ref,
+                    )
                 }
             }
         }
@@ -649,6 +717,19 @@ pub(super) fn selected_checks(
     {
         return Err(Reason::DependencyBlocked);
     }
+    if pin.role.purpose == "verify" {
+        let context: Value = serde_json::from_str(
+            packet["context_utf8"]
+                .as_str()
+                .ok_or(Reason::BindingMismatch)?,
+        )
+        .map_err(|_| Reason::BindingMismatch)?;
+        super::semantics::verifier_context(
+            state,
+            state.candidate.as_ref().ok_or(Reason::DependencyBlocked)?,
+            &context,
+        )?;
+    }
     if manifest["caller"] != json!(who)
         || manifest["assignment_revision"] != revision
         || manifest["selection_basis_ref"] != json!(pin.role.source_constraints_ref)
@@ -672,5 +753,6 @@ pub(super) fn selected_checks(
     {
         return Err(Reason::SourceBlocked);
     }
+    super::semantics::preflight_control(state, r, &check, caller)?;
     Ok(vec![check])
 }

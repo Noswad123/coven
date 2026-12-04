@@ -1,3 +1,6 @@
+pub(super) use super::responses::ReceiptResponseBound;
+#[cfg(test)]
+pub(super) use super::responses::{ReceiptBoundAuthority, ReceiptResponseProducer};
 use super::{types::*, *};
 use crate::{
     native_delivery::{
@@ -81,11 +84,48 @@ pub(crate) struct SelectedSources<'a> {
 /// All callbacks are trusted in-crate wiring; there is no public implementation
 /// trait, actor-name constructor, JSON catalog or default approval.
 pub(crate) trait CoordinationHost {
+    /// Source-qualified producer guarantee, not an inferred wire/schema limit.
+    /// Pure capability enrollment only; absent approval fails new preflight.
+    fn receipt_response_bound(
+        &self,
+        _profile: &NativeProfile,
+        _request: &serde_json::Value,
+    ) -> crate::Result<ReceiptResponseBound> {
+        Err(crate::Error("receipt_response_guarantee_absent"))
+    }
+    fn admission_consent(
+        &self,
+        _caller: &Caller,
+        _revision: u64,
+    ) -> crate::Result<&dyn AdmissionConsent> {
+        Err(crate::Error("admission_consent_absent"))
+    }
+    fn selected_profile(
+        &self,
+        control: &Control,
+        reference: &ExactRef,
+    ) -> crate::Result<&NativeProfile> {
+        match control {
+            Control::ImportNative(p) => self.import_profile(p),
+            _ => self.profile(reference),
+        }
+    }
     /// Authorize the exact selected control operation and its trusted timestamp.
     /// Historical exact-key confirmation is not an execution-readiness check.
     fn authorize_control(&self, request: &Request, operation: &Control) -> crate::Result<()>;
     fn authorize_read(&self, authority: &str) -> crate::Result<()>;
     fn profile(&self, reference: &ExactRef) -> crate::Result<&NativeProfile>;
+    /// Select exact historical read authority, including the attempt omitted
+    /// from ProfileData's hash. This must be a pure capability lookup.
+    fn import_profile(&self, _metadata: &ImportMetadata) -> crate::Result<&NativeProfile> {
+        Err(crate::Error("import_profile_unselected"))
+    }
+    fn result_store(
+        &self,
+        _header: &ImportHeader,
+    ) -> crate::Result<&std::cell::RefCell<crate::native_sources::artifacts::ArtifactStore>> {
+        Err(crate::Error("import_result_store_unselected"))
+    }
     /// Local bounded source selection only. Must not call the native runtime or
     /// acquire the workspace guard. Target revision has already been checked.
     fn sources(
@@ -94,6 +134,103 @@ pub(crate) trait CoordinationHost {
         target_revision: u64,
         now: u64,
     ) -> crate::Result<SelectedSources<'_>>;
+}
+/// An explicit host-selected effect-specific capability, never a wire boolean.
+pub(crate) trait AdmissionConsent {
+    fn authorize(
+        &self,
+        profile: &NativeProfile,
+        request: &serde_json::Value,
+        assignment_revision: u64,
+        selection: &Selection,
+        now: u64,
+    ) -> crate::Result<()>;
+}
+/// Independently provisioned local review authority. Historical authorization
+/// must not be an execution-readiness or horizon-refresh check.
+pub(crate) trait SemanticAuthority {
+    fn authorize(&self, request: &Request) -> crate::Result<()>;
+}
+struct SemanticGrant {
+    root: PathBuf,
+    workspace: Workspace,
+    root_identity: crate::native_profile::FileIdentity,
+    authority: String,
+    batch_ref: ExactRef,
+    operator_ref: ExactRef,
+    host: Box<dyn SemanticAuthority>,
+}
+macro_rules! grant {
+    ($name:ident) => {
+        pub struct $name(SemanticGrant);
+        impl $name {
+            pub(crate) fn provision(
+                guard: &WorkspaceGuard,
+                caller: &TrustedCoordinationCaller,
+                batch_ref: ExactRef,
+                operator_ref: ExactRef,
+                host: Box<dyn SemanticAuthority>,
+            ) -> crate::Result<Self> {
+                caller.binding(guard)?;
+                batch_ref.validate()?;
+                operator_ref.validate()?;
+                require(caller.batch(&batch_ref).is_some(), "unauthorized")?;
+                Ok(Self(SemanticGrant {
+                    root: caller.root.clone(),
+                    workspace: caller.workspace.clone(),
+                    root_identity: caller.root_identity.clone(),
+                    authority: caller.authority.clone(),
+                    batch_ref,
+                    operator_ref,
+                    host,
+                }))
+            }
+        }
+    };
+}
+grant!(TrustedContributionReview);
+grant!(TrustedIndependentReview);
+grant!(TrustedHumanDecision);
+grant!(TrustedRunOwner);
+#[derive(Clone, Copy)]
+pub(super) enum SemanticAuthorization<'a> {
+    Consume(&'a TrustedContributionReview),
+    Verify(&'a TrustedIndependentReview),
+    Human(&'a TrustedHumanDecision),
+    Exclude(&'a TrustedRunOwner),
+}
+impl SemanticAuthorization<'_> {
+    fn grant(&self) -> &SemanticGrant {
+        match self {
+            Self::Consume(g) => &g.0,
+            Self::Verify(g) => &g.0,
+            Self::Human(g) => &g.0,
+            Self::Exclude(g) => &g.0,
+        }
+    }
+    pub fn authorize(&self, r: &Request, caller: &TrustedCoordinationCaller) -> crate::Result<()> {
+        let g = self.grant();
+        require(
+            matches!(
+                (self, &r.control),
+                (Self::Consume(_), Control::Consume(_))
+                    | (Self::Verify(_), Control::Verify(_))
+                    | (Self::Human(_), Control::HumanDecision(_))
+                    | (Self::Exclude(_), Control::Exclude(_))
+            ) && g.root == caller.root
+                && g.workspace == caller.workspace
+                && g.root_identity == caller.root_identity
+                && g.authority == r.authority_id,
+            "unauthorized",
+        )?;
+        g.host.authorize(r)
+    }
+    pub fn operator(&self) -> &ExactRef {
+        &self.grant().operator_ref
+    }
+    pub fn batch(&self) -> &ExactRef {
+        &self.grant().batch_ref
+    }
 }
 /// A complete durable-inventory obligation, not a process-local snapshot claim.
 /// The host must bind its durable ownership records to ALL these selected pins,

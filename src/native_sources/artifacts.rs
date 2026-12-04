@@ -390,6 +390,31 @@ pub struct ArtifactStore {
     leaves: Vec<Leaf>,
     budget: ArtifactBudget,
 }
+/// Ownership DATA supplied to the independently selected durable owner host.
+/// Neither this value nor matching filesystem bytes can authorize restoration.
+pub(crate) struct OwnedRawLeaf {
+    pub reference: ExactRef,
+    pub bytes: usize,
+    pub file_identity: Value,
+    pub committed: bool,
+}
+pub(crate) struct RawOwnershipRequirement<'a> {
+    pub root: &'a Path,
+    pub workspace: &'a Workspace,
+    pub authority_id: &'a str,
+    pub root_identity: &'a Value,
+    pub directory: &'a Path,
+    pub directory_identity: &'a Value,
+    pub leaves: &'a [OwnedRawLeaf],
+    pub history_tip: &'a ExactRef,
+    pub inventory: BudgetInventory,
+}
+/// Must check independently selected durable intent/publication/sync records,
+/// full frozen selection and exact causal tip. Catalogs, scans and names alone
+/// cannot establish prior ownership. Missing or unresolved ownership must fail.
+pub(crate) trait RawInventoryHost {
+    fn validate_owned(&self, required: &RawOwnershipRequirement<'_>) -> Result<()>;
+}
 fn identity(path: &Path) -> Result<Value> {
     #[cfg(unix)]
     {
@@ -416,6 +441,104 @@ fn binding(root: &Path, expected: &Workspace) -> Result<()> {
     )
 }
 impl ArtifactStore {
+    /// Known-owned restoration only, with independent durable owner approval.
+    /// Ordinary provision retains its strict existing-directory refusal.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn restore_owned(
+        guard: &WorkspaceGuard,
+        expected: Workspace,
+        authority: &str,
+        name: &str,
+        frozen_root: Value,
+        frozen_directory: Value,
+        leaves: Vec<OwnedRawLeaf>,
+        history_tip: &ExactRef,
+        budget: ArtifactBudget,
+        host: &impl RawInventoryHost,
+    ) -> Result<Self> {
+        guard.validate_for(guard.root())?;
+        binding(guard.root(), &expected)?;
+        require(
+            !authority.is_empty() && authority.len() <= 128 && authority.is_ascii(),
+            "native_sources_authority",
+        )?;
+        exact(history_tip)?;
+        require(
+            !name.is_empty()
+                && name.len() <= 128
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "native_sources_storage_name",
+        )?;
+        require(
+            !leaves.is_empty() && leaves.len() <= 4 && leaves.iter().all(|l| l.bytes <= MIB),
+            "native_sources_artifact_limit",
+        )?;
+        let directory = Path::new("state/coordination-native-v1").join(format!("raw-{name}"));
+        let target = crate::read_fs::managed(guard.root(), &directory, true)?;
+        require(
+            identity(guard.root())? == frozen_root && identity(&target)? == frozen_directory,
+            "native_sources_storage_identity",
+        )?;
+        let inventory = budget.inventory(guard)?;
+        require(
+            inventory.selected.0 >= leaves.len()
+                && inventory.selected.1 >= leaves.iter().map(|l| l.bytes).sum::<usize>(),
+            "native_sources_inventory_incomplete",
+        )?;
+        let mut restored = Vec::new();
+        for (index, leaf) in leaves.iter().enumerate() {
+            exact(&leaf.reference)?;
+            let relative = directory.join(format!("{index}.raw"));
+            let selected = context_packets::read_selected(
+                guard
+                    .root()
+                    .to_str()
+                    .ok_or(crate::Error("native_sources_storage_path"))?,
+                relative
+                    .to_str()
+                    .ok_or(crate::Error("native_sources_storage_path"))?,
+                MIB,
+            )?;
+            require(
+                selected.root_identity == frozen_root
+                    && selected.file_identity == leaf.file_identity
+                    && selected.bytes.len() == leaf.bytes
+                    && codec::bytes_hash(&selected.bytes) == leaf.reference.sha256,
+                "native_sources_artifact_changed",
+            )?;
+            restored.push(Leaf {
+                selected: SelectedRaw {
+                    reference: leaf.reference.clone(),
+                    bytes: leaf.bytes,
+                },
+                published: Some(selected),
+                attempted: true,
+                settled: leaf.committed,
+            });
+        }
+        host.validate_owned(&RawOwnershipRequirement {
+            root: guard.root(),
+            workspace: &expected,
+            authority_id: authority,
+            root_identity: &frozen_root,
+            directory: &directory,
+            directory_identity: &frozen_directory,
+            leaves: &leaves,
+            history_tip,
+            inventory,
+        })?;
+        let store = Self {
+            root: guard.root().to_owned(),
+            binding: expected,
+            root_identity: frozen_root,
+            directory,
+            directory_identity: frozen_directory,
+            leaves: restored,
+            budget,
+        };
+        store.validate(guard)?;
+        Ok(store)
+    }
     /// Explicit mutation only. The parent K directory and workspace/epoch must
     /// already exist. A new owned directory cannot adopt preexisting leaves.
     pub(crate) fn provision(
@@ -505,6 +628,79 @@ impl ArtifactStore {
         bytes: &[u8],
         io: &impl EvidenceIo,
     ) -> Result<(RawArtifact, Delivery)> {
+        self.materialize_inner(guard, index, bytes, io, None)
+    }
+    /// Transfer this exact shared-budget admission hold into a selected generic
+    /// raw leaf. This API grants no native provenance and never adopts a file.
+    pub(crate) fn materialize_reserved(
+        &mut self,
+        guard: &WorkspaceGuard,
+        reference: &ExactRef,
+        bytes: &[u8],
+        reservation: &mut BudgetReservation,
+    ) -> Result<(RawArtifact, Delivery)> {
+        self.materialize_reserved_with(
+            guard,
+            reference,
+            bytes,
+            reservation,
+            &storage::SystemEvidenceIo,
+        )
+    }
+    pub(crate) fn materialize_reserved_with(
+        &mut self,
+        guard: &WorkspaceGuard,
+        reference: &ExactRef,
+        bytes: &[u8],
+        reservation: &mut BudgetReservation,
+        io: &impl EvidenceIo,
+    ) -> Result<(RawArtifact, Delivery)> {
+        require(
+            Rc::ptr_eq(&self.budget.0, &reservation.budget.0),
+            "native_sources_foreign_budget",
+        )?;
+        let index = self
+            .leaves
+            .iter()
+            .position(|l| &l.selected.reference == reference)
+            .ok_or(crate::Error("native_sources_raw_not_selected"))?;
+        self.materialize_inner(guard, index, bytes, io, Some(reservation))
+    }
+    pub(crate) fn confirm_owned(
+        &mut self,
+        guard: &WorkspaceGuard,
+        reference: &ExactRef,
+        bytes: &[u8],
+    ) -> Result<(RawArtifact, Delivery)> {
+        self.confirm_owned_with(guard, reference, bytes, &storage::SystemEvidenceIo)
+    }
+    pub(crate) fn published(&self, reference: &ExactRef) -> bool {
+        self.leaves
+            .iter()
+            .any(|l| &l.selected.reference == reference && l.published.is_some())
+    }
+    pub(crate) fn confirm_owned_with(
+        &mut self,
+        guard: &WorkspaceGuard,
+        reference: &ExactRef,
+        bytes: &[u8],
+        io: &impl EvidenceIo,
+    ) -> Result<(RawArtifact, Delivery)> {
+        let index = self
+            .leaves
+            .iter()
+            .position(|l| &l.selected.reference == reference && l.published.is_some())
+            .ok_or(crate::Error("native_sources_raw_not_owned"))?;
+        self.materialize_with(guard, index, bytes, io)
+    }
+    fn materialize_inner(
+        &mut self,
+        guard: &WorkspaceGuard,
+        index: usize,
+        bytes: &[u8],
+        io: &impl EvidenceIo,
+        reservation: Option<&mut BudgetReservation>,
+    ) -> Result<(RawArtifact, Delivery)> {
         self.validate(guard)?;
         let leaf = self
             .leaves
@@ -552,7 +748,12 @@ impl ArtifactStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             _ => return Err(crate::Error("native_sources_foreign_leaf")),
         }
-        self.budget.reserve(guard, bytes.len(), bytes.len())?;
+        let mut transferred = if let Some(reservation) = reservation {
+            Some(reservation.publication(guard, bytes.len(), false)?)
+        } else {
+            self.budget.reserve(guard, bytes.len(), bytes.len())?;
+            None
+        };
         self.leaves[index].attempted = true;
         // Track cleanup even on failed publication. The shared primitive otherwise
         // deliberately ignores cleanup errors, so assuming release would undercount.
@@ -564,11 +765,19 @@ impl ArtifactStore {
         let publication = storage::publish_new_with(guard, &relative, bytes, &tracked);
         if publication.is_err() && !tracked.created.get() {
             // No entry or write was possible; undo only this attempt's charges.
-            self.budget.temp_removed(bytes.len());
-            self.budget.0.borrow_mut().reserved -= bytes.len();
+            if let Some(charge) = transferred.take() {
+                charge.rollback_uncreated(guard)?;
+            } else {
+                self.budget.temp_removed(bytes.len());
+                self.budget.0.borrow_mut().reserved -= bytes.len();
+            }
             self.leaves[index].attempted = false;
         } else if tracked.removed.get() {
-            self.budget.temp_removed(bytes.len());
+            if let Some(charge) = &mut transferred {
+                charge.cleaned(guard)?;
+            } else {
+                self.budget.temp_removed(bytes.len());
+            }
         }
         let delivery = publication?;
         self.validate(guard)?;
@@ -580,7 +789,11 @@ impl ArtifactStore {
         )?;
         self.leaves[index].published = Some(observed);
         if delivery == Delivery::Committed {
-            self.budget.committed(bytes.len());
+            if let Some(charge) = &mut transferred {
+                charge.committed(guard)?;
+            } else {
+                self.budget.committed(bytes.len());
+            }
             self.leaves[index].settled = true;
         }
         Ok((artifact, delivery))
@@ -629,6 +842,66 @@ mod tests {
     fn usage(b: &ArtifactBudget) -> (usize, usize, usize) {
         let b = b.0.borrow();
         (b.retained, b.reserved, b.temps)
+    }
+    #[test]
+    fn reserved_result_leaf_transfers_once_at_capacity_and_precreation_denial_keeps_original_hold()
+    {
+        let f = WorkspaceFixture::new();
+        let body = vec![b'r'; MIB];
+        let b = ArtifactBudget::provision(&f.guard, 62 * MIB, MIB, 15, 16, (0, 0)).unwrap();
+        let mut store = ArtifactStore::provision(
+            &f.guard,
+            f.binding.clone(),
+            "reserved-result",
+            vec![selected(&body)],
+            b.clone(),
+        )
+        .unwrap();
+        let before = b.inventory(&f.guard).unwrap();
+        assert!(store.materialize(&f.guard, 0, &body).is_err());
+        assert_eq!(b.inventory(&f.guard).unwrap(), before);
+        let mut hold = b.claim_metadata(&f.guard, MIB, 0).unwrap();
+        assert!(
+            store
+                .materialize_reserved_with(
+                    &f.guard,
+                    &raw_ref(&body),
+                    &body,
+                    &mut hold,
+                    &TemporaryFailure
+                )
+                .is_err()
+        );
+        assert_eq!(b.inventory(&f.guard).unwrap(), before);
+        drop(hold);
+        let mut hold = b.claim_metadata(&f.guard, MIB, 0).unwrap();
+        let foreign = ArtifactBudget::provision(&f.guard, 0, MIB, 0, 0, (0, 0)).unwrap();
+        let mut foreign_hold = foreign.claim_metadata(&f.guard, MIB, 0).unwrap();
+        assert!(
+            store
+                .materialize_reserved(&f.guard, &raw_ref(&body), &body, &mut foreign_hold)
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .materialize_reserved(&f.guard, &raw_ref(&body), &body, &mut hold)
+                .unwrap()
+                .1,
+            Delivery::Committed
+        );
+        let after = b.inventory(&f.guard).unwrap();
+        assert_eq!(after.retained, before.retained + MIB);
+        assert_eq!(after.reserved, 0);
+        assert_eq!(after.temps, 15);
+        assert_eq!(after.frames, 16);
+        assert_eq!(
+            store
+                .confirm_owned(&f.guard, &raw_ref(&body), &body)
+                .unwrap()
+                .1,
+            Delivery::Committed
+        );
+        assert_eq!(b.inventory(&f.guard).unwrap(), after);
     }
     #[test]
     fn metadata_headroom_transfer_and_uncreated_denial_at_fifteen_temps() {
@@ -762,6 +1035,82 @@ mod tests {
     struct PublicationFailure {
         stage: u8,
         cleanup_fails: bool,
+    }
+    #[test]
+    fn reserved_result_uncertainty_keeps_hold_and_only_confirmed_leaf_settles_it() {
+        let f = WorkspaceFixture::new();
+        let b = ArtifactBudget::provision(&f.guard, 17, MIB, 0, 16, (0, 0)).unwrap();
+        let mut store = ArtifactStore::provision(
+            &f.guard,
+            f.binding.clone(),
+            "reserved-uncertain",
+            vec![selected(b"abc")],
+            b.clone(),
+        )
+        .unwrap();
+        let mut hold = b.claim_metadata(&f.guard, MIB, 0).unwrap();
+        assert_eq!(
+            store
+                .materialize_reserved_with(
+                    &f.guard,
+                    &raw_ref(b"abc"),
+                    b"abc",
+                    &mut hold,
+                    &Uncertain
+                )
+                .unwrap()
+                .1,
+            Delivery::DurabilityUncertain
+        );
+        assert_eq!(usage(&b), (17, MIB, 0));
+        drop(hold);
+        assert_eq!(
+            store
+                .confirm_owned(&f.guard, &raw_ref(b"abc"), b"abc")
+                .unwrap()
+                .1,
+            Delivery::Committed
+        );
+        assert_eq!(usage(&b), (20, MIB - 3, 0));
+        for cleanup_fails in [false, true] {
+            let b = ArtifactBudget::provision(&f.guard, 17, MIB, 0, 16, (0, 0)).unwrap();
+            let mut store = ArtifactStore::provision(
+                &f.guard,
+                f.binding.clone(),
+                if cleanup_fails {
+                    "reserved-orphan"
+                } else {
+                    "reserved-failure"
+                },
+                vec![selected(b"abc")],
+                b.clone(),
+            )
+            .unwrap();
+            let mut hold = b.claim_metadata(&f.guard, MIB, 0).unwrap();
+            assert!(
+                store
+                    .materialize_reserved_with(
+                        &f.guard,
+                        &raw_ref(b"abc"),
+                        b"abc",
+                        &mut hold,
+                        &PublicationFailure {
+                            stage: 2,
+                            cleanup_fails
+                        }
+                    )
+                    .is_err()
+            );
+            assert_eq!(
+                usage(&b),
+                if cleanup_fails {
+                    (20, MIB, 1)
+                } else {
+                    (17, MIB, 0)
+                }
+            );
+            assert!(store.materialize(&f.guard, 0, b"abc").is_err());
+        }
     }
     impl EvidenceIo for PublicationFailure {
         fn write(&self, file: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {

@@ -201,8 +201,7 @@ pub(super) fn load(caller: &TrustedCoordinationCaller) -> NativeResult<History> 
                     || hash(Domain::Request, r)? != f.request_ref
                     || h.entries.contains_key(&r.request_id)
                     || record.kind != r.operation()
-                    || record.payload != corrupt(r.payload())?
-                    || record.source_checks.len() > 1
+                    || super::imports::validate_record(r, record).is_err()
                 {
                     return Err(Error::new(Reason::AuthorityCorrupt));
                 }
@@ -213,7 +212,7 @@ pub(super) fn load(caller: &TrustedCoordinationCaller) -> NativeResult<History> 
                     return Err(Error::new(Reason::AuthorityCorrupt));
                 }
                 let mut next = h.state.clone();
-                let result = next.reduce(r, &record.source_checks, caller);
+                let result = super::imports::reduce_record(&mut next, r, record, caller);
                 if receipt.outcome == Outcome::Recorded && result.is_err() {
                     return Err(Error::new(Reason::AuthorityCorrupt));
                 }
@@ -254,6 +253,25 @@ pub(super) fn load(caller: &TrustedCoordinationCaller) -> NativeResult<History> 
                         2 * MIB + usize::from(p.operation == PilotOperation::Admit) * MIB;
                     h.holds_frames += 8;
                 }
+                if matches!(r.control, Control::ImportNative(_)) {
+                    let pending = Entry {
+                        stage: f.clone(),
+                        stage_bytes: raw.clone(),
+                        stage_ref: frame_ref.clone(),
+                        confirmed: false,
+                    };
+                    let cost = raw.len() + encoded(&confirmation(&pending))?.len();
+                    super::imports::check_headroom(&h, r, record, cost)
+                        .map_err(|_| Error::new(Reason::AuthorityCorrupt))?;
+                    h.holds_bytes = h
+                        .holds_bytes
+                        .checked_sub(cost)
+                        .ok_or_else(|| Error::new(Reason::AuthorityCorrupt))?;
+                    h.holds_frames = h
+                        .holds_frames
+                        .checked_sub(2)
+                        .ok_or_else(|| Error::new(Reason::AuthorityCorrupt))?;
+                }
                 h.entries.insert(
                     r.request_id.clone(),
                     Entry {
@@ -281,13 +299,13 @@ pub(super) fn load(caller: &TrustedCoordinationCaller) -> NativeResult<History> 
                     return Err(Error::new(Reason::AuthorityCorrupt));
                 }
                 if e.stage.receipt.as_ref().unwrap().outcome == Outcome::Recorded {
-                    h.state
-                        .reduce(
-                            e.stage.request.as_ref().unwrap(),
-                            &e.stage.record.as_ref().unwrap().source_checks,
-                            caller,
-                        )
-                        .map_err(|_| Error::new(Reason::AuthorityCorrupt))?;
+                    super::imports::reduce_record(
+                        &mut h.state,
+                        e.stage.request.as_ref().unwrap(),
+                        e.stage.record.as_ref().unwrap(),
+                        caller,
+                    )
+                    .map_err(|_| Error::new(Reason::AuthorityCorrupt))?;
                 }
                 e.confirmed = true;
             }
@@ -364,7 +382,7 @@ pub(super) fn confirmation(e: &Entry) -> Frame {
     }
 }
 
-/// Selected metadata authority. No method imports native facts or starts work.
+/// Selected metadata/evidence authority. No method starts native work.
 pub struct NativeCoordination {
     caller: TrustedCoordinationCaller,
     // Charges stay alive across retry, never refunded by Drop. A restart instead
@@ -403,7 +421,107 @@ impl NativeCoordination {
         raw: &[u8],
         io: &impl EvidenceIo,
     ) -> NativeResult<MutationReport> {
+        self.apply_evidence(raw, None, None, io)
+    }
+    pub fn consume(
+        &mut self,
+        request: Request,
+        grant: &TrustedContributionReview,
+    ) -> NativeResult<MutationReport> {
+        self.service_with(
+            &request,
+            SemanticAuthorization::Consume(grant),
+            &storage::SystemEvidenceIo,
+        )
+    }
+    pub fn exclude(
+        &mut self,
+        request: Request,
+        grant: &TrustedRunOwner,
+    ) -> NativeResult<MutationReport> {
+        self.service_with(
+            &request,
+            SemanticAuthorization::Exclude(grant),
+            &storage::SystemEvidenceIo,
+        )
+    }
+    pub fn verify(
+        &mut self,
+        request: Request,
+        grant: &TrustedIndependentReview,
+    ) -> NativeResult<MutationReport> {
+        self.service_with(
+            &request,
+            SemanticAuthorization::Verify(grant),
+            &storage::SystemEvidenceIo,
+        )
+    }
+    pub fn human_decision(
+        &mut self,
+        request: Request,
+        grant: &TrustedHumanDecision,
+    ) -> NativeResult<MutationReport> {
+        self.service_with(
+            &request,
+            SemanticAuthorization::Human(grant),
+            &storage::SystemEvidenceIo,
+        )
+    }
+    pub(super) fn service_with(
+        &mut self,
+        request: &Request,
+        grant: SemanticAuthorization<'_>,
+        io: &impl EvidenceIo,
+    ) -> NativeResult<MutationReport> {
+        grant
+            .authorize(request, &self.caller)
+            .map_err(|_| Error::new(Reason::Unauthorized))?;
+        self.apply_evidence(&encoded(request)?, None, Some(grant), io)
+    }
+    pub fn import_native(
+        &mut self,
+        header: ImportHeader,
+        evidence: &crate::native_profile::VerifiedNativeEvidence,
+    ) -> NativeResult<MutationReport> {
+        self.import_with(header, evidence, &storage::SystemEvidenceIo)
+    }
+    pub(super) fn import_with(
+        &mut self,
+        header: ImportHeader,
+        evidence: &crate::native_profile::VerifiedNativeEvidence,
+        io: &impl EvidenceIo,
+    ) -> NativeResult<MutationReport> {
+        let metadata = ImportMetadata {
+            header: header.clone(),
+            proof_selector: evidence.record()["selector"].clone(),
+            proof_key_ref: serde_json::from_value(evidence.proof_key_ref().clone())
+                .map_err(|_| Error::new(Reason::BindingMismatch))?,
+        };
+        let request = Request {
+            contract: header.contract,
+            authority_id: header.authority_id,
+            request_id: header.request_id,
+            expected_revision: header.expected_revision,
+            at_unix_ms: header.at_unix_ms,
+            control: Control::ImportNative(Box::new(metadata)),
+        };
+        self.apply_evidence(&encoded(&request)?, Some(evidence), None, io)
+    }
+    fn apply_evidence(
+        &mut self,
+        raw: &[u8],
+        evidence: Option<&crate::native_profile::VerifiedNativeEvidence>,
+        grant: Option<SemanticAuthorization<'_>>,
+        io: &impl EvidenceIo,
+    ) -> NativeResult<MutationReport> {
         let r = Request::decode(raw).map_err(|_| Error::new(Reason::SchemaInvalid))?;
+        let importing = matches!(r.control, Control::ImportNative(_));
+        if r.control.semantic() && grant.is_none() {
+            return Err(Error::new(Reason::Unauthorized));
+        }
+        if importing && evidence.is_none() {
+            return Err(Error::new(Reason::Unauthorized));
+        }
         if r.authority_id != self.caller.authority {
             return Err(Error::new(Reason::Unauthorized));
         }
@@ -416,19 +534,31 @@ impl NativeCoordination {
         let guard = storage_error(WorkspaceGuard::existing(&self.caller.root, WAIT))?;
         storage_error(self.caller.binding(&guard))?;
         let h = load(&self.caller)?;
-        if let Some(e) = h.entries.get(&r.request_id) {
-            return self.replay(&guard, &h, e, &r, io);
+        if let Some(e) = h.entries.get(&r.request_id)
+            && !importing
+        {
+            return self.replay(&guard, &h, e, &r, io, None);
         }
-        if self.blocked || !self.pending_charges.is_empty() {
+        if importing
+            && let Some(e) = h.entries.get(&r.request_id)
+            && e.stage.request.as_ref() != Some(&r)
+        {
+            let mut error = Error::new(Reason::KeyConflict);
+            error.prior_receipt_ref =
+                Some(hash(Domain::Receipt, e.stage.receipt.as_ref().unwrap())?);
+            return Err(error);
+        }
+        let historical = h.entries.contains_key(&r.request_id);
+        if !historical && (self.blocked || !self.pending_charges.is_empty()) {
             return Err(Error::new(Reason::StorageUncertain));
         }
-        if h.pending.is_some() {
+        if !historical && h.pending.is_some() {
             return Err(Error::new(Reason::StorageUncertain));
         }
-        if r.expected_revision != h.frames as u64 {
+        if !historical && r.expected_revision != h.frames as u64 {
             return Err(Error::new(Reason::RevisionConflict));
         }
-        if r.at_unix_ms < h.time {
+        if !historical && r.at_unix_ms < h.time {
             return Err(Error::new(Reason::ClockRegression));
         }
         // Precompute overflow/closed state before asking the host for target data.
@@ -436,6 +566,7 @@ impl NativeCoordination {
             h.state.target(p).map_err(Error::new)?;
         }
         let profile_ref = match &control {
+            Control::ImportNative(p) => Some(p.header.profile_ref.clone()),
             Control::DeclareSlot(p) => Some(p.profile_ref.clone()),
             Control::FinalizeSlot(p) => Some(
                 h.state
@@ -458,28 +589,68 @@ impl NativeCoordination {
         drop(guard);
         // This may invoke selected native read I/O. NO workspace guard is held.
         let mut validated_profile = None;
+        let mut fresh_evidence = None;
+        let mut response_bound = None;
         let profile_error = profile_ref.as_ref().and_then(|rf| {
-            self.caller
-                .host
-                .profile(rf)
-                .and_then(|p| {
-                    validated_profile = Some(p);
-                    require(
-                        p.profile_ref() == &serde_json::json!(rf)
-                            && p.store_binding().authority_id == self.caller.authority
-                            && p.store_binding().workspace_binding == self.caller.workspace,
-                        "profile_unqualified",
-                    )?;
-                    p.validate_selected()
-                })
-                .err()
-                .map(|_| Reason::ProfileUnqualified)
+            (match &control {
+                Control::ImportNative(p) => self.caller.host.import_profile(p),
+                _ => self.caller.host.profile(rf),
+            })
+            .and_then(|p| {
+                validated_profile = Some(p);
+                require(
+                    p.profile_ref() == &serde_json::json!(rf)
+                        && p.store_binding().authority_id == self.caller.authority
+                        && p.store_binding().workspace_binding == self.caller.workspace,
+                    "profile_unqualified",
+                )?;
+                if let Some(e) = evidence {
+                    fresh_evidence = Some(
+                        crate::native_profile::NativeVerifier.reverify(
+                            p,
+                            e,
+                            e.record()["verified_at_unix_ms"]
+                                .as_u64()
+                                .ok_or(crate::Error("import_time"))?,
+                        )?,
+                    );
+                    Ok(())
+                } else {
+                    p.validate_selected()?;
+                    if let Control::PrepareEffect(effect) = &control
+                        && let Some(request) =
+                            p.selected_request(effect.operation.name(), &effect.request_ref.id)
+                    {
+                        response_bound = Some(self.caller.host.receipt_response_bound(p, request)?);
+                    }
+                    Ok(())
+                }
+            })
+            .err()
+            .map(|_| Reason::ProfileUnqualified)
         });
+        if importing && profile_error.is_some() {
+            return Err(Error::new(Reason::NativeUnknown));
+        }
         let guard = storage_error(WorkspaceGuard::existing(&self.caller.root, WAIT))?;
         storage_error(self.caller.binding(&guard))?;
         let h = load(&self.caller)?;
         if let Some(e) = h.entries.get(&r.request_id) {
-            return self.replay(&guard, &h, e, &r, io);
+            if importing {
+                super::imports::validate_verified(
+                    &r,
+                    fresh_evidence.as_ref().unwrap(),
+                    validated_profile.unwrap(),
+                    &self.caller,
+                )
+                .map_err(Error::new)?;
+            }
+            let pin = if importing {
+                validated_profile.map(std::ptr::from_ref)
+            } else {
+                None
+            };
+            return self.replay(&guard, &h, e, &r, io, pin);
         }
         if h.pending.is_some() {
             return Err(Error::new(Reason::StorageUncertain));
@@ -498,7 +669,7 @@ impl NativeCoordination {
                 if self
                     .caller
                     .host
-                    .profile(rf)
+                    .selected_profile(&control, rf)
                     .is_ok_and(|selected| std::ptr::eq(validated, selected)) =>
             {
                 None
@@ -515,22 +686,101 @@ impl NativeCoordination {
         if h.frames == 0 && !matches!(control, Control::BindBatch(_)) {
             return Err(Error::new(Reason::AuthorityUnknown));
         }
-        let (checks, external_error) = if let Some(reason) = profile_error {
+        if let Some(grant) = grant
+            && h.state
+                .batch
+                .as_ref()
+                .is_none_or(|b| &b.batch_ref != grant.batch())
+        {
+            return Err(Error::new(Reason::Unauthorized));
+        }
+        let (checks, external_error) = if importing {
+            (vec![], None)
+        } else if let Some(reason) = profile_error {
             (vec![], Some(reason))
         } else {
-            match reducer::selected_checks(&h.state, &r, &self.caller, validated_profile) {
+            match reducer::selected_checks(
+                &h.state,
+                &r,
+                &self.caller,
+                validated_profile,
+                response_bound.as_ref(),
+            ) {
                 Ok(c) => (c, None),
                 Err(e) => (vec![], Some(e)),
             }
         };
-        let record = StoredRecord {
+        let mut record = StoredRecord {
             kind: r.operation().into(),
-            payload: corrupt(r.payload())?,
+            payload: if let Some(e) = &fresh_evidence {
+                e.record().clone()
+            } else {
+                corrupt(r.payload())?
+            },
             source_checks: checks,
         };
+        let mut semantic_error = None;
+        let mut source_pins = vec![];
+        if let Some(grant) = grant {
+            match super::semantics::live_record(&h.state, &r, grant.operator(), &self.caller) {
+                Ok((selected, pins)) => {
+                    record = selected;
+                    source_pins = pins;
+                }
+                Err(reason) => {
+                    record = corrupt(super::semantics::fallback(&r, grant.operator()))?;
+                    semantic_error = Some(reason);
+                }
+            }
+        }
         let mut next = h.state.clone();
-        let reason =
-            external_error.or_else(|| next.reduce(&r, &record.source_checks, &self.caller).err());
+        if importing {
+            super::imports::validate_verified(
+                &r,
+                fresh_evidence.as_ref().unwrap(),
+                validated_profile.unwrap(),
+                &self.caller,
+            )
+            .map_err(Error::new)?;
+            super::imports::validate_operation_profile(
+                &h.state,
+                &r,
+                fresh_evidence.as_ref().unwrap(),
+                validated_profile.unwrap(),
+            )
+            .map_err(Error::new)?;
+        }
+        let reason = semantic_error
+            .or(external_error)
+            .or_else(|| super::imports::reduce_record(&mut next, &r, &record, &self.caller).err());
+        if reason.is_none() {
+            super::semantics::dependencies(&h.state, &r, &self.caller).map_err(Error::new)?;
+        }
+        if let Some(grant) = grant {
+            grant
+                .authorize(&r, &self.caller)
+                .map_err(|_| Error::new(Reason::Unauthorized))?;
+        }
+        super::semantics::pin_sources(&h.state, &r, &self.caller, &source_pins)
+            .map_err(Error::new)?;
+        if let (Some(bound), Some(profile), Control::PrepareEffect(effect)) =
+            (response_bound.as_ref(), validated_profile, &control)
+        {
+            let request = profile
+                .selected_request(effect.operation.name(), &effect.request_ref.id)
+                .ok_or_else(|| Error::new(Reason::BindingMismatch))?;
+            bound
+                .validate(profile, request)
+                .map_err(|_| Error::new(Reason::ProfileUnqualified))?;
+            let selected = self
+                .caller
+                .host
+                .receipt_response_bound(profile, request)
+                .map_err(|_| Error::new(Reason::ProfileUnqualified))?;
+            if !bound.same(&selected) {
+                return Err(Error::new(Reason::ProfileUnqualified));
+            }
+        }
         // Source and inventory callbacks may change host selection. Never borrow
         // their replacement registry, and check selection again AFTER them all.
         if profile_error.is_none()
@@ -538,7 +788,7 @@ impl NativeCoordination {
             && !self
                 .caller
                 .host
-                .profile(rf)
+                .selected_profile(&control, rf)
                 .is_ok_and(|selected| std::ptr::eq(validated, selected))
         {
             return Err(Error::new(Reason::ProfileUnqualified));
@@ -574,7 +824,15 @@ impl NativeCoordination {
         // Reserve complete metadata pair before any entry creation. These bytes
         // transfer to actual usage; they are NOT extra operation headroom.
         let pair_bytes = e.stage_bytes.len() + confirm_bytes.len();
-        let pair = if matches!(control, Control::MarkUnknown(_)) {
+        let pair = if matches!(control, Control::ImportNative(_)) {
+            super::imports::check_headroom(
+                &h,
+                e.stage.request.as_ref().unwrap(),
+                e.stage.record.as_ref().unwrap(),
+                pair_bytes,
+            )?;
+            self.caller.budget.claim_metadata(&guard, pair_bytes, 2)
+        } else if matches!(control, Control::MarkUnknown(_)) {
             if h.stop_frames < 2 || h.stop_bytes < pair_bytes {
                 return Err(Error::new(Reason::StorageLimit));
             }
@@ -584,6 +842,30 @@ impl NativeCoordination {
         }
         .map_err(|_| Error::new(Reason::StorageLimit))?;
         holds.push(pair);
+        if receipt.outcome == Outcome::Recorded
+            && let Some(evidence) = &fresh_evidence
+            && evidence.result_bytes().is_some()
+        {
+            let selected_store =
+                super::imports::materialize(&self.caller, &guard, &h, &control, evidence, io)?;
+            // Materializer and inventory callbacks cannot replace the verified cap.
+            super::imports::validate_verified(
+                e.stage.request.as_ref().unwrap(),
+                evidence,
+                validated_profile.unwrap(),
+                &self.caller,
+            )
+            .map_err(Error::new)?;
+            if let Control::ImportNative(p) = &control
+                && !self
+                    .caller
+                    .host
+                    .result_store(&p.header)
+                    .is_ok_and(|current| std::ptr::eq(selected_store, current))
+            {
+                return Err(Error::new(Reason::StorageUncertain));
+            }
+        }
         if receipt.outcome == Outcome::Recorded
             && let Control::PrepareEffect(p) = &control
         {
@@ -704,6 +986,7 @@ impl NativeCoordination {
         e: &Entry,
         r: &Request,
         io: &impl EvidenceIo,
+        pin: Option<*const crate::native_profile::NativeProfile>,
     ) -> NativeResult<MutationReport> {
         let receipt = e.stage.receipt.as_ref().unwrap().clone();
         if e.stage.request.as_ref() != Some(r) {
@@ -715,6 +998,7 @@ impl NativeCoordination {
             // Missing accounting cannot prevent historical exact-byte sync, but
             // cannot authorize any reservation transfer or successor either.
             let unsettled = inventory(&self.caller, guard, h).ok();
+            self.replay_pin(r, pin)?;
             // Original frozen decision is returned before all CAS/time/readiness
             // checks. No unrelated prefix synchronization or repair is performed.
             let stage = storage_error(storage::confirm_existing_with(
@@ -760,6 +1044,7 @@ impl NativeCoordination {
             });
         }
         let unsettled = inventory(&self.caller, guard, h)?;
+        self.replay_pin(r, pin)?;
         let d = storage_error(storage::confirm_existing_with(
             guard,
             &path(e.stage.revision),
@@ -800,6 +1085,26 @@ impl NativeCoordination {
                 h.frames as u64
             },
         })
+    }
+    fn replay_pin(
+        &self,
+        r: &Request,
+        pin: Option<*const crate::native_profile::NativeProfile>,
+    ) -> NativeResult<()> {
+        if let Some(pin) = pin {
+            let Control::ImportNative(p) = &r.control else {
+                return Err(Error::new(Reason::Unauthorized));
+            };
+            if !self
+                .caller
+                .host
+                .import_profile(p)
+                .is_ok_and(|selected| std::ptr::eq(pin, selected))
+            {
+                return Err(Error::new(Reason::ProfileUnqualified));
+            }
+        }
+        Ok(())
     }
     fn settle(
         &mut self,
@@ -888,7 +1193,12 @@ pub fn lookup(root: &Path, raw: &[u8], caller: &TrustedCoordinationCaller) -> Na
                 }
             })
             .unwrap_or(Publication::Absent),
-        import_metadata: (),
+        import_metadata: e
+            .and_then(|e| e.stage.request.as_ref())
+            .and_then(|r| match &r.control {
+                Control::ImportNative(p) => Some(*p.clone()),
+                _ => None,
+            }),
     })
 }
 pub fn progress(
