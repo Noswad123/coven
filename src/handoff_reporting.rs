@@ -1,6 +1,7 @@
-//! Bounded local publication/reporting. Production delivery is unsupported/manual.
-//! No native transport, scheduler, provider call, or acceptance authority.
+//! Bounded manual/fixture v1 publication. Its behavior is unchanged by `native`.
+//! The separate native extension never grants execution or human acceptance.
 mod delivery;
+pub mod native;
 mod projection;
 mod schema;
 mod store;

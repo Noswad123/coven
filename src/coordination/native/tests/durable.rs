@@ -5,6 +5,12 @@ use serde_json::Value;
 use std::{cell::RefCell, io::Write};
 mod imports;
 
+#[path = "reporting_support.rs"]
+mod reporting_support;
+pub(crate) use reporting_support::{
+    ReportingClock, with_reporting_fixture, with_reporting_temporal_fixture,
+};
+
 fn write_owned(path: &Path, v: &Value) {
     if path
         .file_name()

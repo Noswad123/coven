@@ -11,6 +11,11 @@ Each integrated candidate requires independent review and focused QA; component
 checks are not native qualification or effect authorization.
 The ARC-0036 import and semantic-service extension is based on Coven `078a5350` plus the
 parent-approved historical-receipt prerequisite, without changing proof constructors.
+The subsequent [native reporting integration](NATIVE_HANDOFF_REPORTING_V1.md) projects
+only currently applicable decision Refs, retaining complete immutable history. Its
+private, nonserialized K reporting snapshot binds the actual Basis to a conservative
+inclusive material-time window captured in the same projection evaluation. This
+volatile metadata adds no public/stored fields or execution authority.
 
 ## Historical Receipt Verification
 

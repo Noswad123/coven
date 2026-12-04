@@ -15,6 +15,22 @@ pub(super) fn project(
     caller: &TrustedCoordinationCaller,
     unsettled: Option<&[u64]>,
 ) -> NativeResult<Progress> {
+    project_with_window(h, q, caller, unsettled, None)
+}
+pub(super) fn project_with_window(
+    h: &History,
+    q: &ProgressQuery,
+    caller: &TrustedCoordinationCaller,
+    unsettled: Option<&[u64]>,
+    window: Option<&mut MaterialWindow>,
+) -> NativeResult<Progress> {
+    let mut sources = super::semantics::ReportingSources::new(
+        &h.state,
+        caller,
+        q.now_unix_ms,
+        q.max_age_ms,
+        window,
+    );
     let b = h
         .state
         .batch
@@ -102,9 +118,7 @@ pub(super) fn project(
                 // Local selected-file callbacks only, never profile/native I/O.
                 // A fresh replacement check must not stand in for the original.
                 if source == "current" && freshness == "fresh" {
-                    let live = caller
-                        .host
-                        .sources(&pin.role.caller, s.revision, q.now_unix_ms);
+                    let live = sources.select(&pin.role.caller, s.revision);
                     match live {
                         Ok(live)
                             if live.check.data()["caller"] == serde_json::json!(check.caller)
@@ -120,15 +134,19 @@ pub(super) fn project(
                                     == serde_json::json!(check.decision_refs)
                                 && *live.resolved.manifest_ref() == check.source_manifest_ref =>
                         {
-                            if live
+                            let valid = live
                                 .resolver
                                 .validate(live.resolved, live.check, q.now_unix_ms)
-                                .is_err()
-                            {
+                                .is_ok();
+                            sources.row_validated(&pin.role.caller, s.revision, valid);
+                            if !valid {
                                 source = "mismatch";
                             }
                         }
-                        Ok(_) => source = "unestablished",
+                        Ok(_) => {
+                            sources.row_validated(&pin.role.caller, s.revision, false);
+                            source = "unestablished";
+                        }
                         Err(_) => source = "missing",
                     }
                 }
@@ -166,6 +184,15 @@ pub(super) fn project(
             blockers.push(exclusion.reason.clone());
         }
         let selection = s.and_then(|s| s.selection.clone());
+        let (verification_refs, human_decision_refs, decision_blockers) =
+            super::semantics::reporting_decisions(
+                &h.state,
+                &pin.role.caller,
+                q.now_unix_ms,
+                q.max_age_ms,
+                &mut sources,
+            );
+        blockers.extend(decision_blockers);
         let row = Row {
             caller: pin.role.caller.clone(),
             purpose: pin.role.purpose.clone(),
@@ -180,17 +207,10 @@ pub(super) fn project(
             result_artifact_ref: s.and_then(|s| s.facts.seal.as_ref())
                 .and_then(|seal| serde_json::from_value(serde_json::json!({"id":seal["result"]["id"],"sha256":seal["result"]["sha256"]})).ok()),
             claim: s.and_then(|s| s.claims.last().map(|(_, c)| c.claim.clone())),
-            verification_refs: {
-                let mut refs:Vec<_>=h.state.decisions.iter().filter(|(_,r,_)|r.operation=="verify"
-                    && (r.payload["candidate"]["caller"]==serde_json::json!(pin.role.caller)
-                        || r.payload["verifier"]["caller"]==serde_json::json!(pin.role.caller))).map(|(reference,_,_)|reference.clone()).collect();refs.sort();refs.dedup();refs
-            },
-            human_decision_refs: {
-                let mut refs:Vec<_>=h.state.decisions.iter().filter(|(_,r,_)|r.operation=="human_decision"
-                    && r.payload["candidate"]["caller"]==serde_json::json!(pin.role.caller)).map(|(reference,_,_)|reference.clone()).collect();refs.sort();refs.dedup();refs
-            },
+            verification_refs,
+            human_decision_refs,
             blockers,
-            next_gate: if pending.is_none() && unsettled.is_some_and(|u|u.is_empty()) && h.state.candidate.as_ref().is_some_and(|c|c.caller==pin.role.caller && super::semantics::acceptance_at_age(&h.state,c,q.now_unix_ms,q.max_age_ms,caller)) {
+            next_gate: if pending.is_none() && unsettled.is_some_and(|u|u.is_empty()) && h.state.candidate.as_ref().is_some_and(|c|c.caller==pin.role.caller && super::semantics::reporting_acceptance_at_age(&h.state,c,q.now_unix_ms,q.max_age_ms,&mut sources)) {
                 "current explicit human acceptance; not native qualification".into()
             } else { "explicit current source-bound review; no dispatch permission".into() },
         };

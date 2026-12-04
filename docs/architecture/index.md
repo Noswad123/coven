@@ -97,6 +97,9 @@ Current contracts take precedence over historical migration summaries.
   library API with injected controller authority; structural readiness is not a grant.
 - [Local handoff reporting v1](HANDOFF_REPORTING_V1.md): immutable claims, derived
   reports and one-shot fixture delivery; production parent delivery remains manual.
+- [Native handoff reporting](NATIVE_HANDOFF_REPORTING_V1.md): guarded material reports,
+  causal one-shot delivery journal and bounded selected Unix client; no installed
+  receiver, automatic turn scheduler or native qualification.
 - [Native profile and evidence capabilities](NATIVE_PROFILE_V1.md): selected
   executable/store-bound read verification, sealed proof construction and explicit
   controlled/native provenance; operator provisioning and qualification remain separate.

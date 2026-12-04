@@ -628,3 +628,98 @@ impl Progress {
         Ok(basis)
     }
 }
+
+/// One guarded reporting evaluation, never serialized authority or stored DATA.
+pub(crate) struct KReportingSnapshot {
+    pub(super) basis: crate::native_delivery::wire::Basis,
+    pub(super) query_at: u64,
+    pub(super) valid_through: u64,
+    pub(super) bounded: bool,
+}
+impl KReportingSnapshot {
+    pub(crate) fn basis(&self) -> &crate::native_delivery::wire::Basis {
+        &self.basis
+    }
+    pub(crate) fn valid_at(&self, now: u64) -> bool {
+        self.bounded
+            && self.query_at <= now
+            && now <= self.valid_through
+            && self.valid_through <= SAFE
+    }
+}
+
+pub(super) struct MaterialWindow {
+    pub query_at: u64,
+    pub valid_through: u64,
+    pub bounded: bool,
+}
+impl MaterialWindow {
+    pub fn retained(state: &super::reducer::State, query: &ProgressQuery) -> Self {
+        let mut w = Self {
+            query_at: query.now_unix_ms,
+            valid_through: SAFE,
+            bounded: true,
+        };
+        let age = state.freshness.min(query.max_age_ms);
+        for slot in state.slots.values() {
+            if let Some(check) = &slot.check {
+                w.source(check, age);
+            }
+            if let Some(observation) = &slot.facts.observation {
+                if let Some(at) = observation["observed_at_unix_ms"].as_u64() {
+                    w.observation(at, state.freshness);
+                    w.observation(at, query.max_age_ms);
+                } else {
+                    w.bounded = false;
+                }
+            }
+        }
+        // Scan all retained support, including paths on which derive exits early.
+        // A refreshed live check never replaces these original horizons.
+        for (_, record, checks) in &state.consumptions {
+            w.start(record.at_unix_ms);
+            w.observation(record.evidence_observed_at_unix_ms, age);
+            w.inclusive_end(record.valid_until_unix_ms);
+            for check in checks {
+                w.source(check, age);
+            }
+        }
+        for (_, record, checks) in &state.decisions {
+            w.start(record.at_unix_ms);
+            if let Some(at) = record.evidence_observed_at_unix_ms {
+                w.observation(at, age);
+            }
+            if let Some(end) = record.valid_until_unix_ms {
+                w.inclusive_end(end);
+            }
+            for check in checks {
+                w.source(check, age);
+            }
+        }
+        w
+    }
+    pub fn start(&mut self, time: u64) {
+        if time > SAFE {
+            self.bounded = false;
+        } else if time > self.query_at {
+            self.valid_through = self.valid_through.min(time - 1);
+        }
+    }
+    pub fn inclusive_end(&mut self, time: u64) {
+        if time > SAFE {
+            self.bounded = false;
+        } else if time >= self.query_at {
+            self.valid_through = self.valid_through.min(time);
+        }
+    }
+    pub fn observation(&mut self, at: u64, age: u64) {
+        self.start(at);
+        self.inclusive_end(at.saturating_add(age).min(SAFE));
+    }
+    pub fn source(&mut self, check: &SourceCheckData, age: u64) {
+        self.observation(check.checked_at_unix_ms, age);
+        if let Some(end) = check.valid_until_unix_ms {
+            self.inclusive_end(end);
+        }
+    }
+}

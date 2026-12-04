@@ -1,0 +1,1505 @@
+use super::*;
+use crate::handoff_reporting::native::tests::{fixture, prepared};
+use std::{
+    fs,
+    os::unix::{fs::PermissionsExt, net::UnixListener},
+    sync::atomic::AtomicUsize,
+    thread,
+};
+
+struct ControlledHost {
+    source: bool,
+    revoked: Arc<AtomicBool>,
+    calls: Arc<AtomicUsize>,
+    revoke_at: usize,
+    read: ReadAuthority,
+}
+impl ChannelHost for ControlledHost {
+    fn now_unix_ms(&self) -> Result<u64> {
+        Ok(1100)
+    }
+    fn read_authority(&self, _: &Selector) -> Result<&ReadAuthority> {
+        Ok(&self.read)
+    }
+    fn approve_source(&self, s: &ChannelSelection) -> Result<()> {
+        require(
+            self.source && s.origin == Origin::Controlled,
+            "controlled_source_absent",
+        )
+    }
+    fn current(&self, _: &ChannelSelection, _: u64) -> Result<()> {
+        let calls = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if calls >= self.revoke_at {
+            self.revoked.store(true, Ordering::Release);
+        }
+        require(!self.revoked.load(Ordering::Acquire), "controlled_revoked")
+    }
+    fn authorize_receive(
+        &self,
+        _: &ChannelSelection,
+        _: &Receive,
+        _: &ConsentRecord,
+        _: u64,
+    ) -> Result<()> {
+        Err(crate::Error("controlled_receive_not_enrolled"))
+    }
+    fn authorize_read(
+        &self,
+        _: &ChannelSelection,
+        _: &Selector,
+        _: &ReadAuthority,
+        _: u64,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+struct Peer {
+    root: tempfile::TempDir,
+    stop: Arc<AtomicBool>,
+    connections: Arc<AtomicUsize>,
+    requests: Arc<AtomicUsize>,
+    bytes: Arc<AtomicUsize>,
+    active: Arc<AtomicUsize>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+impl Drop for Peer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            thread.join().unwrap();
+        }
+    }
+}
+impl Peer {
+    fn new(response: impl Fn(&n::wire::Request) -> Vec<u8> + Send + 'static) -> Self {
+        let root = tempfile::Builder::new().prefix("np").tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let path = root.path().join("s");
+        assert!(path.as_os_str().as_encoded_bytes().len() <= 100);
+        let listener = UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let bytes = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let (byte_count, live) = (bytes.clone(), active.clone());
+        let (done, accepts, reads) = (stop.clone(), connections.clone(), requests.clone());
+        let thread = thread::spawn(move || {
+            while !done.load(Ordering::Acquire) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    Err(e) => panic!("controlled accept: {e}"),
+                };
+                accepts.fetch_add(1, Ordering::SeqCst);
+                live.fetch_add(1, Ordering::SeqCst);
+                stream.set_nonblocking(true).unwrap();
+                let mut request = Vec::new();
+                let mut block = [0u8; 8192];
+                while !done.load(Ordering::Acquire) {
+                    match stream.read(&mut block) {
+                        Ok(0) => break,
+                        Ok(count) => {
+                            byte_count.fetch_add(count, Ordering::SeqCst);
+                            request.extend_from_slice(&block[..count]);
+                            assert!(request.len() <= MAX_WIRE);
+                            if !request.contains(&b'\n') {
+                                continue;
+                            }
+                            let request: n::wire::Request = n::decode_frame(&request).unwrap();
+                            reads.fetch_add(1, Ordering::SeqCst);
+                            let reply = response(&request);
+                            let mut sent = 0;
+                            while sent < reply.len() && !done.load(Ordering::Acquire) {
+                                match stream.write(&reply[sent..]) {
+                                    Ok(0) => break,
+                                    Ok(count) => sent += count,
+                                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                        thread::sleep(Duration::from_millis(1))
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            // Empty response deliberately stalls until the client
+                            // closes or teardown cancels this controlled peer.
+                            if !reply.is_empty() {
+                                break;
+                            }
+                            request_loop_wait(&mut stream, &done);
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(1))
+                        }
+                        Err(_) => break,
+                    }
+                }
+                live.fetch_sub(1, Ordering::SeqCst);
+            }
+        });
+        Self {
+            root,
+            stop,
+            connections,
+            requests,
+            bytes,
+            active,
+            thread: Some(thread),
+        }
+    }
+    fn selection(&self) -> ChannelSelection {
+        let mut destination = prepared().receive.destination;
+        let d = fs::metadata(self.root.path()).unwrap();
+        let p = fs::metadata(self.root.path().join("s")).unwrap();
+        destination.directory = self.root.path().to_str().unwrap().into();
+        destination.socket = self.root.path().join("s").to_str().unwrap().into();
+        destination.directory_device = d.dev().to_string();
+        destination.directory_inode = d.ino().to_string();
+        destination.socket_device = p.dev().to_string();
+        destination.socket_inode = p.ino().to_string();
+        ChannelSelection {
+            destination,
+            configuration: fixture("configuration"),
+            connection: fixture("connection"),
+            profile_ref: ExactRef {
+                id: "controlled".into(),
+                sha256: "a".repeat(64),
+            },
+            directory_identity: identity(&d),
+            socket_identity: identity(&p),
+            peer_uid: p.uid(),
+            peer_gid: p.gid(),
+            origin: Origin::Controlled,
+        }
+    }
+    fn channel(&self, source: bool, revoke_at: usize) -> Result<SelectedChannel> {
+        SelectedChannel::provision(
+            self.selection(),
+            Box::new(ControlledHost {
+                source,
+                revoked: Arc::new(AtomicBool::new(false)),
+                calls: Arc::new(AtomicUsize::new(0)),
+                revoke_at,
+                read: fixture("read_authority"),
+            }),
+        )
+    }
+}
+fn request_loop_wait(stream: &mut UnixStream, done: &AtomicBool) {
+    let mut byte = [0];
+    while !done.load(Ordering::Acquire) {
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(1))
+            }
+            _ => break,
+        }
+    }
+}
+fn lookup() -> n::wire::Request {
+    let read: ReadAuthority = fixture("read_authority");
+    n::wire::Request {
+        version: 1,
+        id: "00000000-0000-4000-8000-000000000011".into(),
+        method: "handoff_lookup".into(),
+        params: Parameters::Selector(Selector {
+            contract: n::DELIVERY.into(),
+            receiver_id: read.receiver_id.clone(),
+            delivery_key: read.delivery_key.clone(),
+            expected_binding_sha256: read.binding_sha256.clone(),
+            read_authorization_ref: n::reference(
+                n::Domain::Delivery(n::DeliveryDomain::ReadAuthority),
+                &serde_json::to_value(&read).unwrap(),
+                &read.read_id,
+            )
+            .unwrap(),
+        }),
+    }
+}
+fn not_found(request: &n::wire::Request) -> Vec<u8> {
+    n::encode_frame(&n::wire::Reply {
+        version: 1,
+        id: Some(request.id.clone()),
+        runtime_id: prepared().receive.destination.runtime_id,
+        result: Some(Box::new(Success::Lookup {
+            outcome: "not_found".into(),
+            receipt_ref: None,
+            receipt: None,
+        })),
+        error: None,
+    })
+    .unwrap()
+}
+fn budget(ms: u64, stopped: Arc<AtomicBool>) -> CallBudget {
+    CallBudget::new(Instant::now() + Duration::from_millis(ms), stopped).unwrap()
+}
+
+#[test]
+fn actual_controlled_unix_one_frame_one_connection_and_strict_correlation() {
+    let peer = Peer::new(not_found);
+    let channel = peer.channel(true, usize::MAX).unwrap();
+    let result = channel
+        .exchange(
+            &lookup(),
+            &budget(500, Arc::new(AtomicBool::new(false))),
+            || Ok(()),
+        )
+        .unwrap();
+    assert!(
+        matches!(result.result.as_deref(), Some(Success::Lookup { outcome, .. }) if outcome == "not_found")
+    );
+    assert_eq!(peer.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(peer.requests.load(Ordering::SeqCst), 1);
+    let peer = Peer::new(|r| {
+        let mut raw = not_found(r);
+        raw[20] ^= 1;
+        raw
+    });
+    assert!(
+        peer.channel(true, usize::MAX)
+            .unwrap()
+            .exchange(
+                &lookup(),
+                &budget(500, Arc::new(AtomicBool::new(false))),
+                || Ok(())
+            )
+            .is_err()
+    );
+    assert_eq!(peer.requests.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn stalled_peer_is_deadline_and_stop_preemptible_without_worker_threads() {
+    for cancel in [false, true] {
+        let peer = Peer::new(|_| vec![]);
+        let channel = peer.channel(true, usize::MAX).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (signal, requests) = (stop.clone(), peer.requests.clone());
+        let canceller = thread::spawn(move || {
+            if cancel {
+                let until = Instant::now() + Duration::from_secs(1);
+                while requests.load(Ordering::Acquire) == 0 && Instant::now() < until {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                signal.store(true, Ordering::Release);
+            }
+        });
+        let started = Instant::now();
+        let result = channel.exchange(
+            &lookup(),
+            &budget(if cancel { 1000 } else { 50 }, stop),
+            || Ok(()),
+        );
+        canceller.join().unwrap();
+        assert_eq!(
+            result.unwrap_err().code(),
+            if cancel {
+                "native_reporting_cancelled"
+            } else {
+                "native_reporting_deadline"
+            }
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert_eq!(peer.connections.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn missing_source_operator_native_callback_drift_and_final_gate_send_zero_bytes() {
+    let peer = Peer::new(not_found);
+    assert!(peer.channel(false, usize::MAX).is_err());
+    let mut selection = peer.selection();
+    selection.origin = Origin::OperatorNative;
+    assert!(
+        SelectedChannel::provision(
+            selection,
+            Box::new(ControlledHost {
+                source: true,
+                revoked: Arc::new(AtomicBool::new(false)),
+                calls: Arc::new(AtomicUsize::new(0)),
+                revoke_at: usize::MAX,
+                read: fixture("read_authority")
+            })
+        )
+        .is_err()
+    );
+    assert!(
+        peer.channel(true, 2)
+            .unwrap()
+            .exchange(
+                &lookup(),
+                &budget(500, Arc::new(AtomicBool::new(false))),
+                || Ok(())
+            )
+            .is_err()
+    );
+    assert!(
+        peer.channel(true, usize::MAX)
+            .unwrap()
+            .exchange(
+                &lookup(),
+                &budget(500, Arc::new(AtomicBool::new(false))),
+                || Err(crate::Error("controlled_basis_drift"))
+            )
+            .is_err()
+    );
+    assert_eq!(peer.requests.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn changed_socket_identity_or_symlink_alias_never_connects() {
+    let peer = Peer::new(not_found);
+    let channel = peer.channel(true, usize::MAX).unwrap();
+    let path = peer.root.path().join("s");
+    fs::rename(&path, peer.root.path().join("old")).unwrap();
+    let _replacement = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        channel
+            .exchange(
+                &lookup(),
+                &budget(500, Arc::new(AtomicBool::new(false))),
+                || Ok(())
+            )
+            .is_err()
+    );
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(peer.root.path().join("old"), &path).unwrap();
+    assert!(
+        channel
+            .exchange(
+                &lookup(),
+                &budget(500, Arc::new(AtomicBool::new(false))),
+                || Ok(())
+            )
+            .is_err()
+    );
+    assert_eq!(peer.connections.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn oversized_or_multiple_lf_reply_is_rejected_without_retry() {
+    for multiple in [false, true] {
+        let peer = Peer::new(move |r| {
+            if multiple {
+                let mut raw = not_found(r);
+                raw.push(b'\n');
+                raw
+            } else {
+                vec![b'x'; MAX_WIRE + 1]
+            }
+        });
+        assert!(
+            peer.channel(true, usize::MAX)
+                .unwrap()
+                .exchange(
+                    &lookup(),
+                    &budget(500, Arc::new(AtomicBool::new(false))),
+                    || Ok(())
+                )
+                .is_err()
+        );
+        assert_eq!(peer.connections.load(Ordering::SeqCst), 1);
+        assert_eq!(peer.requests.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn receive_stays_unavailable_without_a_durable_j_permit_service() {
+    let peer = Peer::new(not_found);
+    let channel = peer.channel(true, usize::MAX).unwrap();
+    let mut request = lookup();
+    request.method = "handoff_receive".into();
+    request.params = Parameters::Receive(Box::new(prepared().receive));
+    let error = channel
+        .exchange(
+            &request,
+            &budget(500, Arc::new(AtomicBool::new(false))),
+            || Ok(()),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), "native_reporting_dispatch_unavailable");
+    assert_eq!(peer.connections.load(Ordering::SeqCst), 0);
+    assert_eq!(peer.requests.load(Ordering::SeqCst), 0);
+}
+
+struct LiveReportingHost {
+    generation: std::rc::Rc<std::cell::RefCell<String>>,
+    now: std::rc::Rc<std::cell::Cell<u64>>,
+    release: std::rc::Rc<super::super::release::ReleaseAuthority>,
+    clock_hook: SourceHook,
+    authorizations: std::rc::Rc<std::cell::Cell<usize>>,
+}
+impl super::super::service::ReportingHost for LiveReportingHost {
+    fn release_snapshot(&self, generation: &str) -> Result<super::super::release::ReleaseSnapshot> {
+        self.current(generation)?;
+        self.release.snapshot()
+    }
+    fn now_unix_ms(&self) -> Result<u64> {
+        if let Some(action) = self.clock_hook.borrow_mut().take() {
+            action();
+        }
+        Ok(self.now.get())
+    }
+    fn authorize(&self, _: &types::Request, _: bool) -> Result<()> {
+        self.authorizations.set(self.authorizations.get() + 1);
+        Ok(())
+    }
+    fn authorize_read(&self, _: Option<&ExactRef>) -> Result<()> {
+        Ok(())
+    }
+    fn owner_generation(&self) -> Result<String> {
+        Ok(self.generation.borrow().clone())
+    }
+    fn current(&self, generation: &str) -> Result<()> {
+        require(*self.generation.borrow() == generation, "owner_unavailable")
+    }
+}
+struct LiveChannelHost {
+    consent: ConsentRecord,
+    read: ReadAuthority,
+    source: PathBuf,
+    now: std::rc::Rc<std::cell::Cell<u64>>,
+    release: std::rc::Rc<super::super::release::ReleaseAuthority>,
+    receive_hook: ReceiveHook,
+    source_hook: SourceHook,
+}
+type ReceiveHook = std::rc::Rc<std::cell::RefCell<Option<(usize, Box<dyn FnMut()>)>>>;
+type SourceHook = std::rc::Rc<std::cell::RefCell<Option<Box<dyn FnOnce()>>>>;
+impl ChannelHost for LiveChannelHost {
+    fn release_snapshot(&self) -> Result<super::super::release::ReleaseSnapshot> {
+        self.release.snapshot()
+    }
+    fn now_unix_ms(&self) -> Result<u64> {
+        Ok(self.now.get())
+    }
+    fn current(&self, _: &ChannelSelection, _: u64) -> Result<()> {
+        Ok(())
+    }
+    fn consent(&self, _: &Receive) -> Result<&ConsentRecord> {
+        Ok(&self.consent)
+    }
+    fn read_authority(&self, _: &Selector) -> Result<&ReadAuthority> {
+        Ok(&self.read)
+    }
+    fn authorize_receive(
+        &self,
+        _: &ChannelSelection,
+        _: &Receive,
+        _: &ConsentRecord,
+        _: u64,
+    ) -> Result<()> {
+        let action = {
+            let mut hook = self.receive_hook.borrow_mut();
+            if let Some((remaining, _)) = hook.as_mut() {
+                *remaining -= 1;
+            }
+            if hook.as_ref().is_some_and(|(remaining, _)| *remaining == 0) {
+                hook.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, mut action)) = action {
+            action();
+        }
+        Ok(())
+    }
+    fn authorize_read(
+        &self,
+        _: &ChannelSelection,
+        _: &Selector,
+        _: &ReadAuthority,
+        _: u64,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn approve_source(&self, selection: &ChannelSelection) -> Result<()> {
+        require(selection.origin == Origin::Controlled, "source_unqualified")
+    }
+    fn delivery_source(&self, _: &ChannelSelection, _: &Selector) -> Result<DeliverySource> {
+        if let Some(action) = self.source_hook.borrow_mut().take() {
+            action();
+        }
+        let v = n::parse_json(&crate::read_fs::read_regular(&self.source, MIB)?)?;
+        Ok(DeliverySource {
+            receipt: serde_json::from_value(v["receipt"].clone())?,
+            status: serde_json::from_value(v["status"].clone())?,
+            request_message: serde_json::from_value(v["message"].clone())?,
+            summary_message: None,
+            event_range: serde_json::from_value(v["receipt"]["event_range"].clone())?,
+            events: std::array::from_fn(|index| DeliveryEvent {
+                aggregate_id: v["events"][index]["aggregate_id"].as_str().unwrap().into(),
+                sequence: v["events"][index]["sequence"].as_u64().unwrap(),
+                payload: v["events"][index]["payload"].clone(),
+            }),
+        })
+    }
+}
+
+#[test]
+fn actual_guarded_k_durable_j_one_live_permit_lost_ack_and_historical_read_recovery() {
+    for mode in 0..4 {
+        run_delivery(mode);
+    }
+}
+fn run_delivery(mode: u8) {
+    if matches!(mode, 20..=22) {
+        crate::coordination::native::with_reporting_temporal_fixture(
+            |root, caller, query, workspace, clock| {
+                run_temporal_fixture(mode, root, caller, query, workspace, clock)
+            },
+        );
+    } else {
+        crate::coordination::native::with_reporting_fixture(|root, caller, query, workspace| {
+            run_fixture(mode, root, caller, query, workspace, None)
+        });
+    }
+}
+pub(crate) fn run_temporal_fixture(
+    mode: u8,
+    root: &Path,
+    caller: &crate::coordination::native::TrustedCoordinationCaller,
+    query: Vec<u8>,
+    workspace: Workspace,
+    clock: crate::coordination::native::ReportingClock,
+) {
+    run_fixture(mode, root, caller, query, workspace, Some(clock));
+}
+fn run_fixture(
+    mode: u8,
+    root: &Path,
+    caller: &crate::coordination::native::TrustedCoordinationCaller,
+    query: Vec<u8>,
+    workspace: Workspace,
+    temporal: Option<crate::coordination::native::ReportingClock>,
+) {
+    use crate::handoff_reporting::native::{
+        journal::KnownOwnership,
+        service::{NativeReporting, ReportingCaller},
+    };
+    use crate::storage::WorkspaceGuard;
+    use serde_json::json;
+    let lost_ack = matches!(mode, 1 | 9);
+    let source_dir = tempfile::tempdir().unwrap();
+    let source_path = source_dir.path().join("native-source");
+    let writer_path = source_path.clone();
+    let sends = Arc::new(AtomicUsize::new(0));
+    let receiver_sends = sends.clone();
+    let peer = Peer::new(move |request| {
+        let mut reply = n::wire::Reply {
+            version: 1,
+            id: Some(request.id.clone()),
+            runtime_id: prepared().receive.destination.runtime_id,
+            result: None,
+            error: None,
+        };
+        match &request.params {
+            Parameters::Receive(receive) => {
+                assert_eq!(receiver_sends.fetch_add(1, Ordering::SeqCst), 0);
+                // Actual strict native DTO construction in the controlled
+                // selected source, independent of the socket DTO parser.
+                let mut message: NativeRequestMessage = fixture("request_message");
+                message.parts[0].text = receive.report_utf8.clone();
+                let mut receipt: n::wire::Receipt = fixture("receipt");
+                receipt.delivery_key = receive.delivery_key.clone();
+                receipt.binding_sha256 = n_hash(n::DeliveryDomain::Binding, receive).unwrap();
+                receipt.report_ref = receive.report_ref.clone();
+                receipt.report_bytes = receive.report_bytes;
+                receipt.report_sha256 = receive.report_sha256.clone();
+                receipt.batch_ref = receive.batch_ref.clone();
+                receipt.authorized_batch_vector_ref = receive.authorized_batch_vector_ref.clone();
+                receipt.destination_ref = receive.destination_ref.clone();
+                receipt.consent_ref = receive.consent_ref.clone();
+                receipt.message.message_sha256 =
+                    n_hash(n::DeliveryDomain::Message, &message).unwrap();
+                n::check_receipt_inputs(receive, &receipt, &message).unwrap();
+                let receipt_ref = n::reference(
+                    n::Domain::Delivery(n::DeliveryDomain::Receipt),
+                    &serde_json::to_value(&receipt).unwrap(),
+                    &receipt.receipt_id,
+                )
+                .unwrap();
+                let mut status = n::wire::Status {
+                    contract: n::DELIVERY.into(),
+                    receiver_id: receipt.receiver_id.clone(),
+                    delivery_key: receipt.delivery_key.clone(),
+                    binding_sha256: receipt.binding_sha256.clone(),
+                    revision: 1,
+                    receipt_ref: receipt_ref.clone(),
+                    message_presence: "complete".into(),
+                    scheduling: Scheduling {
+                        state: "waiting_idle".into(),
+                        acceptance_owner_generation: receipt.acceptance_owner_generation.clone(),
+                        claim_id: None,
+                        runtime_id: None,
+                        reason: None,
+                    },
+                    turn: Turn {
+                        state: "not_observed".into(),
+                        turn_id: None,
+                        assistant_message_id: None,
+                        reason: None,
+                    },
+                    summary: Summary {
+                        state: "unestablished".into(),
+                        publication_ref: None,
+                        publication: None,
+                    },
+                };
+                set_initial_status(&mut status, mode);
+                status.validate().unwrap();
+                let bytes =
+                            encode(&json!({"receipt":receipt,"status":status,"message":message,
+                            "events":[{"aggregate_id":receipt.event_range.aggregate_id,"sequence":receipt.event_range.first_seq,"payload":message.info},
+                            {"aggregate_id":receipt.event_range.aggregate_id,"sequence":receipt.event_range.last_seq,"payload":message.parts[0]}]}))
+                                .unwrap();
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&writer_path)
+                    .unwrap();
+                file.write_all(&bytes).unwrap();
+                file.sync_all().unwrap();
+                crate::platform::sync_directory(writer_path.parent().unwrap()).unwrap();
+                reply.result = Some(Box::new(Success::Received {
+                    receipt_ref,
+                    receipt: Box::new(receipt),
+                    status: Box::new(status),
+                }));
+                if lost_ack {
+                    return vec![];
+                }
+            }
+            Parameters::Selector(_) => {
+                let v = n::parse_json(&fs::read(&writer_path).unwrap()).unwrap();
+                if request.method == "handoff_lookup" {
+                    let receipt: n::wire::Receipt =
+                        serde_json::from_value(v["receipt"].clone()).unwrap();
+                    let receipt_ref = n::reference(
+                        n::Domain::Delivery(n::DeliveryDomain::Receipt),
+                        &serde_json::to_value(&receipt).unwrap(),
+                        &receipt.receipt_id,
+                    )
+                    .unwrap();
+                    reply.result = Some(Box::new(Success::Lookup {
+                        outcome: "found".into(),
+                        receipt_ref: Some(receipt_ref),
+                        receipt: Some(Box::new(receipt)),
+                    }));
+                } else {
+                    if mode == 9 {
+                        reply.error = Some(WireError {
+                            code: "storage_unavailable".into(),
+                            delivery: "rejected".into(),
+                            receipt_ref: None,
+                        });
+                    } else {
+                        reply.result = Some(Box::new(Success::Status {
+                            outcome: "found".into(),
+                            status: Some(Box::new(
+                                serde_json::from_value(v["status"].clone()).unwrap(),
+                            )),
+                        }));
+                    }
+                }
+            }
+        }
+        n::encode_frame(&reply).unwrap()
+    });
+    let selection = peer.selection();
+    let guard = WorkspaceGuard::existing(root, Duration::ZERO).unwrap();
+    let report = derive_report(root, &query, caller, &guard).unwrap();
+    assert_eq!(report.basis.rows.len(), 4);
+    let mut receive = prepared().receive;
+    receive.destination = selection.destination.clone();
+    let dh = n_hash(n::DeliveryDomain::Destination, &receive.destination).unwrap();
+    receive.destination_ref = ExactRef {
+        id: dh.clone(),
+        sha256: dh,
+    };
+    receive.report_ref = n::reference(
+        n::Domain::Reporting(n::ReportingDomain::Report),
+        &serde_json::to_value(&report).unwrap(),
+        &report.logical_summary_key,
+    )
+    .unwrap();
+    receive.logical_summary_key = report.logical_summary_key.clone();
+    receive.basis_sha256 = report.basis_sha256.clone();
+    receive.report_utf8 = report.summary_utf8.clone();
+    receive.report_bytes = receive.report_utf8.len() as u64;
+    receive.report_sha256 = n::raw_sha256(receive.report_utf8.as_bytes());
+    receive.batch_ref = report.batch_ref.clone();
+    receive.authorized_batch_vector_ref = report.basis.authorized_batch_vector_ref.clone();
+    receive.sender.controller_authority_id = report.basis.rows[0].caller.authority_id.clone();
+    receive.sender.run_id = report.basis.rows[0].caller.run_id.clone();
+    receive.delivery_key = n_hash(
+        n::DeliveryDomain::DeliveryKey,
+        &DeliveryKey {
+            logical_summary_key: receive.logical_summary_key.clone(),
+            destination_ref: receive.destination_ref.clone(),
+        },
+    )
+    .unwrap();
+    let mut consent: ConsentRecord = fixture("consent");
+    consent.grant.sender = receive.sender.clone();
+    consent.grant.batch_ref = receive.batch_ref.clone();
+    consent.grant.authorized_batch_vector_ref = receive.authorized_batch_vector_ref.clone();
+    consent.grant.destination_ref = receive.destination_ref.clone();
+    if temporal.is_some() {
+        consent.grant.not_before_unix_ms = 0;
+    }
+    if mode == 23 {
+        consent.grant.expires_at_unix_ms = 500000;
+    }
+    receive.consent_ref = n::reference(
+        n::Domain::Delivery(n::DeliveryDomain::Consent),
+        &serde_json::to_value(&consent).unwrap(),
+        &consent.consent_id,
+    )
+    .unwrap();
+    let mut read: ReadAuthority = fixture("read_authority");
+    read.sender = receive.sender.clone();
+    read.delivery_key = receive.delivery_key.clone();
+    read.binding_sha256 = n_hash(n::DeliveryDomain::Binding, &receive).unwrap();
+    if temporal.is_some() {
+        read.not_before_unix_ms = 0;
+    }
+    if mode == 23 {
+        read.expires_at_unix_ms = 500001;
+    }
+    let selector = Selector {
+        contract: n::DELIVERY.into(),
+        receiver_id: read.receiver_id.clone(),
+        delivery_key: read.delivery_key.clone(),
+        expected_binding_sha256: read.binding_sha256.clone(),
+        read_authorization_ref: n::reference(
+            n::Domain::Delivery(n::DeliveryDomain::ReadAuthority),
+            &serde_json::to_value(&read).unwrap(),
+            &read.read_id,
+        )
+        .unwrap(),
+    };
+    let now = temporal
+        .as_ref()
+        .map(|c| c.now.clone())
+        .unwrap_or_else(|| std::rc::Rc::new(std::cell::Cell::new(1100)));
+    let owner_release = super::super::release::ReleaseAuthority::controlled(now.clone());
+    let channel_release = super::super::release::ReleaseAuthority::controlled(now.clone());
+    let receive_hook: ReceiveHook = Default::default();
+    let source_hook: SourceHook = Default::default();
+    let clock_hook: SourceHook = Default::default();
+    let channel = SelectedChannel::provision(
+        selection,
+        Box::new(LiveChannelHost {
+            consent,
+            read,
+            source: source_path.clone(),
+            now: now.clone(),
+            release: channel_release,
+            receive_hook: receive_hook.clone(),
+            source_hook: source_hook.clone(),
+        }),
+    )
+    .unwrap();
+    let owner = tempfile::tempdir().unwrap();
+    let ownership =
+        KnownOwnership::controlled(&guard, owner.path().into(), "authority", workspace).unwrap();
+    drop(guard);
+    let generation = std::rc::Rc::new(std::cell::RefCell::new("original-owner".into()));
+    let authorizations = std::rc::Rc::new(std::cell::Cell::new(0));
+    let reporting_caller = ReportingCaller::provision(
+        root,
+        caller,
+        query.clone(),
+        Box::new(LiveReportingHost {
+            generation: generation.clone(),
+            now: now.clone(),
+            release: owner_release.clone(),
+            clock_hook: clock_hook.clone(),
+            authorizations: authorizations.clone(),
+        }),
+    )
+    .unwrap();
+    let reporting = NativeReporting::provision(ownership, reporting_caller, channel);
+    let mut request = types::Request {
+        contract: CONTRACT.into(),
+        authority_id: "authority".into(),
+        request_id: "prepare".into(),
+        expected_revision: 0,
+        at_unix_ms: now.get(),
+        operation: Operation::Prepare(Box::new(Prepare { report, receive })),
+    };
+    reporting.prepare(&request).unwrap();
+    let intent = reporting
+        .lookup("prepare")
+        .unwrap()
+        .intent
+        .unwrap()
+        .reference()
+        .unwrap();
+    request.request_id = "claim".into();
+    request.expected_revision = 2;
+    request.operation = Operation::Claim(IntentSelector {
+        intent_ref: intent.clone(),
+    });
+    let (_, permit) = reporting.claim(&request).unwrap();
+    let permit = permit.unwrap();
+    assert!(reporting.claim(&request).unwrap().1.is_none());
+    if let Some(clock) = &temporal {
+        clock.calls.set(0);
+        clock.advance_to.set(Some(match mode {
+            20 => 1000,
+            21 => 1001,
+            22 => 901,
+            23 => 240001,
+            _ => unreachable!(),
+        }));
+    }
+    if mode == 2 {
+        drop(permit);
+        assert!(reporting.claim(&request).unwrap().1.is_none());
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
+        return;
+    }
+    if mode == 3 {
+        *generation.borrow_mut() = "replacement-owner".into();
+    }
+    if mode == 4 {
+        let path = root.join("a/a");
+        let release = owner_release.clone();
+        *receive_hook.borrow_mut() = Some((
+            3,
+            Box::new(move || {
+                fs::write(&path, b"changed selected source").unwrap();
+                release.invalidate();
+            }),
+        ));
+    }
+    if mode == 5 {
+        let clock = now.clone();
+        *receive_hook.borrow_mut() = Some((3, Box::new(move || clock.set(10001))));
+    }
+    let writer = std::rc::Rc::new(std::cell::RefCell::new(None::<LockHolder>));
+    let stopped = Arc::new(AtomicBool::new(false));
+    if matches!(mode, 30..=35) {
+        drop(permit);
+        check_reconcile_preemption(
+            mode,
+            &reporting,
+            request,
+            &selector,
+            &intent,
+            ReconcileTest {
+                root,
+                peer: &peer,
+                authorizations,
+                stopped,
+            },
+        );
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
+        return;
+    }
+    if matches!(mode, 6..=8) {
+        let root = root.to_owned();
+        let writer = writer.clone();
+        let stopped = stopped.clone();
+        let action = move || {
+            *writer.borrow_mut() =
+                Some(LockHolder::start(root.clone(), stopped.clone(), mode != 7));
+        };
+        if mode == 8 {
+            *source_hook.borrow_mut() = Some(Box::new(action));
+        } else {
+            *receive_hook.borrow_mut() = Some((2, Box::new(action)));
+        }
+    }
+    if mode == 16 {
+        let evidence = root.join("owned-inventory-evidence/evidence.json");
+        *receive_hook.borrow_mut() = Some((
+            3,
+            Box::new(move || {
+                // Losing actual independently selected K ownership changes
+                // its diagnostic Basis, without a fake progress/fact setter.
+                fs::remove_file(&evidence).unwrap();
+            }),
+        ));
+    }
+    if mode == 17 {
+        let clock = now.clone();
+        *clock_hook.borrow_mut() = Some(Box::new(move || clock.set(10001)));
+    }
+    if mode == 18 {
+        let release = owner_release.clone();
+        *clock_hook.borrow_mut() = Some(Box::new(move || release.invalidate()));
+    }
+    let started = Instant::now();
+    let result = reporting.dispatch(
+        permit,
+        "00000000-0000-4000-8000-000000000011".into(),
+        &selector,
+        &budget(
+            if mode == 7 {
+                350
+            } else if lost_ack {
+                250
+            } else {
+                5000
+            },
+            stopped,
+        ),
+    );
+    if let Some(clock) = temporal {
+        assert!(
+            clock.calls.get() > 0,
+            "clock must advance INSIDE an actual K source callback"
+        );
+        if matches!(mode, 21 | 23) {
+            assert_eq!(result.unwrap_err().code(), "source_blocked");
+            assert_eq!(peer.bytes.load(Ordering::SeqCst), 0);
+            assert_eq!(sends.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                reporting.status(&intent).unwrap().intent.state,
+                State::Withheld
+            );
+            assert!(reporting.claim(&request).unwrap().1.is_none());
+        } else {
+            result.unwrap();
+            assert_eq!(sends.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                reporting.status(&intent).unwrap().intent.state,
+                State::Received
+            );
+        }
+        if matches!(mode, 20..=22) {
+            assert_eq!(clock.calls.get(), 1);
+        }
+        return;
+    }
+    if matches!(mode, 6..=8) {
+        assert!(
+            writer.borrow().is_some(),
+            "contention must reach the actual dispatch gate"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(750),
+            "dispatch waited after preemption: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            result.unwrap_err().code(),
+            if mode == 7 {
+                "native_reporting_deadline"
+            } else {
+                "native_reporting_cancelled"
+            }
+        );
+        drop(writer.borrow_mut().take());
+        let until = Instant::now() + Duration::from_secs(1);
+        while peer.active.load(Ordering::SeqCst) != 0 && Instant::now() < until {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(peer.active.load(Ordering::SeqCst), 0);
+        if mode != 8 {
+            assert_eq!(peer.bytes.load(Ordering::SeqCst), 0);
+        }
+        assert_eq!(sends.load(Ordering::SeqCst), usize::from(mode == 8));
+        assert_eq!(
+            reporting.status(&intent).unwrap().intent.state,
+            State::Claimed
+        );
+        assert!(reporting.claim(&request).unwrap().1.is_none());
+        return;
+    }
+    if matches!(mode, 4 | 5 | 17 | 18) {
+        assert_eq!(
+            result.unwrap_err().code(),
+            if matches!(mode, 4 | 18) {
+                "owner_unavailable"
+            } else {
+                "native_reporting_consent_unavailable"
+            }
+        );
+        assert_eq!(peer.bytes.load(Ordering::SeqCst), 0);
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
+        assert!(reporting.claim(&request).unwrap().1.is_none());
+        return;
+    }
+    if mode == 16 {
+        assert_eq!(result.unwrap_err().code(), "source_blocked");
+        assert_eq!(peer.bytes.load(Ordering::SeqCst), 0);
+        let guard = WorkspaceGuard::existing(root, Duration::ZERO).unwrap();
+        let changed = derive_report(root, &query, caller, &guard).unwrap();
+        drop(guard);
+        let original = reporting.status(&intent).unwrap().intent;
+        assert_ne!(changed.basis, original.report.basis);
+        assert_ne!(
+            changed.logical_summary_key,
+            original.report.logical_summary_key
+        );
+        assert_eq!(original.state, State::Withheld);
+        assert!(reporting.claim(&request).unwrap().1.is_none());
+        return;
+    }
+    if mode == 3 {
+        assert!(result.is_err());
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            reporting.status(&intent).unwrap().intent.state,
+            State::Withheld
+        );
+        return;
+    }
+    assert_eq!(result.is_err(), lost_ack, "{result:?}");
+    assert_eq!(sends.load(Ordering::SeqCst), 1);
+    if mode >= 10 {
+        check_status_transition(&reporting, request, &selector, &intent, &source_path, mode);
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
+        return;
+    }
+    // Original execution consent has expired. Independent historical
+    // read authority remains live and cannot create another permit.
+    now.set(10001);
+    request.at_unix_ms = 10001;
+    request.request_id = "read-reconcile".into();
+    request.expected_revision = if lost_ack { 4 } else { 6 };
+    request.operation = Operation::Reconcile(IntentSelector {
+        intent_ref: intent.clone(),
+    });
+    let read_budget = budget(5000, Arc::new(AtomicBool::new(false)));
+    let verified = reporting
+        .reconcile(
+            &request,
+            &selector,
+            "00000000-0000-4000-8000-000000000012".into(),
+            "00000000-0000-4000-8000-000000000013".into(),
+            &read_budget,
+        )
+        .unwrap()
+        .unwrap();
+    if mode == 9 {
+        assert!(verified.data().status.is_none());
+    }
+    request.request_id = "record-received".into();
+    request.expected_revision += 2;
+    request.operation = Operation::Record(RecordOutcome {
+        intent_ref: intent.clone(),
+        evidence_ref: Some(reference(Domain::Evidence, verified.data()).unwrap()),
+        state: RecordState::Received,
+    });
+    reporting
+        .record(&request, Some(&verified), &read_budget)
+        .unwrap();
+    assert_eq!(
+        reporting.status(&intent).unwrap().intent.state,
+        State::Received
+    );
+    assert_eq!(sends.load(Ordering::SeqCst), 1);
+}
+
+struct LockHolder {
+    release: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+impl LockHolder {
+    fn start(root: PathBuf, stopped: Arc<AtomicBool>, cancel: bool) -> Self {
+        let release = Arc::new(AtomicBool::new(false));
+        let done = release.clone();
+        let (ready, wait) = std::sync::mpsc::sync_channel(0);
+        let thread = thread::spawn(move || {
+            let _guard =
+                crate::storage::WorkspaceGuard::existing(&root, Duration::from_secs(1)).unwrap();
+            ready.send(()).unwrap();
+            if cancel {
+                thread::sleep(Duration::from_millis(50));
+                stopped.store(true, Ordering::Release);
+            }
+            while !done.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        wait.recv_timeout(Duration::from_secs(2)).unwrap();
+        Self {
+            release,
+            thread: Some(thread),
+        }
+    }
+}
+impl Drop for LockHolder {
+    fn drop(&mut self) {
+        self.release.store(true, Ordering::Release);
+        self.thread.take().unwrap().join().unwrap();
+    }
+}
+
+fn set_initial_status(status: &mut n::wire::Status, mode: u8) {
+    if matches!(mode, 10 | 13..=15) {
+        status.scheduling.state = "scheduled".into();
+        status.scheduling.claim_id = Some("00000000-0000-4000-8000-000000000008".into());
+        status.scheduling.runtime_id = Some(prepared().receive.destination.runtime_id);
+        status.turn.turn_id = Some("00000000-0000-4000-8000-000000000009".into());
+        status.turn.assistant_message_id = Some("msg_controlled_summary".into());
+        status.turn.state = if mode == 13 {
+            "not_observed"
+        } else {
+            "observed"
+        }
+        .into();
+    }
+    if mode == 11 {
+        status.scheduling.state = "blocked".into();
+        status.scheduling.reason = Some("automatic_unavailable".into());
+    }
+    if mode == 14 {
+        status.scheduling.state = "unknown".into();
+        status.scheduling.reason = Some("owner_lost".into());
+        status.turn.state = "unknown".into();
+        status.turn.reason = Some("owner_lost".into());
+    }
+}
+
+fn check_status_transition(
+    reporting: &super::super::service::NativeReporting<'_>,
+    mut request: types::Request,
+    selector: &Selector,
+    intent: &ExactRef,
+    source: &Path,
+    mode: u8,
+) {
+    let before = reporting.status(intent).unwrap().intent;
+    let mut stored = n::parse_json(&fs::read(source).unwrap()).unwrap();
+    let mut status: n::wire::Status = serde_json::from_value(stored["status"].clone()).unwrap();
+    status.revision += 1;
+    match mode {
+        10 => status.turn.state = "not_observed".into(),
+        11 | 12 => {
+            status.scheduling.state = "intent".into();
+            status.scheduling.reason = None;
+        }
+        13 => status.scheduling.state = "claimed".into(),
+        14 => {
+            status.scheduling.state = "scheduled".into();
+            status.scheduling.reason = None;
+            status.turn.state = "failed".into();
+            status.turn.reason = Some("provider_failed".into());
+        }
+        15 => {
+            // Derived owner-loss view has the same persisted revision and IDs.
+            status.revision -= 1;
+            status.scheduling.state = "unknown".into();
+            status.scheduling.reason = Some("owner_lost".into());
+            status.turn.state = "unknown".into();
+            status.turn.reason = Some("owner_lost".into());
+            status.message_presence = "mismatch".into();
+        }
+        19 => {
+            status.revision -= 1;
+            set_initial_status(&mut status, 14);
+        }
+        _ => unreachable!(),
+    }
+    status.validate().unwrap();
+    stored["status"] = serde_json::to_value(&status).unwrap();
+    fs::write(source, encode(&stored).unwrap()).unwrap();
+    fs::File::open(source).unwrap().sync_all().unwrap();
+    request.request_id = "status-read".into();
+    request.expected_revision = 6;
+    request.operation = Operation::Reconcile(IntentSelector {
+        intent_ref: intent.clone(),
+    });
+    let read_budget = budget(5000, Arc::new(AtomicBool::new(false)));
+    let verified = reporting
+        .reconcile(
+            &request,
+            selector,
+            "00000000-0000-4000-8000-000000000012".into(),
+            "00000000-0000-4000-8000-000000000013".into(),
+            &read_budget,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(verified.data().status.as_ref(), Some(&status));
+    request.request_id = "status-record".into();
+    request.expected_revision = 8;
+    request.operation = Operation::Record(RecordOutcome {
+        intent_ref: intent.clone(),
+        evidence_ref: Some(reference(Domain::Evidence, verified.data()).unwrap()),
+        state: RecordState::Received,
+    });
+    let recorded = reporting
+        .record(&request, Some(&verified), &read_budget)
+        .unwrap();
+    let after = reporting.status(intent).unwrap().intent;
+    assert_eq!(after.state, State::Received);
+    assert_eq!(after.claim, before.claim);
+    if mode < 14 || mode == 19 {
+        assert_eq!(recorded.receipt.reason, Some(Reason::BindingMismatch));
+        assert_eq!(after, before);
+    } else {
+        assert_eq!(recorded.receipt.outcome, Outcome::Recorded);
+        assert!(
+            before
+                .evidence_refs
+                .iter()
+                .all(|r| after.evidence_refs.contains(r))
+        );
+        assert_eq!(after.evidence_refs.len(), before.evidence_refs.len() + 1);
+    }
+}
+
+#[test]
+fn dispatch_successful_channel_callback_source_change_closes_captured_selection() {
+    run_delivery(4);
+}
+#[test]
+fn dispatch_successful_channel_callback_changing_actual_guarded_k_basis_sends_zero_bytes() {
+    run_delivery(16);
+}
+#[test]
+fn dispatch_successful_authorize_callback_crossing_grant_expiry_sends_zero_bytes() {
+    run_delivery(5);
+}
+#[test]
+fn dispatch_fresh_clock_after_last_k_callback_rechecks_captured_grant_expiry() {
+    run_delivery(17);
+}
+#[test]
+fn dispatch_owner_selection_revoked_by_last_k_clock_callback_sends_zero_bytes() {
+    run_delivery(18);
+}
+#[test]
+fn dispatch_final_guard_contention_stop_is_preemptible_without_settlement_lock_waits() {
+    run_delivery(6);
+}
+#[test]
+fn dispatch_final_guard_contention_uses_original_deadline_without_renewal() {
+    run_delivery(7);
+}
+#[test]
+fn dispatch_ack_with_contended_settlement_and_stop_retains_claim_for_explicit_read() {
+    run_delivery(8);
+}
+#[test]
+fn lost_ack_found_lookup_with_status_error_recovers_receipt_despite_retained_source_status() {
+    run_delivery(9);
+}
+#[test]
+fn unix_reconcile_higher_revision_cannot_unobserve_turn() {
+    run_delivery(10);
+}
+#[test]
+fn unix_reconcile_higher_revision_cannot_unblock_preclaim_delivery() {
+    run_delivery(11);
+}
+#[test]
+fn unix_reconcile_higher_revision_cannot_revert_waiting_idle_to_intent() {
+    run_delivery(12);
+}
+#[test]
+fn unix_reconcile_higher_revision_cannot_revert_scheduled_to_claimed() {
+    run_delivery(13);
+}
+#[test]
+fn unix_reconcile_owner_loss_unknown_accepts_authoritative_terminal_proof() {
+    run_delivery(14);
+}
+#[test]
+fn unix_reconcile_derived_owner_loss_unknown_preserves_observation_and_received_history() {
+    run_delivery(15);
+}
+#[test]
+fn unix_reconcile_same_revision_owner_loss_cannot_invent_claim_or_turn_ids() {
+    run_delivery(19);
+}
+
+struct ReconcileTest<'a> {
+    root: &'a Path,
+    peer: &'a Peer,
+    authorizations: std::rc::Rc<std::cell::Cell<usize>>,
+    stopped: Arc<AtomicBool>,
+}
+fn check_reconcile_preemption(
+    mode: u8,
+    reporting: &super::super::service::NativeReporting<'_>,
+    mut request: types::Request,
+    selector: &Selector,
+    intent: &ExactRef,
+    context: ReconcileTest<'_>,
+) {
+    use crate::storage::EvidenceIo;
+    struct StopStage(Arc<AtomicBool>);
+    impl EvidenceIo for StopStage {
+        fn sync_dir(&self, path: &Path) -> std::io::Result<()> {
+            crate::platform::sync_directory(path)?;
+            self.0.store(true, Ordering::Release);
+            Ok(())
+        }
+    }
+    let claim = request.clone();
+    request.request_id = "budgeted-reconcile".into();
+    request.expected_revision = 4;
+    request.operation = Operation::Reconcile(IntentSelector {
+        intent_ref: intent.clone(),
+    });
+    let snapshot = || {
+        fs::read_dir(context.root.join(DIRECTORY))
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (e.file_name(), fs::read(e.path()).unwrap())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = snapshot();
+    let calls = context.authorizations.get();
+    if matches!(mode, 30 | 34) {
+        context.stopped.store(true, Ordering::Release);
+    }
+    let holder = if matches!(mode, 31 | 32 | 35) {
+        Some(LockHolder::start(
+            context.root.into(),
+            context.stopped.clone(),
+            mode != 32,
+        ))
+    } else {
+        None
+    };
+    let budget = budget(if mode == 32 { 350 } else { 2000 }, context.stopped.clone());
+    let start = Instant::now();
+    let result = if matches!(mode, 34 | 35) {
+        request.operation = Operation::Record(RecordOutcome {
+            intent_ref: intent.clone(),
+            evidence_ref: None,
+            state: RecordState::Unknown,
+        });
+        reporting.record(&request, None, &budget).map(|_| None)
+    } else {
+        reporting.reconcile_with_io(
+            &request,
+            selector,
+            "00000000-0000-4000-8000-000000000012".into(),
+            "00000000-0000-4000-8000-000000000013".into(),
+            &budget,
+            &StopStage(context.stopped),
+        )
+    };
+    let error = match result {
+        Err(error) => error,
+        Ok(_) => panic!("preempted reconcile succeeded"),
+    };
+    assert_eq!(
+        error.code(),
+        if mode == 32 {
+            "native_reporting_deadline"
+        } else {
+            "native_reporting_cancelled"
+        }
+    );
+    assert!(start.elapsed() < Duration::from_millis(750));
+    drop(holder);
+    if matches!(mode, 30 | 34 | 35) {
+        assert_eq!(context.authorizations.get(), calls);
+    }
+    assert_eq!(context.peer.bytes.load(Ordering::SeqCst), 0);
+    assert_eq!(context.peer.connections.load(Ordering::SeqCst), 0);
+    if mode != 33 {
+        assert_eq!(snapshot(), before);
+        assert_eq!(
+            reporting.lookup(&request.request_id).unwrap().outcome,
+            "not_found"
+        );
+    } else {
+        assert_eq!(
+            reporting.lookup(&request.request_id).unwrap().publication,
+            types::Publication::Pending
+        );
+        assert_eq!(
+            reporting.pending_request(intent).unwrap(),
+            Some(request.clone())
+        );
+        let retained = snapshot();
+        let mut other = request.clone();
+        other.request_id = "cannot-append-past".into();
+        let fresh = || {
+            super::CallBudget::new(
+                Instant::now() + Duration::from_secs(2),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap()
+        };
+        let result = reporting.reconcile(
+            &other,
+            selector,
+            "00000000-0000-4000-8000-000000000012".into(),
+            "00000000-0000-4000-8000-000000000013".into(),
+            &fresh(),
+        );
+        assert!(matches!(result, Err(e) if e.code() == "storage_uncertain"));
+        assert_eq!(snapshot(), retained);
+        assert!(
+            reporting
+                .reconcile(
+                    &request,
+                    selector,
+                    "00000000-0000-4000-8000-000000000012".into(),
+                    "00000000-0000-4000-8000-000000000013".into(),
+                    &fresh()
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            reporting.lookup(&request.request_id).unwrap().publication,
+            types::Publication::Confirmed
+        );
+    }
+    assert_eq!(
+        reporting.status(intent).unwrap().intent.state,
+        State::Claimed
+    );
+    assert!(reporting.claim(&claim).unwrap().1.is_none());
+    assert_eq!(context.peer.requests.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn reconcile_already_stopped_has_no_callbacks_locks_or_writes() {
+    run_delivery(30);
+}
+#[test]
+fn reconcile_cancel_during_guard_contention_uses_same_budget() {
+    run_delivery(31);
+}
+#[test]
+fn reconcile_deadline_during_guard_contention_is_not_renewed() {
+    run_delivery(32);
+}
+#[test]
+fn reconcile_stage_preemption_retains_exact_original_confirmation_fence() {
+    run_delivery(33);
+}
+#[test]
+fn reconcile_outcome_settlement_already_stopped_has_no_callbacks_or_writes() {
+    run_delivery(34);
+}
+#[test]
+fn reconcile_outcome_settlement_contention_stop_uses_same_budget() {
+    run_delivery(35);
+}
+#[test]
+fn dispatch_k_source_callback_crossing_source_expiry_sends_zero_bytes() {
+    run_delivery(21);
+}
+#[test]
+fn dispatch_k_source_callback_at_inclusive_source_end_sends_once() {
+    run_delivery(20);
+}
+#[test]
+fn dispatch_k_material_window_has_useful_nonzero_lease() {
+    run_delivery(22);
+}

@@ -1215,6 +1215,41 @@ pub fn progress_with_guard(
     guard: &WorkspaceGuard,
     caller: &TrustedCoordinationCaller,
 ) -> NativeResult<Progress> {
+    let (q, h, accounting) = reporting_inputs(root, raw, guard, caller)?;
+    super::projection::project(&h, &q, caller, accounting.as_deref())
+}
+pub(crate) fn reporting_snapshot_with_guard(
+    root: &Path,
+    raw: &[u8],
+    guard: &WorkspaceGuard,
+    caller: &TrustedCoordinationCaller,
+) -> NativeResult<KReportingSnapshot> {
+    let (q, h, accounting) = reporting_inputs(root, raw, guard, caller)?;
+    let mut window = MaterialWindow::retained(&h.state, &q);
+    window.bounded &= accounting.is_some();
+    let progress = super::projection::project_with_window(
+        &h,
+        &q,
+        caller,
+        accounting.as_deref(),
+        Some(&mut window),
+    )?;
+    let basis = progress
+        .basis()
+        .map_err(|_| Error::new(Reason::AuthorityCorrupt))?;
+    Ok(KReportingSnapshot {
+        basis,
+        query_at: window.query_at,
+        valid_through: window.valid_through,
+        bounded: window.bounded,
+    })
+}
+fn reporting_inputs(
+    root: &Path,
+    raw: &[u8],
+    guard: &WorkspaceGuard,
+    caller: &TrustedCoordinationCaller,
+) -> NativeResult<(ProgressQuery, History, Option<Vec<u64>>)> {
     storage_error(guard.validate_for(root))?;
     storage_error(guard.validate_for(&caller.root))?;
     storage_error(caller.binding(guard))?;
@@ -1233,5 +1268,5 @@ pub fn progress_with_guard(
         .map_err(|_| Error::new(Reason::Unauthorized))?;
     let h = load(caller)?;
     let accounting = inventory(caller, guard, &h).ok();
-    super::projection::project(&h, &q, caller, accounting.as_deref())
+    Ok((q, h, accounting))
 }

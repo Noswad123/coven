@@ -1,5 +1,203 @@
 use super::*;
 
+pub(super) fn reporting_basis(f: &Flow, now: u64, age: u64) -> crate::native_delivery::wire::Basis {
+    let guard = WorkspaceGuard::existing(f.d.f.dir.path(), Duration::ZERO).unwrap();
+    progress_with_guard(
+        f.d.f.dir.path(),
+        &encode(&ProgressQuery {
+            contract: CONTRACT.into(),
+            authority_id: "authority".into(),
+            batch_ref: f.d.f.batch.batch_ref.clone(),
+            now_unix_ms: now,
+            max_age_ms: age,
+        })
+        .unwrap(),
+        &guard,
+        f.d.f.engine.caller(),
+    )
+    .unwrap()
+    .basis()
+    .unwrap()
+}
+
+#[test]
+fn reporting_basis_original_inclusive_horizon_and_query_time_stability() {
+    let mut f = Flow::complete();
+    let grants = f.grants();
+    f.pass_accept(&grants);
+    let history = f.state().decisions.clone();
+    let first = reporting_basis(&f, 10, 240000);
+    assert_eq!(first, reporting_basis(&f, 11, 240000));
+    let boundary = reporting_basis(&f, 240000, 240000);
+    assert_eq!(boundary.rows[2].verification_refs.len(), 1);
+    assert_eq!(boundary.rows[2].human_decision_refs.len(), 1);
+    let expired = reporting_basis(&f, 240001, 240000);
+    assert!(expired.rows[2].verification_refs.is_empty());
+    assert!(expired.rows[2].human_decision_refs.is_empty());
+    assert!(
+        expired.rows[2]
+            .blockers
+            .iter()
+            .any(|s| s == "decision_expired")
+    );
+    assert_ne!(boundary, expired);
+    assert_eq!(history, f.state().decisions);
+}
+
+#[test]
+fn reporting_basis_causal_identical_hash_supersession_requires_fresh_human_operation() {
+    let mut f = Flow::complete();
+    let grants = f.grants();
+    f.pass_accept(&grants);
+    let initial = reporting_basis(&f, 10, 240000);
+    let later = f.review_request("report-later-identical-pass", ReviewDecision::Pass, 10);
+    let pass = f
+        .service(
+            &later,
+            SemanticAuthorization::Verify(&grants.review),
+            &storage::SystemEvidenceIo,
+        )
+        .unwrap();
+    assert_eq!(f.state().decisions[0].0, f.state().decisions[2].0);
+    let superseded = reporting_basis(&f, 10, 240000);
+    assert_eq!(
+        superseded.rows[2].verification_refs,
+        initial.rows[2].verification_refs
+    );
+    assert!(superseded.rows[2].human_decision_refs.is_empty());
+    assert!(
+        superseded.rows[2]
+            .blockers
+            .iter()
+            .any(|s| s == "decision_support_inapplicable")
+    );
+    assert_ne!(initial, superseded);
+    let fresh = f.human_request(
+        "report-fresh-human",
+        HumanDecision::Accept,
+        pass.receipt.record_ref,
+        10,
+    );
+    f.service(
+        &fresh,
+        SemanticAuthorization::Human(&grants.human),
+        &storage::SystemEvidenceIo,
+    )
+    .unwrap();
+    assert_eq!(
+        reporting_basis(&f, 10, 240000).rows[2]
+            .human_decision_refs
+            .len(),
+        1
+    );
+    assert_eq!(f.state().decisions.len(), 4);
+}
+
+#[test]
+fn reporting_basis_observation_revision_refresh_does_not_renew_decisions() {
+    let mut f = Flow::complete();
+    let grants = f.grants();
+    f.pass_accept(&grants);
+    let original = reporting_basis(&f, 10, 240000);
+    let history = f.state().decisions.clone();
+    let path = f.d.f.dir.path().join("runtime-d.json");
+    let mut chain = read_owned(&path).unwrap();
+    chain["observation"]["authority_revision"] = json!(100);
+    write_owned(&path, &chain);
+    f.import("d", "observation", "", "report-audit-refresh", 11);
+    assert_eq!(original, reporting_basis(&f, 11, 240000));
+    assert_eq!(history, f.state().decisions);
+    // Each flow retains its own bounded import reservation; do not borrow it
+    // for two new observations after all four roles have completed.
+    let mut f = Flow::complete();
+    let grants = f.grants();
+    f.pass_accept(&grants);
+    let history = f.state().decisions.clone();
+    let path = f.d.f.dir.path().join("runtime-d.json");
+    let mut chain = read_owned(&path).unwrap();
+    chain["observation"]["authority_revision"] = json!(101);
+    chain["observation"]["observed_at_unix_ms"] = json!(240001);
+    write_owned(&path, &chain);
+    let path = f.d.f.dir.path().join("flow-plans.json");
+    let mut plans = read_owned(&path).unwrap();
+    plans["d"]["checked"] = json!(240001);
+    write_owned(&path, &plans);
+    f.install();
+    f.import("d", "observation", "", "report-expired-refresh", 240001);
+    let expired = reporting_basis(&f, 240001, 240000);
+    assert!(expired.rows[2].verification_refs.is_empty());
+    assert!(expired.rows[2].human_decision_refs.is_empty());
+    assert_eq!(history, f.state().decisions);
+}
+
+#[test]
+fn reporting_basis_negative_and_deferred_decisions_keep_binding_not_positive_horizons() {
+    let mut f = Flow::complete();
+    let grants = f.grants();
+    for (i, decision) in [ReviewDecision::Fail, ReviewDecision::Deferred]
+        .into_iter()
+        .enumerate()
+    {
+        let r = f.review_request(&format!("report-negative-{i}"), decision, 10);
+        let result = f
+            .service(
+                &r,
+                SemanticAuthorization::Verify(&grants.review),
+                &storage::SystemEvidenceIo,
+            )
+            .unwrap();
+        assert_eq!(result.receipt.outcome, Outcome::Recorded);
+        assert_eq!(
+            reporting_basis(&f, 240001, 240000).rows[2].verification_refs,
+            vec![result.receipt.record_ref.unwrap()]
+        );
+    }
+    let r = f.human_request("report-defer-human", HumanDecision::Deferred, None, 10);
+    let result = f
+        .service(
+            &r,
+            SemanticAuthorization::Human(&grants.human),
+            &storage::SystemEvidenceIo,
+        )
+        .unwrap();
+    assert_eq!(
+        reporting_basis(&f, 240001, 240000).rows[2].human_decision_refs,
+        vec![result.receipt.record_ref.unwrap()]
+    );
+}
+
+#[test]
+fn actual_guarded_reporting_adapter_preserves_four_roles_and_current_review_facts() {
+    let mut f = Flow::complete();
+    let grants = f.grants();
+    f.pass_accept(&grants);
+    let derive = |now| {
+        let guard = WorkspaceGuard::existing(f.d.f.dir.path(), Duration::ZERO).unwrap();
+        crate::handoff_reporting::native::derive_report(
+            f.d.f.dir.path(),
+            &encode(&ProgressQuery {
+                contract: CONTRACT.into(),
+                authority_id: "authority".into(),
+                batch_ref: f.d.f.batch.batch_ref.clone(),
+                now_unix_ms: now,
+                max_age_ms: 240000,
+            })
+            .unwrap(),
+            f.d.f.engine.caller(),
+            &guard,
+        )
+        .unwrap()
+    };
+    let report = derive(10);
+    assert_eq!(report.basis.rows.len(), 4);
+    assert_eq!(report.basis.rows[2].verification_refs.len(), 1);
+    assert_eq!(report.basis.rows[2].human_decision_refs.len(), 1);
+    assert_eq!(report, derive(11));
+    let expired = derive(240001);
+    assert!(expired.basis.rows[2].human_decision_refs.is_empty());
+    assert_ne!(report.logical_summary_key, expired.logical_summary_key);
+}
+
 struct SourceABA {
     base: Box<dyn CoordinationHost>,
     twin: Sources,
@@ -638,4 +836,232 @@ fn qualified_encoder_blocks_unapproved_reason_before_publication_and_read_guard_
         .unwrap();
     assert_eq!(error.code(), "receipt_response_conformance_breach");
     assert!(f.state().slot(&who("a")).unwrap().facts.admission.is_none());
+}
+
+fn reporting_snapshot(f: &Flow, now: u64, age: u64) -> KReportingSnapshot {
+    let guard = WorkspaceGuard::existing(f.d.f.dir.path(), Duration::ZERO).unwrap();
+    reporting_snapshot_with_guard(
+        f.d.f.dir.path(),
+        &encode(&ProgressQuery {
+            contract: CONTRACT.into(),
+            authority_id: "authority".into(),
+            batch_ref: f.d.f.batch.batch_ref.clone(),
+            now_unix_ms: now,
+            max_age_ms: age,
+        })
+        .unwrap(),
+        &guard,
+        f.d.f.engine.caller(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn temporal_snapshot_decision_support_expires_inside_source_callback_before_rows_or_consent() {
+    let mut f = Flow::complete();
+    let grants = f.grants();
+    f.pass_accept(&grants);
+    let original = f.state().decisions.clone();
+    let path = f.d.f.dir.path().join("flow-plans.json");
+    let mut plans = read_owned(&path).unwrap();
+    plans["c"]["checked"] = json!(20);
+    plans["d"]["checked"] = json!(20);
+    write_owned(&path, &plans);
+    f.install();
+    let pass = f.review_request(
+        "temporal-fresh-pass-without-renewing-old-human",
+        ReviewDecision::Pass,
+        20,
+    );
+    assert_eq!(
+        f.service(
+            &pass,
+            SemanticAuthorization::Verify(&grants.review),
+            &storage::SystemEvidenceIo
+        )
+        .unwrap()
+        .receipt
+        .outcome,
+        Outcome::Recorded
+    );
+    let history = f.state().decisions.clone();
+    assert_eq!(&history[..2], original.as_slice());
+    let before = reporting_snapshot(&f, 239999, 240000);
+    assert!(before.valid_at(240000));
+    assert!(!before.valid_at(240001));
+    assert!(
+        before
+            .basis()
+            .rows
+            .iter()
+            .all(|r| r.source_state == "current" && r.freshness == "fresh")
+    );
+    assert!(!before.basis().rows[2].verification_refs.is_empty());
+    assert!(
+        before.basis().rows[2]
+            .blockers
+            .iter()
+            .any(|b| b == "decision_support_inapplicable")
+    );
+    let clock = ReportingClock::new(239999);
+    let replacement = NativeCoordination::provision(dummy_caller(&f.d));
+    let caller = std::mem::replace(&mut f.d.f.engine, replacement).into_caller();
+    f.d.f.engine = NativeCoordination::provision(
+        super::super::super::reporting_support::clock_caller(caller, clock.clone()),
+    );
+    let query = encode(&ProgressQuery {
+        contract: CONTRACT.into(),
+        authority_id: "authority".into(),
+        batch_ref: f.d.f.batch.batch_ref.clone(),
+        now_unix_ms: 239999,
+        max_age_ms: 240000,
+    })
+    .unwrap();
+    crate::handoff_reporting::native::run_temporal_fixture(
+        23,
+        f.d.f.dir.path(),
+        f.d.f.engine.caller(),
+        query,
+        f.d.f.engine.caller().workspace.clone(),
+        clock,
+    );
+    let expired = reporting_snapshot(&f, 240001, 240000);
+    assert!(
+        expired
+            .basis()
+            .rows
+            .iter()
+            .all(|r| r.source_state == "current" && r.freshness == "fresh")
+    );
+    assert!(expired.basis().rows[2].human_decision_refs.is_empty());
+    assert!(
+        expired.basis().rows[2]
+            .blockers
+            .iter()
+            .any(|b| b == "decision_expired")
+    );
+    assert_ne!(before.basis(), expired.basis());
+    assert_eq!(history, f.state().decisions);
+}
+
+#[test]
+fn temporal_snapshot_captures_same_actual_tuple_once_and_keeps_original_horizons() {
+    let mut f = Flow::complete();
+    let grants = f.grants();
+    f.pass_accept(&grants);
+    let mut plan = read_owned(&f.d.f.dir.path().join("flow-plans.json")).unwrap()["a"].clone();
+    plan["checked"] = json!(8);
+    let twin = selected(f.d.f.dir.path(), "a", &plan);
+    let calls = Rc::new(Cell::new(0));
+    let replacement = NativeCoordination::provision(dummy_caller(&f.d));
+    let mut caller = std::mem::replace(&mut f.d.f.engine, replacement).into_caller();
+    // First callback returns A (checked 8); a second would return B (checked 10).
+    struct Alternating(SourceABA);
+    impl CoordinationHost for Alternating {
+        fn authorize_control(&self, r: &Request, c: &Control) -> crate::Result<()> {
+            self.0.base.authorize_control(r, c)
+        }
+        fn authorize_read(&self, a: &str) -> crate::Result<()> {
+            self.0.base.authorize_read(a)
+        }
+        fn profile(&self, r: &ExactRef) -> crate::Result<&NativeProfile> {
+            self.0.base.profile(r)
+        }
+        fn sources(&self, c: &Caller, r: u64, t: u64) -> crate::Result<SelectedSources<'_>> {
+            if *c == who("a") {
+                let n = self.0.calls.get() + 1;
+                self.0.calls.set(n);
+                if n == 1 {
+                    return Ok(SelectedSources {
+                        resolver: &self.0.twin.resolver,
+                        resolved: &self.0.twin.resolved,
+                        check: &self.0.twin.check,
+                    });
+                }
+            }
+            self.0.base.sources(c, r, t)
+        }
+    }
+    caller.host = Box::new(Alternating(SourceABA {
+        base: caller.host,
+        twin,
+        calls: calls.clone(),
+        persistent: false,
+    }));
+    f.d.f.engine = NativeCoordination::provision(caller);
+    let snapshot = reporting_snapshot(&f, 10, 5);
+    assert_eq!(calls.get(), 1);
+    assert!(!snapshot.valid_at(9));
+    assert!(snapshot.valid_at(11));
+    assert!(snapshot.valid_at(13));
+    assert!(!snapshot.valid_at(14));
+    assert_eq!(snapshot.basis().rows.len(), 4);
+    // Already stale original d checks remain diagnostics, not a zero lease.
+    assert_eq!(snapshot.basis().rows[3].freshness, "stale");
+    let refreshed = reporting_snapshot(&f, 10, 5);
+    assert_eq!(calls.get(), 2);
+    assert!(refreshed.valid_at(14));
+    assert!(!snapshot.valid_at(14));
+}
+
+#[test]
+fn temporal_snapshot_future_and_stale_rows_are_bounded_but_unbounded_source_errors_are_not() {
+    crate::coordination::native::with_reporting_temporal_fixture(|root, caller, raw, _, clock| {
+        let snapshot = |now| {
+            let mut q: ProgressQuery = decode(&raw).unwrap();
+            q.now_unix_ms = now;
+            let guard = WorkspaceGuard::existing(root, Duration::ZERO).unwrap();
+            reporting_snapshot_with_guard(root, &encode(&q).unwrap(), &guard, caller).unwrap()
+        };
+        let future = snapshot(5);
+        assert!(future.valid_at(6));
+        assert!(future.valid_at(9));
+        assert!(!future.valid_at(10));
+        assert_eq!(future.basis().rows[0].freshness, "future");
+        let stale = snapshot(1001);
+        assert!(stale.valid_at(1002));
+        assert_eq!(stale.basis().rows.len(), 4);
+        assert_eq!(stale.basis().rows[0].freshness, "stale");
+        clock.calls.set(0);
+        fs::remove_file(root.join("a/a")).unwrap();
+        let unavailable = snapshot(900);
+        assert_eq!(unavailable.basis().rows[0].source_state, "mismatch");
+        assert_eq!(unavailable.basis().rows.len(), 4);
+        assert!(!unavailable.valid_at(900));
+        assert_eq!(clock.calls.get(), 1);
+    });
+}
+
+#[test]
+fn temporal_window_future_starts_inclusive_ends_stale_facts_and_safe_arithmetic() {
+    let query = ProgressQuery {
+        contract: CONTRACT.into(),
+        authority_id: "authority".into(),
+        batch_ref: rf("batch"),
+        now_unix_ms: 10,
+        max_age_ms: 5,
+    };
+    let state = State::default();
+    let mut window = MaterialWindow::retained(&state, &query);
+    window.start(20);
+    assert_eq!(window.valid_through, 19);
+    window.inclusive_end(12);
+    assert_eq!(window.valid_through, 12);
+    window.inclusive_end(9);
+    assert_eq!(window.valid_through, 12);
+    let mut future = MaterialWindow::retained(&state, &query);
+    future.observation(15, 5);
+    assert_eq!(future.valid_through, 14);
+    let mut observation = MaterialWindow::retained(&state, &query);
+    observation.observation(8, 5);
+    assert_eq!(observation.valid_through, 13);
+    let mut stale = MaterialWindow::retained(&state, &query);
+    stale.observation(0, 5);
+    assert_eq!(stale.valid_through, SAFE);
+    let mut safe_query = query;
+    safe_query.now_unix_ms = SAFE;
+    let mut safe = MaterialWindow::retained(&state, &safe_query);
+    safe.observation(SAFE, SAFE);
+    assert_eq!(safe.valid_through, SAFE);
+    assert!(safe.bounded);
 }

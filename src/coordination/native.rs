@@ -10,11 +10,13 @@ mod store;
 mod trust;
 pub mod types;
 
+pub(crate) use store::reporting_snapshot_with_guard;
 pub use store::{NativeCoordination, lookup, progress, progress_with_guard};
 pub use trust::{
     TrustedContributionReview, TrustedCoordinationCaller, TrustedHumanDecision,
     TrustedIndependentReview, TrustedRunOwner,
 };
+pub(crate) use types::KReportingSnapshot;
 pub use types::{Error, MutationReport, Request};
 
 use crate::{coordination::codec, error::require, native_delivery::wire::ExactRef};
@@ -76,3 +78,6 @@ fn decode<T: serde::de::DeserializeOwned>(raw: &[u8]) -> crate::Result<T> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::{ReportingClock, with_reporting_fixture, with_reporting_temporal_fixture};

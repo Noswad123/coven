@@ -655,11 +655,22 @@ fn live_source<'a>(
     now: u64,
 ) -> Result<SelectedSources<'a>, Reason> {
     let slot = state.slot(who)?;
-    let s = slot.selection.as_ref().ok_or(Reason::SelectionPending)?;
+    slot.selection.as_ref().ok_or(Reason::SelectionPending)?;
     let live = caller
         .host
         .sources(who, slot.revision, now)
         .map_err(|_| Reason::SourceBlocked)?;
+    validate_live_source(state, who, now, &live)?;
+    Ok(live)
+}
+fn validate_live_source(
+    state: &State,
+    who: &Caller,
+    now: u64,
+    live: &SelectedSources<'_>,
+) -> Result<(), Reason> {
+    let slot = state.slot(who)?;
+    let s = slot.selection.as_ref().ok_or(Reason::SelectionPending)?;
     live.resolver
         .validate(live.resolved, live.check, now)
         .map_err(|_| Reason::SourceBlocked)?;
@@ -684,7 +695,106 @@ fn live_source<'a>(
     {
         return Err(Reason::BindingMismatch);
     }
-    Ok(live)
+    Ok(())
+}
+
+struct ReportingSource<'a> {
+    live: SelectedSources<'a>,
+    row_valid: Option<bool>,
+    semantic_valid: Option<Result<(), Reason>>,
+}
+/// One evaluation captures the actual callback tuple and its validation result.
+/// No second lookup can substitute a different check or a longer live horizon.
+pub(super) struct ReportingSources<'a, 'w> {
+    state: &'a State,
+    caller: &'a TrustedCoordinationCaller,
+    now: u64,
+    age: u64,
+    window: Option<&'w mut MaterialWindow>,
+    captured: std::collections::BTreeMap<(Caller, u64), ReportingSource<'a>>,
+    failed: std::collections::BTreeMap<(Caller, u64), crate::Error>,
+}
+impl<'a, 'w> ReportingSources<'a, 'w> {
+    pub fn new(
+        state: &'a State,
+        caller: &'a TrustedCoordinationCaller,
+        now: u64,
+        age: u64,
+        window: Option<&'w mut MaterialWindow>,
+    ) -> Self {
+        Self {
+            state,
+            caller,
+            now,
+            age: age.min(state.freshness),
+            window,
+            captured: Default::default(),
+            failed: Default::default(),
+        }
+    }
+    pub fn select(&mut self, who: &Caller, revision: u64) -> crate::Result<SelectedSources<'a>> {
+        let key = (who.clone(), revision);
+        if let Some(error) = self.failed.get(&key) {
+            return Err(error.clone());
+        }
+        if !self.captured.contains_key(&key) {
+            let live = match self.caller.host.sources(who, revision, self.now) {
+                Ok(live) => live,
+                Err(error) => {
+                    if let Some(w) = &mut self.window {
+                        w.bounded = false;
+                    }
+                    self.failed.insert(key, error.clone());
+                    return Err(error);
+                }
+            };
+            if let Some(w) = &mut self.window {
+                match serde_json::from_value::<SourceCheckData>(live.check.data().clone()) {
+                    Ok(data) if data.validate().is_ok() => w.source(&data, self.age),
+                    _ => w.bounded = false,
+                }
+            }
+            self.captured.insert(
+                key.clone(),
+                ReportingSource {
+                    live,
+                    row_valid: None,
+                    semantic_valid: None,
+                },
+            );
+        }
+        let live = &self.captured[&key].live;
+        Ok(SelectedSources {
+            resolver: live.resolver,
+            resolved: live.resolved,
+            check: live.check,
+        })
+    }
+    pub fn row_validated(&mut self, who: &Caller, revision: u64, valid: bool) {
+        if let Some(captured) = self.captured.get_mut(&(who.clone(), revision)) {
+            captured.row_valid = Some(valid);
+        }
+        if !valid && let Some(w) = &mut self.window {
+            w.bounded = false;
+        }
+    }
+    fn live(&mut self, who: &Caller) -> Result<SelectedSources<'a>, Reason> {
+        let revision = self.state.slot(who)?.revision;
+        let live = self
+            .select(who, revision)
+            .map_err(|_| Reason::SourceBlocked)?;
+        let captured = self.captured.get_mut(&(who.clone(), revision)).unwrap();
+        let outcome = *captured
+            .semantic_valid
+            .get_or_insert_with(|| validate_live_source(self.state, who, self.now, &live));
+        if outcome.is_err()
+            && let Some(w) = &mut self.window
+        {
+            w.bounded = false;
+        }
+        outcome?;
+        Ok(live)
+    }
 }
 pub(super) fn live_record(
     state: &State,
@@ -1004,6 +1114,36 @@ pub(super) fn acceptance_at_age(
     max_age: u64,
     caller: &TrustedCoordinationCaller,
 ) -> bool {
+    acceptance_with(state, candidate, now, max_age, |old| {
+        live_source(state, caller, &old.caller, now)
+            .is_ok_and(|live| matching_live_check(old, &live))
+    })
+}
+pub(super) fn reporting_acceptance_at_age(
+    state: &State,
+    candidate: &CandidateBinding,
+    now: u64,
+    max_age: u64,
+    sources: &mut ReportingSources<'_, '_>,
+) -> bool {
+    acceptance_with(state, candidate, now, max_age, |old| {
+        sources
+            .live(&old.caller)
+            .is_ok_and(|live| matching_live_check(old, &live))
+    })
+}
+fn matching_live_check(old: &SourceCheckData, live: &SelectedSources<'_>) -> bool {
+    live.check.data()["applicability_generation"] == json!(old.applicability_generation)
+        && live.check.data()["applicability_refs"] == json!(old.applicability_refs)
+        && live.check.data()["decision_refs"] == json!(old.decision_refs)
+}
+fn acceptance_with(
+    state: &State,
+    candidate: &CandidateBinding,
+    now: u64,
+    max_age: u64,
+    mut live_matches: impl FnMut(&SourceCheckData) -> bool,
+) -> bool {
     if !accepted(state, candidate, now) {
         return false;
     }
@@ -1018,11 +1158,96 @@ pub(super) fn acceptance_at_age(
     {
         return false;
     }
-    checks.iter().all(|old| {
-        live_source(state, caller, &old.caller, now).is_ok_and(|live| {
-            live.check.data()["applicability_generation"] == json!(old.applicability_generation)
-                && live.check.data()["applicability_refs"] == json!(old.applicability_refs)
-                && live.check.data()["decision_refs"] == json!(old.decision_refs)
-        })
-    })
+    checks.iter().all(&mut live_matches)
+}
+
+/// Reporting uses retained decisions, not renewed decisions derived from a query.
+/// This shares the semantic validator and local source selection with mutation
+/// preflight, but never performs native reads or publishes anything.
+pub(super) fn reporting_decisions(
+    state: &State,
+    who: &Caller,
+    now: u64,
+    max_age: u64,
+    sources: &mut ReportingSources<'_, '_>,
+) -> (Vec<ExactRef>, Vec<ExactRef>, Vec<String>) {
+    let mut verification = vec![];
+    let mut human = vec![];
+    let mut blockers = std::collections::BTreeSet::new();
+    for (index, (reference, record, checks)) in state.decisions.iter().enumerate() {
+        if record.payload["candidate"]["caller"] != json!(who)
+            && !(record.operation == "verify" && record.payload["verifier"]["caller"] == json!(who))
+        {
+            continue;
+        }
+        let mut applicable = || -> Result<(), &'static str> {
+            let candidate: CandidateBinding =
+                serde_json::from_value(record.payload["candidate"].clone())
+                    .map_err(|_| "decision_binding_inapplicable")?;
+            if state.decisions[index + 1..].iter().any(|(_, later, _)| {
+                later.operation == record.operation
+                    && later.payload["candidate"] == record.payload["candidate"]
+            }) {
+                return Err("decision_superseded");
+            }
+            let control: Control = serde_json::from_value(json!({
+                "operation": record.operation, "payload": record.payload
+            }))
+            .map_err(|_| "decision_binding_inapplicable")?;
+            if now < record.at_unix_ms {
+                return Err("decision_future");
+            }
+            if positive(&control) {
+                let freshness = state.freshness.min(max_age);
+                if record.valid_until_unix_ms.is_none_or(|t| now > t)
+                    || !record
+                        .evidence_observed_at_unix_ms
+                        .is_some_and(|t| t <= now && now - t <= freshness)
+                    || checks.iter().any(|c| !c.current(now, freshness))
+                {
+                    return Err("decision_expired");
+                }
+                if record.operation == "human_decision" && !accepted(state, &candidate, now) {
+                    return Err("decision_support_inapplicable");
+                }
+                for old in checks {
+                    let live = sources
+                        .live(&old.caller)
+                        .map_err(|_| "decision_source_inapplicable")?;
+                    let data = live.check.data();
+                    if data["assignment_revision"] != old.assignment_revision
+                        || data["source_manifest_ref"] != json!(old.source_manifest_ref)
+                        || data["applicability_generation"] != json!(old.applicability_generation)
+                        || data["applicability_refs"] != json!(old.applicability_refs)
+                        || data["decision_refs"] != json!(old.decision_refs)
+                    {
+                        return Err("decision_source_inapplicable");
+                    }
+                }
+            }
+            let request = Request {
+                contract: CONTRACT.into(),
+                authority_id: sources.caller.authority.clone(),
+                request_id: "report-applicability".into(),
+                expected_revision: 0,
+                at_unix_ms: now,
+                control,
+            };
+            derive(state, &request, &record.operator_ref, checks)
+                .map_err(|_| "decision_binding_inapplicable")?;
+            Ok(())
+        };
+        match applicable() {
+            Ok(()) if record.operation == "verify" => verification.push(reference.clone()),
+            Ok(()) => human.push(reference.clone()),
+            Err(code) => {
+                blockers.insert(code.to_owned());
+            }
+        }
+    }
+    verification.sort();
+    verification.dedup();
+    human.sort();
+    human.dedup();
+    (verification, human, blockers.into_iter().collect())
 }

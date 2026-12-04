@@ -1604,7 +1604,8 @@ fn negative_deferred_supersession_and_explicit_exclusion_do_not_grant_unchanged_
             .count(),
         4
     );
-    assert_eq!(f.d.f.progress().rows[2].human_decision_refs.len(), 3);
+    // All four operations remain in history; only the applicable decision is projected.
+    assert_eq!(f.d.f.progress().rows[2].human_decision_refs.len(), 1);
 }
 
 #[test]
@@ -2044,9 +2045,28 @@ fn maximal_supported_decision_history_and_four_large_claims_keep_both_progress_a
         encode(&view).unwrap().len(),
         state.decisions.len()
     );
-    assert_eq!(view.rows[2].verification_refs.len(), count + 1);
-    assert_eq!(view.rows[3].verification_refs.len(), count + 1);
-    assert_eq!(view.rows[2].human_decision_refs.len(), 1);
+    let latest = state.decisions.last().unwrap().0.clone();
+    assert_eq!(view.rows[2].verification_refs, vec![latest.clone()]);
+    assert_eq!(view.rows[3].verification_refs, vec![latest]);
+    assert!(view.rows[2].human_decision_refs.is_empty());
+    for row in &view.rows[2..] {
+        assert!(row.blockers.iter().any(|b| b == "decision_superseded"));
+    }
+    assert!(
+        view.rows[2]
+            .blockers
+            .iter()
+            .any(|b| b == "decision_support_inapplicable")
+    );
+    let expired = review::reporting_basis(&f, 240001, 240000);
+    assert!(
+        expired.rows[2]
+            .blockers
+            .iter()
+            .any(|b| b == "decision_expired")
+    );
+    assert!(expired.rows[2].human_decision_refs.is_empty());
+    assert_eq!(f.state().decisions, state.decisions);
     let guard = WorkspaceGuard::existing(f.d.f.dir.path(), Duration::ZERO).unwrap();
     let query = ProgressQuery {
         contract: CONTRACT.into(),
