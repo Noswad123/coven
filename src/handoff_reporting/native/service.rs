@@ -117,17 +117,58 @@ impl<'a> NativeReporting<'a> {
     fn guard(&self) -> Result<WorkspaceGuard> {
         WorkspaceGuard::existing(&self.caller.root, Duration::from_secs(3))
     }
+    fn budget_guard(&self, budget: Option<&CallBudget>) -> Result<WorkspaceGuard> {
+        match budget {
+            Some(budget) => budget.guard(&self.caller.root),
+            None => self.guard(),
+        }
+    }
     pub(super) fn lookup(&self, key: &str) -> Result<Lookup> {
+        self.lookup_with_budget(key, None)
+    }
+    pub(super) fn lookup_with_budget(
+        &self,
+        key: &str,
+        budget: Option<&CallBudget>,
+    ) -> Result<Lookup> {
+        check_budget(budget)?;
         self.caller.host.authorize_read(None)?;
-        self.journal.lookup(key, &self.guard()?)
+        check_budget(budget)?;
+        let result = self.journal.lookup(key, &self.budget_guard(budget)?)?;
+        check_budget(budget)?;
+        Ok(result)
     }
     pub(super) fn status(&self, intent: &ExactRef) -> Result<StatusView> {
+        self.status_with_budget(intent, None)
+    }
+    pub(super) fn status_with_budget(
+        &self,
+        intent: &ExactRef,
+        budget: Option<&CallBudget>,
+    ) -> Result<StatusView> {
+        check_budget(budget)?;
         self.caller.host.authorize_read(Some(intent))?;
-        self.journal.status(intent, &self.guard()?)
+        check_budget(budget)?;
+        let result = self.journal.status(intent, &self.budget_guard(budget)?)?;
+        check_budget(budget)?;
+        Ok(result)
     }
     pub(super) fn pending_request(&self, intent: &ExactRef) -> Result<Option<Request>> {
+        self.pending_request_with_budget(intent, None)
+    }
+    pub(super) fn pending_request_with_budget(
+        &self,
+        intent: &ExactRef,
+        budget: Option<&CallBudget>,
+    ) -> Result<Option<Request>> {
+        check_budget(budget)?;
         self.caller.host.authorize_read(Some(intent))?;
-        self.journal.pending_request(intent, &self.guard()?)
+        check_budget(budget)?;
+        let result = self
+            .journal
+            .pending_request(intent, &self.budget_guard(budget)?)?;
+        check_budget(budget)?;
+        Ok(result)
     }
     fn replay(
         &self,
@@ -161,20 +202,32 @@ impl<'a> NativeReporting<'a> {
         Ok(Some(result))
     }
     pub(super) fn prepare(&self, request: &Request) -> Result<MutationResult> {
+        self.prepare_with_budget(request, None)
+    }
+    pub(super) fn prepare_with_budget(
+        &self,
+        request: &Request,
+        budget: Option<&CallBudget>,
+    ) -> Result<MutationResult> {
+        check_budget(budget)?;
         require(
             matches!(request.operation, Operation::Prepare(_)),
             "schema_invalid",
         )?;
-        let guard = self.guard()?;
-        if let Some(result) = self.replay(request, &guard, None)? {
+        let guard = self.budget_guard(budget)?;
+        if let Some(result) = self.replay(request, &guard, budget)? {
+            check_budget(budget)?;
             return Ok(result);
         }
         self.caller.host.authorize(request, false)?;
+        check_budget(budget)?;
         let Operation::Prepare(p) = &request.operation else {
             unreachable!()
         };
         require(self.caller.report(&guard)? == p.report, "source_blocked")?;
+        check_budget(budget)?;
         self.channel.preflight_receive(&p.receive)?;
+        check_budget(budget)?;
         let intent = Intent {
             report: p.report.clone(),
             receive: p.receive.clone(),
@@ -183,32 +236,64 @@ impl<'a> NativeReporting<'a> {
             claim: None,
             evidence_refs: vec![],
         };
-        Ok(self
+        let result = self
             .journal
-            .apply(request, Some(intent), None, &guard, &SystemEvidenceIo)?
-            .0)
+            .apply_with_budget(
+                request,
+                Some(intent),
+                None,
+                &guard,
+                &SystemEvidenceIo,
+                budget,
+            )?
+            .0;
+        check_budget(budget)?;
+        Ok(result)
     }
     pub(super) fn claim(
         &self,
         request: &Request,
     ) -> Result<(MutationResult, Option<DispatchPermit>)> {
+        self.claim_with_budget(request, None)
+    }
+    pub(super) fn claim_with_budget(
+        &self,
+        request: &Request,
+        budget: Option<&CallBudget>,
+    ) -> Result<(MutationResult, Option<DispatchPermit>)> {
+        self.claim_with_budget_io(request, budget, &SystemEvidenceIo)
+    }
+    pub(super) fn claim_with_budget_io(
+        &self,
+        request: &Request,
+        budget: Option<&CallBudget>,
+        io: &impl crate::storage::EvidenceIo,
+    ) -> Result<(MutationResult, Option<DispatchPermit>)> {
+        check_budget(budget)?;
         let Operation::Claim(selector) = &request.operation else {
             return Err(crate::Error("schema_invalid"));
         };
-        let guard = self.guard()?;
-        if let Some(result) = self.replay(request, &guard, None)? {
+        let guard = self.budget_guard(budget)?;
+        if let Some(result) = self.replay(request, &guard, budget)? {
+            check_budget(budget)?;
             return Ok((result, None));
         }
         self.caller.host.authorize(request, false)?;
+        check_budget(budget)?;
         let generation = self.caller.host.owner_generation()?;
+        check_budget(budget)?;
         schema::id(&generation)?;
         self.caller.host.current(&generation)?;
+        check_budget(budget)?;
         let mut intent = self.journal.status(&selector.intent_ref, &guard)?.intent;
+        check_budget(budget)?;
         require(
             self.caller.report(&guard)? == intent.report,
             "source_blocked",
         )?;
+        check_budget(budget)?;
         self.channel.preflight_receive(&intent.receive)?;
+        check_budget(budget)?;
         let mut secret = [0; 32];
         use ring::rand::SecureRandom;
         ring::rand::SystemRandom::new()
@@ -221,9 +306,17 @@ impl<'a> NativeReporting<'a> {
         };
         intent.state = State::Claimed;
         intent.claim = Some(claim.clone());
-        let (result, fresh) =
+        let published =
             self.journal
-                .apply(request, Some(intent), None, &guard, &SystemEvidenceIo)?;
+                .apply_with_budget(request, Some(intent), None, &guard, io, budget);
+        // Publication can commit the claim before the shared deadline expires.
+        // Withhold its live secret permanently; exact-key recovery is data only.
+        let checked = check_budget(budget);
+        if published.is_err() || checked.is_err() {
+            secret.fill(0);
+        }
+        let (result, fresh) = published?;
+        checked?;
         let permit = if fresh {
             Some(DispatchPermit {
                 intent_ref: selector.intent_ref.clone(),
@@ -492,6 +585,10 @@ impl<'a> NativeReporting<'a> {
         self.channel
             .read_evidence(&intent, selector, lookup_id, status_id, budget)
     }
+}
+
+fn check_budget(budget: Option<&CallBudget>) -> Result<()> {
+    budget.map_or(Ok(()), CallBudget::check)
 }
 
 #[cfg(test)]

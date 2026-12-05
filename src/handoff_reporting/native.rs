@@ -6,6 +6,8 @@
 #[cfg(unix)]
 mod bounds;
 #[cfg(unix)]
+mod controller;
+#[cfg(unix)]
 mod journal;
 #[cfg(unix)]
 mod release;
@@ -19,6 +21,10 @@ pub mod types;
 
 pub use report::derive_report;
 pub use types::*;
+
+#[cfg(unix)]
+#[allow(unused_imports)]
+pub(crate) use controller::ControllerReporting;
 
 use crate::{Result, error::require, native_delivery as n};
 use serde::Serialize;

@@ -145,6 +145,68 @@ fn check_selection<'a>(
     Ok(check)
 }
 impl State {
+    /// Current eligibility only. Preparation uniqueness and insertion stay in
+    /// reduce; the controller uses this same validator without replaying apply.
+    pub(super) fn effect_eligibility(
+        &self,
+        p: &PrepareEffect,
+        checks: &[SourceCheckData],
+        now: u64,
+    ) -> Result<(), Reason> {
+        let s = self.slot(&p.caller)?;
+        if s.revision != p.assignment_revision {
+            return Err(Reason::RevisionConflict);
+        }
+        if s.unknown.is_some() && p.operation != PilotOperation::Cancel {
+            return Err(Reason::NativeUnknown);
+        }
+        match p.operation {
+            PilotOperation::Reserve => {
+                if !s.open() || s.facts.reservation.is_some() {
+                    return Err(Reason::SelectionClosed);
+                }
+                if s.declaration.purpose == Purpose::Contribute && !self.composer_reserved() {
+                    return Err(Reason::DependencyBlocked);
+                }
+                if let Some(selection) = &s.selection {
+                    check_selection(
+                        checks,
+                        &p.caller,
+                        s.revision,
+                        selection,
+                        now,
+                        self.freshness,
+                    )?;
+                } else if !checks.is_empty() {
+                    return Err(Reason::SchemaInvalid);
+                }
+            }
+            PilotOperation::Admit => {
+                let selection = s.selection.as_ref().ok_or(Reason::SelectionPending)?;
+                if !s.usable_reservation() {
+                    return Err(Reason::NativeUnknown);
+                }
+                self.dependencies(s.declaration.purpose, &p.caller, s.revision, selection)?;
+                check_selection(
+                    checks,
+                    &p.caller,
+                    s.revision,
+                    selection,
+                    now,
+                    self.freshness,
+                )?;
+            }
+            PilotOperation::Cancel => {
+                if s.facts.reservation.is_none() || s.terminal() {
+                    return Err(Reason::NativeUnknown);
+                }
+                if !checks.is_empty() {
+                    return Err(Reason::SchemaInvalid);
+                }
+            }
+        }
+        Ok(())
+    }
     pub fn slot(&self, caller: &Caller) -> Result<&Slot, Reason> {
         self.slots.get(caller).ok_or(Reason::BindingMismatch)
     }
@@ -424,7 +486,7 @@ impl State {
                 if s.revision != p.assignment_revision {
                     return Err(Reason::RevisionConflict);
                 }
-                if s.unknown.is_some() {
+                if s.unknown.is_some() && p.operation != PilotOperation::Cancel {
                     return Err(Reason::NativeUnknown);
                 }
                 if s.effects
@@ -436,52 +498,7 @@ impl State {
                 if s.effects.len() >= 16 {
                     return Err(Reason::StorageLimit);
                 }
-                match p.operation {
-                    PilotOperation::Reserve => {
-                        if !s.open() || s.facts.reservation.is_some() {
-                            return Err(Reason::SelectionClosed);
-                        }
-                        if s.declaration.purpose == Purpose::Contribute && !self.composer_reserved()
-                        {
-                            return Err(Reason::DependencyBlocked);
-                        }
-                        if let Some(selection) = &s.selection {
-                            check_selection(
-                                checks,
-                                &p.caller,
-                                s.revision,
-                                selection,
-                                request.at_unix_ms,
-                                self.freshness,
-                            )?;
-                        } else if !checks.is_empty() {
-                            return Err(Reason::SchemaInvalid);
-                        }
-                    }
-                    PilotOperation::Admit => {
-                        let selection = s.selection.as_ref().ok_or(Reason::SelectionPending)?;
-                        if !s.usable_reservation() {
-                            return Err(Reason::NativeUnknown);
-                        }
-                        self.dependencies(s.declaration.purpose, &p.caller, s.revision, selection)?;
-                        check_selection(
-                            checks,
-                            &p.caller,
-                            s.revision,
-                            selection,
-                            request.at_unix_ms,
-                            self.freshness,
-                        )?;
-                    }
-                    PilotOperation::Cancel => {
-                        if s.facts.reservation.is_none() || s.terminal() {
-                            return Err(Reason::NativeUnknown);
-                        }
-                        if !checks.is_empty() {
-                            return Err(Reason::SchemaInvalid);
-                        }
-                    }
-                }
+                self.effect_eligibility(&p, checks, request.at_unix_ms)?;
                 self.slots.get_mut(&p.caller).unwrap().effects.push(p);
             }
             Control::MarkUnknown(p) => {
@@ -541,6 +558,24 @@ pub(super) fn selected_checks(
     caller: &TrustedCoordinationCaller,
     validated_profile: Option<&crate::native_profile::NativeProfile>,
     response_bound: Option<&ReceiptResponseBound>,
+) -> Result<Vec<SourceCheckData>, Reason> {
+    selected_checks_captured(
+        state,
+        r,
+        caller,
+        validated_profile,
+        response_bound,
+        &mut vec![],
+    )
+}
+
+pub(super) fn selected_checks_captured<'a>(
+    state: &State,
+    r: &Request,
+    caller: &'a TrustedCoordinationCaller,
+    validated_profile: Option<&crate::native_profile::NativeProfile>,
+    response_bound: Option<&ReceiptResponseBound>,
+    captured: &mut Vec<SelectedSources<'a>>,
 ) -> Result<Vec<SourceCheckData>, Reason> {
     super::semantics::dependencies(state, r, caller)?;
     let control = r.control().map_err(|_| Reason::SchemaInvalid)?;
@@ -681,6 +716,11 @@ pub(super) fn selected_checks(
         .host
         .sources(who, revision, r.at_unix_ms)
         .map_err(|_| Reason::SourceBlocked)?;
+    captured.push(SelectedSources {
+        resolver: selected.resolver,
+        resolved: selected.resolved,
+        check: selected.check,
+    });
     selected
         .resolver
         .validate(selected.resolved, selected.check, r.at_unix_ms)

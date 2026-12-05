@@ -836,6 +836,11 @@ fn run_fixture(
         at_unix_ms: now.get(),
         operation: Operation::Prepare(Box::new(Prepare { report, receive })),
     };
+    if matches!(mode, 40..=48) {
+        check_controller_budget(mode, root, reporting, request);
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
+        return;
+    }
     reporting.prepare(&request).unwrap();
     let intent = reporting
         .lookup("prepare")
@@ -1072,6 +1077,7 @@ fn run_fixture(
     request.operation = Operation::Reconcile(IntentSelector {
         intent_ref: intent.clone(),
     });
+    let read_started = Instant::now();
     let read_budget = budget(5000, Arc::new(AtomicBool::new(false)));
     let verified = reporting
         .reconcile(
@@ -1081,8 +1087,14 @@ fn run_fixture(
             "00000000-0000-4000-8000-000000000013".into(),
             &read_budget,
         )
-        .unwrap()
+        .unwrap_or_else(|error| {
+            panic!(
+                "recovery mode {mode}, reconcile after {:?}: {error}",
+                read_started.elapsed()
+            )
+        })
         .unwrap();
+    let reconciled_at = read_started.elapsed();
     if mode == 9 {
         assert!(verified.data().status.is_none());
     }
@@ -1095,7 +1107,8 @@ fn run_fixture(
     });
     reporting
         .record(&request, Some(&verified), &read_budget)
-        .unwrap();
+        .unwrap_or_else(|error| panic!("recovery mode {mode}, reconcile took {reconciled_at:?}, record took {:?}, total {:?}: {error}",
+            read_started.elapsed().saturating_sub(reconciled_at),read_started.elapsed()));
     assert_eq!(
         reporting.status(&intent).unwrap().intent.state,
         State::Received
@@ -1106,6 +1119,185 @@ fn run_fixture(
 struct LockHolder {
     release: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
+}
+
+#[test]
+fn controller_prepare_claim_reads_and_replay_share_stop_deadline_under_actual_contention() {
+    for mode in 40..=45 {
+        run_delivery(mode);
+    }
+}
+
+#[test]
+fn controller_confirmed_and_pending_claim_preemption_never_recovers_permit() {
+    for mode in 46..=48 {
+        run_delivery(mode);
+    }
+}
+
+fn check_controller_budget(
+    mode: u8,
+    root: &Path,
+    reporting: super::super::service::NativeReporting<'_>,
+    mut request: types::Request,
+) {
+    use crate::handoff_reporting::native::ControllerReporting;
+    let stopped = Arc::new(AtomicBool::new(false));
+    if mode <= 41 {
+        let holder = LockHolder::start(root.into(), stopped.clone(), mode == 40);
+        let port = ControllerReporting::provision(reporting);
+        let started = Instant::now();
+        let result = port.prepare(&request, started + Duration::from_millis(350), stopped);
+        assert_eq!(
+            result.unwrap_err().code(),
+            if mode == 40 {
+                "native_reporting_cancelled"
+            } else {
+                "native_reporting_deadline"
+            }
+        );
+        assert!(started.elapsed() < Duration::from_millis(750));
+        drop(holder);
+        return;
+    }
+    let call = budget(5000, stopped.clone());
+    reporting
+        .prepare_with_budget(&request, Some(&call))
+        .unwrap();
+    let intent = reporting
+        .lookup_with_budget("prepare", Some(&call))
+        .unwrap()
+        .intent
+        .unwrap()
+        .reference()
+        .unwrap();
+    if mode == 44 {
+        let holder = LockHolder::start(root.into(), stopped.clone(), true);
+        let port = ControllerReporting::provision(reporting);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert_eq!(
+            port.lookup("prepare", deadline, stopped.clone())
+                .unwrap_err()
+                .code(),
+            "native_reporting_cancelled"
+        );
+        let started = Instant::now();
+        assert_eq!(
+            port.status(&intent, deadline, stopped.clone())
+                .unwrap_err()
+                .code(),
+            "native_reporting_cancelled"
+        );
+        assert_eq!(
+            port.pending_request(&intent, deadline, stopped)
+                .unwrap_err()
+                .code(),
+            "native_reporting_cancelled"
+        );
+        assert!(started.elapsed() < Duration::from_millis(250));
+        drop(holder);
+        return;
+    }
+    if mode == 45 {
+        // Even an already-confirmed exact replay cannot renew a lock wait.
+        let holder = LockHolder::start(root.into(), stopped.clone(), true);
+        let started = Instant::now();
+        assert_eq!(
+            reporting
+                .prepare_with_budget(&request, Some(&budget(1000, stopped)))
+                .unwrap_err()
+                .code(),
+            "native_reporting_cancelled"
+        );
+        assert!(started.elapsed() < Duration::from_millis(750));
+        drop(holder);
+        return;
+    }
+    request.request_id = "claim".into();
+    request.expected_revision = 2;
+    request.operation = Operation::Claim(IntentSelector {
+        intent_ref: intent.clone(),
+    });
+    if mode <= 43 {
+        let holder = LockHolder::start(root.into(), stopped.clone(), mode == 42);
+        let started = Instant::now();
+        let result = reporting.claim_with_budget(&request, Some(&budget(350, stopped)));
+        assert!(
+            matches!(result, Err(error) if error.code() == if mode == 42 {
+            "native_reporting_cancelled"
+        } else { "native_reporting_deadline" })
+        );
+        assert!(started.elapsed() < Duration::from_millis(750));
+        drop(holder);
+        assert!(reporting.lookup("claim").unwrap().receipt.is_none());
+        return;
+    }
+    let io = ClaimBoundaryIo {
+        confirm: std::cell::Cell::new(false),
+        stopped: stopped.clone(),
+        pending: mode == 46,
+        deadline: (mode == 48).then(|| Instant::now() + Duration::from_millis(1000)),
+    };
+    let call = CallBudget::new(
+        io.deadline
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(5)),
+        stopped,
+    )
+    .unwrap();
+    assert!(
+        reporting
+            .claim_with_budget_io(&request, Some(&call), &io)
+            .is_err()
+    );
+    let found = reporting.lookup("claim").unwrap();
+    assert_eq!(
+        found.publication,
+        if mode == 46 {
+            types::Publication::Pending
+        } else {
+            types::Publication::Confirmed
+        }
+    );
+    // Explicit pending confirmation and historical replay are data-only too.
+    let recovered = reporting
+        .claim_with_budget(
+            &request,
+            Some(&budget(5000, Arc::new(AtomicBool::new(false)))),
+        )
+        .unwrap();
+    assert!(recovered.1.is_none());
+    assert_eq!(
+        reporting.status(&intent).unwrap().intent.state,
+        State::Claimed
+    );
+    assert!(reporting.claim(&request).unwrap().1.is_none());
+}
+
+struct ClaimBoundaryIo {
+    confirm: std::cell::Cell<bool>,
+    stopped: Arc<AtomicBool>,
+    pending: bool,
+    deadline: Option<Instant>,
+}
+impl crate::storage::EvidenceIo for ClaimBoundaryIo {
+    fn write(&self, file: &mut fs::File, bytes: &[u8]) -> std::io::Result<()> {
+        self.confirm
+            .set(n::parse_json(bytes).unwrap()["phase"] == "confirm");
+        file.write_all(bytes)
+    }
+    fn sync_dir(&self, path: &Path) -> std::io::Result<()> {
+        crate::platform::sync_directory(path)?;
+        if self.confirm.get() || self.pending {
+            if let Some(deadline) = self.deadline {
+                thread::sleep(
+                    deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1),
+                );
+            } else {
+                self.stopped.store(true, Ordering::Release);
+            }
+        }
+        Ok(())
+    }
 }
 impl LockHolder {
     fn start(root: PathBuf, stopped: Arc<AtomicBool>, cancel: bool) -> Self {

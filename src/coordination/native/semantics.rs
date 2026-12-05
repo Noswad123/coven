@@ -872,18 +872,27 @@ pub(super) fn dependencies(
     r: &Request,
     caller: &TrustedCoordinationCaller,
 ) -> Result<(), Reason> {
+    dependencies_captured(state, r, caller).map(|_| ())
+}
+
+pub(super) fn dependencies_captured<'a>(
+    state: &State,
+    r: &Request,
+    caller: &'a TrustedCoordinationCaller,
+) -> Result<super::controller::EffectDependencies<'a>, Reason> {
+    let mut captured = super::controller::EffectDependencies::new(r.at_unix_ms);
     let who = match &r.control {
         Control::FinalizeSlot(p) => &p.caller,
         Control::PrepareEffect(p) if p.operation == PilotOperation::Admit => &p.caller,
-        _ => return Ok(()),
+        _ => return Ok(captured),
     };
     let s = state.slot(who)?;
     if s.declaration.purpose == Purpose::Contribute {
-        return Ok(());
+        return Ok(captured);
     }
     for c in &state.contributions {
         let b = contribution_binding(c);
-        completed(state, &b, r.at_unix_ms)?;
+        captured.through(completed(state, &b, r.at_unix_ms)?.1)?;
         if blocked(state, &b) {
             return Err(Reason::ReviewBlocked);
         }
@@ -895,21 +904,24 @@ pub(super) fn dependencies(
         if r.at_unix_ms < record.at_unix_ms || r.at_unix_ms > record.valid_until_unix_ms {
             return Err(Reason::ReviewBlocked);
         }
+        captured.through(record.valid_until_unix_ms)?;
         for old in checks {
             snapshot(state, &old.caller, checks, r.at_unix_ms)?;
+            captured.through(old.valid_until_unix_ms.ok_or(Reason::SourceBlocked)?)?;
             let live = live_source(state, caller, &old.caller, r.at_unix_ms)?;
             if live.check.data()["applicability_generation"] != json!(old.applicability_generation)
             {
                 return Err(Reason::SourceBlocked);
             }
+            captured.source(live)?;
         }
     }
     if s.declaration.purpose == Purpose::Verify {
         let candidate = state.candidate.as_ref().ok_or(Reason::DependencyBlocked)?;
-        completed(state, candidate, r.at_unix_ms)?;
-        live_source(state, caller, &candidate.caller, r.at_unix_ms)?;
+        captured.through(completed(state, candidate, r.at_unix_ms)?.1)?;
+        captured.source(live_source(state, caller, &candidate.caller, r.at_unix_ms)?)?;
     }
-    Ok(())
+    Ok(captured)
 }
 /// Size-only DATA, never a proof or review grant. Check the required completion
 /// record with actual known snapshots before native admission. Unknown future

@@ -102,6 +102,7 @@ mod task_lock_test_fixture;
 pub mod task_mutation;
 mod task_time;
 pub mod tasks;
+pub mod team_controller;
 mod transport_gate;
 mod unicode;
 pub mod values;

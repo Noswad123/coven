@@ -4,6 +4,745 @@ use crate::coordination::native::semantics as service;
 use std::collections::BTreeMap;
 mod review;
 
+struct ControllerJournal<'a>(&'a DiskInventory);
+impl ControllerJournal<'_> {
+    fn mutate(
+        &self,
+        engine: &mut NativeCoordination,
+        budget: &crate::coordination::native::EffectBudget,
+        call: impl FnOnce(
+            &mut NativeCoordination,
+            &OwnedIo<'_, storage::SystemEvidenceIo>,
+        ) -> NativeResult<MutationReport>,
+    ) -> NativeResult<MutationReport> {
+        let io = OwnedIo {
+            disk: self.0,
+            inner: &storage::SystemEvidenceIo,
+            active: RefCell::new(None),
+        };
+        let result = call(engine, &io);
+        let guard = budget
+            .guard(&self.0.root)
+            .map_err(|_| Error::new(Reason::StorageUncertain))?;
+        let mut owned = self.0.evidence().unwrap();
+        owned["budget"] = counts(engine.caller().budget.inventory(&guard).unwrap());
+        self.0.save(&owned);
+        budget
+            .check()
+            .map_err(|_| Error::new(Reason::StorageUncertain))?;
+        result
+    }
+}
+impl crate::team_controller::CoordinationPort for ControllerJournal<'_> {
+    fn service(
+        &mut self,
+        engine: &mut NativeCoordination,
+        request: &Request,
+        grant: SemanticAuthorization<'_>,
+        budget: &crate::coordination::native::EffectBudget,
+    ) -> NativeResult<MutationReport> {
+        self.mutate(engine, budget, |engine, io| {
+            engine.controller_service_with(request, grant, budget, io)
+        })
+    }
+    fn apply(
+        &mut self,
+        engine: &mut NativeCoordination,
+        raw: &[u8],
+        budget: &crate::coordination::native::EffectBudget,
+    ) -> NativeResult<MutationReport> {
+        self.mutate(engine, budget, |engine, io| {
+            engine.controller_apply_with(raw, budget, io)
+        })
+    }
+    fn import(
+        &mut self,
+        engine: &mut NativeCoordination,
+        header: ImportHeader,
+        evidence: &VerifiedNativeEvidence,
+        budget: &crate::coordination::native::EffectBudget,
+    ) -> NativeResult<MutationReport> {
+        self.mutate(engine, budget, |engine, io| {
+            engine.controller_import_with(header, evidence, budget, io)
+        })
+    }
+}
+
+/// Controller fixtures retain the real Flow journal, native verifier, selected
+/// sources and durable inventory. Only the exact consent capability is replaced.
+struct ControllerConsent {
+    request: Value,
+    identity: crate::coordination::native::ConsentIdentity,
+    generation: crate::coordination::native::ConsentGeneration,
+    expires: u64,
+}
+impl AdmissionConsent for ControllerConsent {
+    fn controller_identity(&self) -> crate::Result<&crate::coordination::native::ConsentIdentity> {
+        Ok(&self.identity)
+    }
+    fn authorize(
+        &self,
+        profile: &NativeProfile,
+        request: &Value,
+        revision: u64,
+        selection: &Selection,
+        now: u64,
+    ) -> crate::Result<()> {
+        require(
+            request == &self.request
+                && now >= 10
+                && now < self.expires
+                && request["payload"]["assignment_revision"] == revision
+                && request["payload"]["context_sha256"] == selection.context_ref.sha256
+                && profile.selected_request("admit", request["request_id"].as_str().unwrap())
+                    == Some(request),
+            "controller_fixture_consent",
+        )
+    }
+    fn controller_snapshot(
+        &self,
+        profile: &NativeProfile,
+        request: &Value,
+        revision: u64,
+        selection: &Selection,
+        now: u64,
+    ) -> crate::Result<crate::coordination::native::ConsentSnapshot> {
+        crate::coordination::native::ConsentSnapshot::capture(
+            self,
+            crate::coordination::native::ConsentBinding {
+                profile,
+                request,
+                revision,
+                selection,
+                checked_at: now,
+            },
+            10,
+            self.expires,
+            &self.generation,
+        )
+    }
+}
+struct ControllerHost {
+    epoch: crate::coordination::native::ControllerSelectionGeneration,
+    base: Box<dyn CoordinationHost>,
+    consent: ControllerConsent,
+    clock: Rc<Cell<u64>>,
+    advance: Rc<Cell<Option<u64>>>,
+    revoke: Rc<Cell<bool>>,
+    switch: Rc<Cell<bool>>,
+    use_b: Cell<bool>,
+    source_b: Sources,
+}
+impl CoordinationHost for ControllerHost {
+    fn controller_selection_snapshot(
+        &self,
+        b: crate::coordination::native::SelectionBinding<'_>,
+    ) -> crate::Result<crate::coordination::native::ControllerSelectionSnapshot> {
+        self.epoch.capture(b)
+    }
+    fn receipt_response_bound(
+        &self,
+        p: &NativeProfile,
+        r: &Value,
+    ) -> crate::Result<ReceiptResponseBound> {
+        self.base.receipt_response_bound(p, r)
+    }
+    fn authorize_control(&self, r: &Request, c: &Control) -> crate::Result<()> {
+        self.base.authorize_control(r, c)
+    }
+    fn authorize_read(&self, a: &str) -> crate::Result<()> {
+        self.base.authorize_read(a)
+    }
+    fn profile(&self, r: &ExactRef) -> crate::Result<&NativeProfile> {
+        self.base.profile(r)
+    }
+    fn selected_profile(&self, c: &Control, r: &ExactRef) -> crate::Result<&NativeProfile> {
+        let profile = self.base.selected_profile(c, r)?;
+        if self.switch.replace(false) {
+            self.epoch.invalidate();
+            self.use_b.set(true);
+        }
+        Ok(profile)
+    }
+    fn admission_consent(&self, _: &Caller, _: u64) -> crate::Result<&dyn AdmissionConsent> {
+        Ok(&self.consent)
+    }
+    fn sources(&self, c: &Caller, rev: u64, now: u64) -> crate::Result<SelectedSources<'_>> {
+        if self.use_b.get() && *c == self.source_b.caller && rev == self.source_b.revision {
+            return Ok(SelectedSources {
+                resolver: &self.source_b.resolver,
+                resolved: &self.source_b.resolved,
+                check: &self.source_b.check,
+            });
+        }
+        let live = self.base.sources(c, rev, now)?;
+        if let Some(now) = self.advance.take() {
+            self.clock.set(now);
+        }
+        if self.revoke.replace(false) {
+            self.consent.generation.invalidate();
+        }
+        Ok(live)
+    }
+    fn import_profile(&self, m: &ImportMetadata) -> crate::Result<&NativeProfile> {
+        self.base.import_profile(m)
+    }
+    fn result_store(&self, h: &ImportHeader) -> crate::Result<&RefCell<ArtifactStore>> {
+        self.base.result_store(h)
+    }
+}
+
+impl Flow {
+    fn controller_admission(
+        &mut self,
+        expires: u64,
+    ) -> (Rc<Cell<u64>>, Rc<Cell<Option<u64>>>, Rc<Cell<bool>>) {
+        self.controller_admission_switch(expires, Rc::new(Cell::new(false)))
+    }
+    fn controller_admission_switch(
+        &mut self,
+        expires: u64,
+        switch: Rc<Cell<bool>>,
+    ) -> (Rc<Cell<u64>>, Rc<Cell<Option<u64>>>, Rc<Cell<bool>>) {
+        self.controller_admission_readers(expires, switch, None)
+    }
+    fn controller_admission_readers(
+        &mut self,
+        expires: u64,
+        switch: Rc<Cell<bool>>,
+        readers: Option<&mut Vec<Arc<crate::team_controller::ReaderDeadline>>>,
+    ) -> (Rc<Cell<u64>>, Rc<Cell<Option<u64>>>, Rc<Cell<bool>>) {
+        let vectors: Value =
+            serde_json::from_str(include_str!("../../../../pilot-contract-v1-vectors.json"))
+                .unwrap();
+        let path = self.d.f.dir.path().join("runtime-a.json");
+        let mut runtime = read_owned(&path).unwrap();
+        let slot = self.state().slot(&who("a")).unwrap().clone();
+        let source = self
+            .d
+            .f
+            .engine
+            .caller()
+            .host
+            .sources(&who("a"), slot.revision, 10)
+            .unwrap();
+        let mut request = vectors["chain"]["admit_request"].clone();
+        request["caller"] = json!(who("a"));
+        request["request_id"] = json!("admit-a");
+        request["payload"]["reservation_ref"] = runtime["observation"]["reservation_ref"].clone();
+        request["payload"]["assignment_revision"] = json!(slot.revision);
+        for key in ["context_utf8", "context_sha256", "inputs", "inputs_sha256"] {
+            request["payload"][key] = source.resolved.packet()[key].clone();
+        }
+        request["payload"]["policy"] = policy(roots(self.d.f.dir.path(), "a"));
+        runtime["admit_request"] = request.clone();
+        // Select request DATA only. No receipt, observation or result is created.
+        write_owned(&path, &runtime);
+        self.install_readers(readers);
+        let replacement = NativeCoordination::provision(dummy_caller(&self.d));
+        let mut caller = std::mem::replace(&mut self.d.f.engine, replacement).into_caller();
+        let clock = Rc::new(Cell::new(10));
+        let advance = Rc::new(Cell::new(None));
+        let revoke = Rc::new(Cell::new(false));
+        caller.host = Box::new(ControllerHost {
+            epoch: crate::coordination::native::ControllerSelectionGeneration::new(),
+            base: caller.host,
+            consent: ControllerConsent {
+                request,
+                identity: crate::coordination::native::ConsentIdentity::controlled(),
+                generation: crate::coordination::native::ConsentGeneration::controlled(),
+                expires,
+            },
+            clock: clock.clone(),
+            advance: advance.clone(),
+            revoke: revoke.clone(),
+            switch,
+            use_b: Cell::new(false),
+            source_b: selected(
+                self.d.f.dir.path(),
+                "a",
+                &read_owned(&self.d.f.dir.path().join("flow-plans.json")).unwrap()["a"],
+            ),
+        });
+        self.d.f.engine = NativeCoordination::provision(caller);
+        (clock, advance, revoke)
+    }
+}
+
+#[test]
+fn controller_current_admission_uses_verified_reservation_and_callback_final_horizons() {
+    use crate::coordination::native::EffectBudget;
+    for (expires, advance_to, revoke) in [
+        (20, 19, false),
+        (20, 20, false),
+        (500000, 240011, false),
+        (20, 10, true),
+    ] {
+        let mut f = Flow::new();
+        f.d.initialize();
+        f.declare("c");
+        f.declare("a");
+        f.reserve("c");
+        f.reserve("a");
+        let (clock, advance, revocation) = f.controller_admission(expires);
+        f.prepare("a", PilotOperation::Admit, 10);
+        let h = store::load(f.d.f.engine.caller()).unwrap();
+        let prepared = h.entries["prepare-admit-a"]
+            .stage
+            .receipt
+            .as_ref()
+            .unwrap()
+            .record_ref
+            .clone()
+            .unwrap();
+        advance.set(Some(advance_to));
+        revocation.set(revoke);
+        let budget = EffectBudget::new(
+            std::time::Instant::now() + Duration::from_secs(3),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let current =
+            f.d.f
+                .engine
+                .controller_current_effect("prepare-admit-a", &prepared, 10, &budget);
+        if revoke {
+            assert!(
+                current.is_err(),
+                "source callback revoked the actual consent issuer"
+            );
+        } else {
+            let current = current.unwrap();
+            assert_eq!(
+                current.check(clock.get(), &budget).is_ok(),
+                advance_to == 19
+            );
+        }
+        let state = f.state();
+        assert!(state.slot(&who("a")).unwrap().facts.admission.is_none());
+        assert!(state.slot(&who("a")).unwrap().facts.reservation.is_some());
+    }
+}
+
+#[test]
+fn controller_selection_epoch_closes_before_source_replacement_inside_final_callback() {
+    for mutate_during_validation in [false, true] {
+        let mut f = Flow::new();
+        f.d.initialize();
+        f.declare("c");
+        f.declare("a");
+        f.reserve("c");
+        f.reserve("a");
+        let switch = Rc::new(Cell::new(false));
+        f.controller_admission_switch(1000, switch.clone());
+        f.prepare("a", PilotOperation::Admit, 10);
+        let h = store::load(f.d.f.engine.caller()).unwrap();
+        let prepared = h.entries["prepare-admit-a"]
+            .stage
+            .receipt
+            .as_ref()
+            .unwrap()
+            .record_ref
+            .as_ref()
+            .unwrap();
+        let budget = crate::coordination::native::EffectBudget::new(
+            std::time::Instant::now() + Duration::from_secs(3),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let profile =
+            f.d.f
+                .engine
+                .caller()
+                .host
+                .profile(&f.d.f.pins[0].profile_ref)
+                .unwrap();
+        let issuer =
+            f.d.f
+                .engine
+                .caller()
+                .host
+                .admission_consent(&who("a"), 1)
+                .unwrap()
+                .controller_identity()
+                .unwrap();
+        switch.set(mutate_during_validation);
+        let current =
+            f.d.f
+                .engine
+                .controller_current_effect("prepare-admit-a", prepared, 10, &budget);
+        if mutate_during_validation {
+            assert!(
+                current.is_err(),
+                "same profile and issuer must not hide a selected-source change"
+            );
+        } else {
+            let current = current.unwrap();
+            current.check(10, &budget).unwrap();
+            switch.set(true);
+            f.d.f
+                .engine
+                .caller()
+                .host
+                .selected_profile(
+                    &Control::PrepareEffect(current.effect().clone()),
+                    &f.d.f.pins[0].profile_ref,
+                )
+                .unwrap();
+            assert!(
+                current.check(10, &budget).is_err(),
+                "post-return epoch invalidation must block invocation"
+            );
+        }
+        assert!(std::ptr::eq(
+            profile,
+            f.d.f
+                .engine
+                .caller()
+                .host
+                .profile(&f.d.f.pins[0].profile_ref)
+                .unwrap()
+        ));
+        assert!(std::ptr::eq(
+            issuer,
+            f.d.f
+                .engine
+                .caller()
+                .host
+                .admission_consent(&who("a"), 1)
+                .unwrap()
+                .controller_identity()
+                .unwrap()
+        ));
+    }
+}
+
+#[test]
+fn controller_actual_t_claim_uses_verified_k_projection_and_live_only_secret() {
+    for positive in [false, true] {
+        let mut f = Flow::new();
+        // A small compiled ControlledProducer is the ACTUAL selected native child,
+        // not a Rust test-harness stdout protocol or installed executable.
+        let source = f.d.f.dir.path().join("controlled-producer.c");
+        fs::write(&source, crate::team_controller::CONTROLLED_PRODUCER_SOURCE).unwrap();
+        assert!(
+            std::process::Command::new("/usr/bin/cc")
+                .args(["-O1", "-o"])
+                .arg(f.d.f.dir.path().join("djinn-a"))
+                .arg(&source)
+                .status()
+                .unwrap()
+                .success()
+        );
+        f.selected_worker_builds.insert(
+            "a".into(),
+            ExactRef {
+                id: "controlled-build".into(),
+                sha256: codec::bytes_hash(&fs::read(f.d.f.dir.path().join("djinn-a")).unwrap()),
+            },
+        );
+        let mut pins = f.d.f.pins.clone();
+        pins[0].profile_ref = serde_json::from_value(
+            runtime_profile_with_reader(
+                f.d.f.dir.path(),
+                f.d.f.engine.caller().workspace.clone(),
+                "a",
+                controlled_producer(),
+                f.selected_worker_builds.get("a").cloned(),
+                |reader| reader,
+            )
+            .profile_ref()
+            .clone(),
+        )
+        .unwrap();
+        let replacement = NativeCoordination::provision(dummy_caller(&f.d));
+        let mut caller = std::mem::replace(&mut f.d.f.engine, replacement).into_caller();
+        let batch = SelectedBatchAuthority::provision(
+            f.d.f.batch.batch.clone(),
+            f.d.f.batch.vector.clone(),
+            f.d.f.batch.batch_ref.clone(),
+            pins.clone(),
+            &Approval,
+        )
+        .unwrap();
+        caller.batches = vec![batch.clone()];
+        f.d.f.pins = pins;
+        f.d.f.batch = batch;
+        f.d.f.engine = NativeCoordination::provision(caller);
+        let mut catalog = f.d.disk.catalog().unwrap();
+        catalog["batches"][0]["pins"] = json!(f.d.f.pins.iter().map(|p| json!({"owner_ref":p.owner_ref,"ticket_revision":p.ticket_revision,"scope_ref":p.scope_ref,"profile_ref":p.profile_ref})).collect::<Vec<_>>());
+        write_owned(&f.d.disk.directory.join("catalog.json"), &catalog);
+        let mut inventory = f.d.disk.evidence().unwrap();
+        inventory["catalog_sha256"] = json!(codec::bytes_hash(&encode(&catalog).unwrap()));
+        f.d.disk.save(&inventory);
+        f.install();
+        f.d.initialize();
+        f.declare("c");
+        f.declare("a");
+        f.reserve("c");
+        f.reserve("a");
+        let mut readers = vec![];
+        f.controller_admission_readers(1000, Rc::new(Cell::new(false)), Some(&mut readers));
+        f.prepare("a", PilotOperation::Admit, 10);
+        let h = store::load(f.d.f.engine.caller()).unwrap();
+        let prepared = h.entries["prepare-admit-a"]
+            .stage
+            .receipt
+            .as_ref()
+            .unwrap()
+            .record_ref
+            .as_ref()
+            .unwrap();
+        let publication = if positive {
+            use std::os::unix::fs::OpenOptionsExt;
+            let path = f.d.f.dir.path().join("runtime-a.json");
+            let mut state = read_owned(&path).unwrap();
+            let vectors: Value =
+                serde_json::from_str(include_str!("../../../../pilot-contract-v1-vectors.json"))
+                    .unwrap();
+            let request = &state["admit_request"];
+            let mut receipt = vectors["chain"]["admit_receipt"].clone();
+            receipt["caller"] = request["caller"].clone();
+            receipt["request_id"] = request["request_id"].clone();
+            receipt["request_sha256"] = json!(codec::structured_hash("admit", request).unwrap());
+            for key in ["reservation_ref", "context_sha256", "inputs_sha256"] {
+                receipt["facts"][key] = request["payload"][key].clone();
+            }
+            for key in ["native_session_id", "native_task_id"] {
+                receipt["facts"][key] = state["reserve_receipt"]["facts"][key].clone();
+            }
+            receipt["facts"]["execution_id"] = json!("controlled-execution-a");
+            receipt["facts"]["policy_sha256"] =
+                json!(codec::structured_hash("policy", &request["payload"]["policy"]).unwrap());
+            let mut observation = vectors["chain"]["lookup_running"]["current"].clone();
+            observation["caller"] = request["caller"].clone();
+            observation["admission_ref"] =
+                crate::coordination::wire::receipt_ref(&receipt).unwrap();
+            for key in [
+                "reservation_ref",
+                "execution_id",
+                "native_session_id",
+                "native_task_id",
+            ] {
+                observation[key] = receipt["facts"][key].clone();
+            }
+            observation["observed_at_unix_ms"] = json!(10);
+            state["admit_receipt"] = receipt;
+            state["observation"] = observation;
+            validate_runtime_publication(&state).unwrap();
+            Some((
+                fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(path)
+                    .unwrap(),
+                encode(&state).unwrap(),
+            ))
+        } else {
+            None
+        };
+        crate::team_controller::exercise_native_claim(
+            f.d.f.dir.path(),
+            &mut f.d.f.engine,
+            ProgressQuery {
+                contract: CONTRACT.into(),
+                authority_id: "authority".into(),
+                batch_ref: f.d.f.batch.batch_ref.clone(),
+                now_unix_ms: 10,
+                max_age_ms: 240000,
+            },
+            ("prepare-admit-a", prepared),
+            &readers[0],
+            publication,
+            &mut ControllerJournal(&f.d.disk),
+        );
+        // Actual selected Runtime reads share one deadline, not a renewed allowance
+        // per verifier lookup/inspect. Expiry rejects even a valid historical read.
+        readers[0].controlled_enroll(std::time::Instant::now() - Duration::from_millis(1));
+        let profile =
+            f.d.f
+                .engine
+                .caller()
+                .host
+                .profile(&f.d.f.pins[0].profile_ref)
+                .unwrap();
+        let request = profile.selected_request("reserve", "reserve-a").unwrap();
+        assert!(
+            NativeVerifier
+                .verify(
+                    profile,
+                    ProofSelector::decode(
+                        &encode(&json!({"kind":"receipt","request":request})).unwrap()
+                    )
+                    .unwrap(),
+                    10
+                )
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn controller_unknown_keeps_execution_fences_but_allows_current_historical_cancel_preparation() {
+    use crate::coordination::native::EffectBudget;
+    let mut f = Flow::new();
+    f.d.initialize();
+    f.declare("c");
+    f.reserve("c");
+    let path = f.d.f.dir.path().join("runtime-c.json");
+    let mut runtime = read_owned(&path).unwrap();
+    let cancellation = json!({"contract":codec::CONTRACT,"operation":"cancel","caller":who("c"),"request_id":"cancel-c", "payload":{"reservation_ref":runtime["observation"]["reservation_ref"],"execution_id":null}});
+    runtime["cancel_request"] = cancellation.clone();
+    write_owned(&path, &runtime);
+    f.install();
+    let unknown = f.apply(
+        "unknown-before-cleanup",
+        Control::MarkUnknown(MarkUnknown {
+            caller: who("c"),
+            assignment_revision: 1,
+            reason: UnknownReason::StopUnconfirmed,
+        }),
+        300000,
+    );
+    assert_eq!(unknown.receipt.outcome, Outcome::Recorded);
+    let sha = codec::structured_hash("cancel", &cancellation).unwrap();
+    let cleanup = f.apply(
+        "cleanup-preparation",
+        Control::PrepareEffect(PrepareEffect {
+            caller: who("c"),
+            assignment_revision: 1,
+            operation: PilotOperation::Cancel,
+            request_ref: ExactRef {
+                id: "cancel-c".into(),
+                sha256: sha.clone(),
+            },
+            request_sha256: sha,
+        }),
+        300000,
+    );
+    assert_eq!(
+        cleanup.receipt.outcome,
+        Outcome::Recorded,
+        "{:?}",
+        cleanup.receipt.reason
+    );
+    let budget = EffectBudget::new(
+        std::time::Instant::now() + Duration::from_secs(3),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    let metadata =
+        f.d.f
+            .engine
+            .controller_current_effect(
+                "cleanup-preparation",
+                cleanup.receipt.record_ref.as_ref().unwrap(),
+                300000,
+                &budget,
+            )
+            .unwrap();
+    metadata.check(300001, &budget).unwrap();
+    crate::team_controller::exercise_current_cancel(
+        f.d.f.dir.path(),
+        &f.d.f.engine,
+        ProgressQuery {
+            contract: CONTRACT.into(),
+            authority_id: "authority".into(),
+            batch_ref: f.d.f.batch.batch_ref.clone(),
+            now_unix_ms: 300000,
+            max_age_ms: 240000,
+        },
+        "cleanup-preparation",
+        cleanup.receipt.record_ref.as_ref().unwrap(),
+    );
+    let state = f.state();
+    let slot = state.slot(&who("c")).unwrap();
+    assert_eq!(slot.unknown, Some(UnknownReason::StopUnconfirmed));
+    assert!(!slot.open() && !slot.usable_reservation() && !slot.terminal());
+    assert!(
+        slot.facts.cancellation.is_none(),
+        "preparation is not a cancel fact or invocation"
+    );
+    let reserve = &slot
+        .effects
+        .iter()
+        .find(|e| e.operation == PilotOperation::Reserve)
+        .unwrap();
+    assert_eq!(
+        state.effect_eligibility(reserve, &[], 300001),
+        Err(Reason::NativeUnknown)
+    );
+}
+
+#[test]
+fn controller_authoritative_completion_wins_late_cancel_and_old_projection_cannot_publish() {
+    let mut f = Flow::new();
+    f.d.initialize();
+    f.declare("c");
+    f.declare("a");
+    f.reserve("c");
+    f.reserve("a");
+    f.admit("a");
+    let budget = crate::coordination::native::EffectBudget::new(
+        std::time::Instant::now() + Duration::from_secs(3),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    let query = ProgressQuery {
+        contract: CONTRACT.into(),
+        authority_id: "authority".into(),
+        batch_ref: f.d.f.batch.batch_ref.clone(),
+        now_unix_ms: 10,
+        max_age_ms: 240000,
+    };
+    let before = f.d.f.engine.controller_projection(&query, &budget).unwrap();
+    assert!(before.terminal(&who("a")) && !before.terminal(&who("c")));
+    let path = f.d.f.dir.path().join("runtime-a.json");
+    let mut state = read_owned(&path).unwrap();
+    let cancel = json!({"contract":codec::CONTRACT,"operation":"cancel","caller":who("a"),"request_id":"cancel-a","payload":{"reservation_ref":state["observation"]["reservation_ref"],"execution_id":state["observation"]["execution_id"]}});
+    state["cancel_request"] = cancel.clone();
+    write_owned(&path, &state);
+    f.install();
+    let digest = codec::structured_hash("cancel", &cancel).unwrap();
+    let late = f.apply(
+        "late-cancel-preparation",
+        Control::PrepareEffect(PrepareEffect {
+            caller: who("a"),
+            assignment_revision: 1,
+            operation: PilotOperation::Cancel,
+            request_ref: ExactRef {
+                id: "cancel-a".into(),
+                sha256: digest.clone(),
+            },
+            request_sha256: digest,
+        }),
+        10,
+    );
+    assert_eq!(late.receipt.outcome, Outcome::Rejected);
+    let budget = crate::coordination::native::EffectBudget::new(
+        std::time::Instant::now() + Duration::from_secs(3),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    let after = f.d.f.engine.controller_projection(&query, &budget).unwrap();
+    assert!(
+        after.terminal(&who("a")),
+        "late cancellation cannot replace actual verified completion"
+    );
+    let guard = budget.guard(f.d.f.dir.path()).unwrap();
+    assert!(
+        f.d.f
+            .engine
+            .controller_validate_projection(&before, &guard, &budget)
+            .is_err(),
+        "T publication must reject a projection captured before K's tip changed"
+    );
+    f.d.f
+        .engine
+        .controller_validate_projection(&after, &guard, &budget)
+        .unwrap();
+}
+
 struct ReviewAuthority(Rc<Cell<bool>>);
 impl SemanticAuthority for ReviewAuthority {
     fn authorize(&self, _: &Request) -> crate::Result<()> {
@@ -30,6 +769,7 @@ impl AdmissionConsent for EffectConsent {
     }
 }
 struct FlowHost {
+    epoch: crate::coordination::native::ControllerSelectionGeneration,
     profiles: Vec<(Caller, NativeProfile)>,
     sources: Vec<Sources>,
     stores: BTreeMap<String, Rc<RefCell<ArtifactStore>>>,
@@ -37,6 +777,14 @@ struct FlowHost {
     authorized: Rc<Cell<bool>>,
 }
 impl CoordinationHost for FlowHost {
+    fn controller_selection_snapshot(
+        &self,
+        b: crate::coordination::native::SelectionBinding<'_>,
+    ) -> crate::Result<crate::coordination::native::ControllerSelectionSnapshot> {
+        // Registry vectors are immutable for this host's lifetime; install()
+        // drops the entire old host (and invalidates all its snapshots).
+        self.epoch.capture(b)
+    }
     fn receipt_response_bound(
         &self,
         profile: &NativeProfile,
@@ -111,6 +859,7 @@ struct Flow {
     d: DurableFixture,
     stores: BTreeMap<String, Rc<RefCell<ArtifactStore>>>,
     allowed: Rc<Cell<bool>>,
+    selected_worker_builds: BTreeMap<String, ExactRef>,
 }
 struct Grants {
     contribution: TrustedContributionReview,
@@ -599,7 +1348,12 @@ impl Flow {
         (r, h)
     }
     fn reopen(self) -> Self {
-        let Self { d, stores, allowed } = self;
+        let Self {
+            d,
+            stores,
+            allowed,
+            selected_worker_builds,
+        } = self;
         drop(stores);
         drop(allowed);
         let mut d = d.reopen();
@@ -614,6 +1368,7 @@ impl Flow {
             d,
             stores: BTreeMap::new(),
             allowed: Rc::new(Cell::new(true)),
+            selected_worker_builds,
         };
         let catalog = f.d.disk.catalog().unwrap();
         let evidence = f.d.disk.evidence().unwrap();
@@ -732,11 +1487,18 @@ impl Flow {
             d,
             stores: BTreeMap::new(),
             allowed: Rc::new(Cell::new(true)),
+            selected_worker_builds: BTreeMap::new(),
         };
         f.install();
         f
     }
     fn install(&mut self) {
+        self.install_readers(None)
+    }
+    fn install_readers(
+        &mut self,
+        mut readers: Option<&mut Vec<Arc<crate::team_controller::ReaderDeadline>>>,
+    ) {
         let plans = read_owned(&self.d.f.dir.path().join("flow-plans.json")).unwrap();
         let mut sources = vec![];
         for name in ["a", "b", "c", "d"] {
@@ -762,7 +1524,33 @@ impl Flow {
                     read_owned(&self.d.f.dir.path().join(format!("runtime-{n}.json"))).unwrap();
                 (
                     serde_json::from_value(chain["reserve_request"]["caller"].clone()).unwrap(),
-                    runtime_profile(self.d.f.dir.path(), workspace.clone(), n),
+                    if let Some(readers) = readers.as_mut() {
+                        runtime_profile_with_reader(
+                            self.d.f.dir.path(),
+                            workspace.clone(),
+                            n,
+                            controlled_producer(),
+                            self.selected_worker_builds.get(n).cloned(),
+                            |inner| {
+                                let (reader, proof) =
+                                    crate::team_controller::controlled_reader(inner);
+                                proof.controlled_enroll(
+                                    std::time::Instant::now() + Duration::from_secs(3),
+                                );
+                                readers.push(proof);
+                                reader
+                            },
+                        )
+                    } else {
+                        runtime_profile_with_reader(
+                            self.d.f.dir.path(),
+                            workspace.clone(),
+                            n,
+                            controlled_producer(),
+                            self.selected_worker_builds.get(n).cloned(),
+                            |reader| reader,
+                        )
+                    },
                 )
             })
             .into();
@@ -776,6 +1564,7 @@ impl Flow {
         let replacement = NativeCoordination::provision(dummy_caller(&self.d));
         let mut caller = std::mem::replace(&mut self.d.f.engine, replacement).into_caller();
         caller.host = Box::new(FlowHost {
+            epoch: crate::coordination::native::ControllerSelectionGeneration::new(),
             profiles,
             sources,
             stores: self.stores.clone(),

@@ -1,6 +1,7 @@
 //! Bounded native coordination metadata, never an execution permit.
 //! Provisioning is intentionally restricted to trusted in-crate host wiring.
 #![allow(dead_code)]
+mod controller;
 mod imports;
 mod projection;
 mod reducer;
@@ -10,8 +11,15 @@ mod store;
 mod trust;
 pub mod types;
 
+#[allow(unused_imports)]
+pub(crate) use controller::{
+    ConsentBinding, ConsentGeneration, ConsentIdentity, ConsentSnapshot, ControllerProjection,
+    ControllerSelectionGeneration, ControllerSelectionSnapshot, CurrentEffect, EffectBudget,
+    SelectionBinding, validate_selection_data,
+};
 pub(crate) use store::reporting_snapshot_with_guard;
 pub use store::{NativeCoordination, lookup, progress, progress_with_guard};
+pub(crate) use trust::SemanticAuthorization;
 pub use trust::{
     TrustedContributionReview, TrustedCoordinationCaller, TrustedHumanDecision,
     TrustedIndependentReview, TrustedRunOwner,

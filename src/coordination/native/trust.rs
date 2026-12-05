@@ -84,6 +84,14 @@ pub(crate) struct SelectedSources<'a> {
 /// All callbacks are trusted in-crate wiring; there is no public implementation
 /// trait, actor-name constructor, JSON catalog or default approval.
 pub(crate) trait CoordinationHost {
+    /// Enrollment requires this SAME registry owner to invalidate its retained
+    /// epoch before every source/profile/consent selection mutation or await.
+    fn controller_selection_snapshot(
+        &self,
+        _binding: super::controller::SelectionBinding<'_>,
+    ) -> crate::Result<super::controller::ControllerSelectionSnapshot> {
+        Err(crate::Error("controller_selection_snapshot_unavailable"))
+    }
     /// Source-qualified producer guarantee, not an inferred wire/schema limit.
     /// Pure capability enrollment only; absent approval fails new preflight.
     fn receipt_response_bound(
@@ -137,6 +145,11 @@ pub(crate) trait CoordinationHost {
 }
 /// An explicit host-selected effect-specific capability, never a wire boolean.
 pub(crate) trait AdmissionConsent {
+    /// Pure lookup of this concrete issuer's private identity, not authorization.
+    /// Equal grants, shared revocation scopes and trait addresses are not identity.
+    fn controller_identity(&self) -> crate::Result<&super::controller::ConsentIdentity> {
+        Err(crate::Error("controller_consent_identity_unavailable"))
+    }
     fn authorize(
         &self,
         profile: &NativeProfile,
@@ -145,6 +158,17 @@ pub(crate) trait AdmissionConsent {
         selection: &Selection,
         now: u64,
     ) -> crate::Result<()>;
+
+    fn controller_snapshot(
+        &self,
+        _profile: &NativeProfile,
+        _request: &serde_json::Value,
+        _assignment_revision: u64,
+        _selection: &Selection,
+        _now: u64,
+    ) -> crate::Result<super::controller::ConsentSnapshot> {
+        Err(crate::Error("controller_consent_snapshot_unavailable"))
+    }
 }
 /// Independently provisioned local review authority. Historical authorization
 /// must not be an execution-readiness or horizon-refresh check.
@@ -193,7 +217,7 @@ grant!(TrustedIndependentReview);
 grant!(TrustedHumanDecision);
 grant!(TrustedRunOwner);
 #[derive(Clone, Copy)]
-pub(super) enum SemanticAuthorization<'a> {
+pub(crate) enum SemanticAuthorization<'a> {
     Consume(&'a TrustedContributionReview),
     Verify(&'a TrustedIndependentReview),
     Human(&'a TrustedHumanDecision),

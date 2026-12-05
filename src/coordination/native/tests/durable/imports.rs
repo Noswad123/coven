@@ -229,6 +229,16 @@ fn runtime_profile_with_producer(
     name: &str,
     producer: ReceiptResponseProducer,
 ) -> NativeProfile {
+    runtime_profile_with_reader(rootpath, workspace, name, producer, None, |reader| reader)
+}
+fn runtime_profile_with_reader(
+    rootpath: &Path,
+    workspace: Workspace,
+    name: &str,
+    producer: ReceiptResponseProducer,
+    selected_worker_build: Option<ExactRef>,
+    wrap: impl FnOnce(Box<dyn SelectedRead>) -> Box<dyn SelectedRead>,
+) -> NativeProfile {
     let chain = read_owned(&rootpath.join(format!("runtime-{name}.json"))).unwrap();
     let root = File::open(rootpath.join(format!("store-{name}"))).unwrap();
     let store = StoreBinding {
@@ -243,7 +253,11 @@ fn runtime_profile_with_producer(
             identity: identity(&file).unwrap(),
             file,
             source_ref: rf(&format!("{binary}-source")),
-            build_ref: rf(binary),
+            build_ref: if binary == "djinn" {
+                selected_worker_build.clone().unwrap_or_else(|| rf(binary))
+            } else {
+                rf(binary)
+            },
         }
     });
     let data = ProfileData {
@@ -266,12 +280,12 @@ fn runtime_profile_with_producer(
         store.clone(),
         root,
         executables,
-        producer.wrap(Box::new(Runtime {
+        wrap(producer.wrap(Box::new(Runtime {
             root: rootpath.into(),
             binding: store,
             name: name.into(),
             producer: producer.clone(),
-        })),
+        }))),
         AttemptSelection {
             reserve: chain["reserve_request"].clone(),
             admit: (!chain["admit_request"].is_null()).then(|| chain["admit_request"].clone()),

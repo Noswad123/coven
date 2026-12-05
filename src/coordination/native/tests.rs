@@ -25,6 +25,7 @@ use std::{
     },
     time::Duration,
 };
+mod controller_support;
 mod durable;
 mod historical;
 mod review;
@@ -161,12 +162,21 @@ impl ReceiptBoundAuthority for Host {
 }
 #[derive(Default)]
 struct ProfileChoice {
+    epoch: super::ControllerSelectionGeneration,
     calls: Cell<usize>,
     use_twin: Cell<bool>,
     switch_after: Cell<Option<usize>>,
     on_sources: Cell<bool>,
 }
 impl CoordinationHost for Host {
+    fn controller_selection_snapshot(
+        &self,
+        b: super::SelectionBinding<'_>,
+    ) -> crate::Result<super::ControllerSelectionSnapshot> {
+        // This fixture's source registry is immutable. Profile switching closes
+        // the epoch BEFORE the selected entry changes.
+        self.choice.epoch.capture(b)
+    }
     fn receipt_response_bound(
         &self,
         profile: &NativeProfile,
@@ -197,6 +207,7 @@ impl CoordinationHost for Host {
                 selected
             };
             if self.choice.switch_after.get() == Some(call) {
+                self.choice.epoch.invalidate();
                 self.choice.use_twin.set(true)
             }
             return Ok(selected);
@@ -205,6 +216,7 @@ impl CoordinationHost for Host {
     }
     fn sources(&self, caller: &Caller, rev: u64, _: u64) -> crate::Result<SelectedSources<'_>> {
         if self.choice.on_sources.get() {
+            self.choice.epoch.invalidate();
             self.choice.use_twin.set(true)
         }
         let s = self
