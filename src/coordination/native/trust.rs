@@ -84,6 +84,14 @@ pub(crate) struct SelectedSources<'a> {
 /// All callbacks are trusted in-crate wiring; there is no public implementation
 /// trait, actor-name constructor, JSON catalog or default approval.
 pub(crate) trait CoordinationHost {
+    /// Same registry owner and invalidation contract as effect snapshots, but
+    /// over linked-selection metadata, never a fabricated PrepareEffect.
+    fn controller_linked_selection_snapshot(
+        &self,
+        _binding: super::controller::LinkedSelectionBinding<'_>,
+    ) -> crate::Result<super::controller::ControllerSelectionSnapshot> {
+        Err(crate::Error("controller_linked_selection_unsupported"))
+    }
     /// Enrollment requires this SAME registry owner to invalidate its retained
     /// epoch before every source/profile/consent selection mutation or await.
     fn controller_selection_snapshot(

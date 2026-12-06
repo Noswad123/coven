@@ -30,6 +30,12 @@ impl EffectBudget {
             "controller_effect_budget",
         )
     }
+    #[cfg(test)]
+    pub(super) fn remaining_ms(&self) -> u128 {
+        self.deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+    }
     pub(super) fn guard(
         &self,
         root: &std::path::Path,
@@ -97,7 +103,7 @@ pub(crate) struct CurrentEffect<'a> {
     consent: Option<ConsentSnapshot>,
     selection_epoch: ControllerSelectionSnapshot,
 }
-impl CurrentEffect<'_> {
+impl<'a> CurrentEffect<'a> {
     pub(crate) fn prepared_ref(&self) -> &ExactRef {
         &self.prepared_ref
     }
@@ -107,7 +113,7 @@ impl CurrentEffect<'_> {
     pub(crate) fn request(&self) -> &serde_json::Value {
         self.request
     }
-    pub(crate) fn profile(&self) -> &NativeProfile {
+    pub(crate) fn profile(&self) -> &'a NativeProfile {
         self.profile
     }
     pub(crate) fn same_selection(&self, other: &Self) -> bool {
@@ -408,6 +414,17 @@ impl ControllerSelectionGeneration {
     pub(crate) fn invalidate(&self) {
         self.0.store(false, Ordering::Release);
     }
+    pub(crate) fn capture_linked(
+        &self,
+        binding: LinkedSelectionBinding<'_>,
+    ) -> crate::Result<ControllerSelectionSnapshot> {
+        let snapshot = ControllerSelectionSnapshot {
+            epoch: self.0.clone(),
+            binding: linked_binding(binding)?,
+        };
+        snapshot.check()?;
+        Ok(snapshot)
+    }
     pub(crate) fn capture(
         &self,
         binding: SelectionBinding<'_>,
@@ -452,14 +469,38 @@ pub(crate) struct ControllerProjection {
     progress: Progress,
     terminal: Vec<crate::native_delivery::wire::Caller>,
     no_execution: Vec<crate::native_delivery::wire::Caller>,
+    unprepared: Vec<crate::native_delivery::wire::Caller>,
     receipts: Vec<(
         crate::native_delivery::wire::Caller,
         String,
         String,
         ExactRef,
     )>,
+    semantics: Vec<ControllerRoleSemantics>,
+    completed: bool,
+    composition: Option<ExactRef>,
+}
+/// Read-only metadata over the current guarded reducer, not semantic authority.
+pub(crate) struct ControllerRoleSemantics {
+    pub(crate) caller: crate::native_delivery::wire::Caller,
+    pub(crate) evidence: Vec<ExactRef>,
+    pub(crate) consumption: Option<ExactRef>,
+    pub(crate) verification: Option<ExactRef>,
+    pub(crate) human: Option<ExactRef>,
 }
 impl ControllerProjection {
+    pub(crate) fn completed(&self) -> bool {
+        self.completed
+    }
+    pub(crate) fn composition(&self) -> &Option<ExactRef> {
+        &self.composition
+    }
+    pub(crate) fn semantics(
+        &self,
+        who: &crate::native_delivery::wire::Caller,
+    ) -> Option<&ControllerRoleSemantics> {
+        self.semantics.iter().find(|s| &s.caller == who)
+    }
     pub(crate) fn progress(&self) -> &Progress {
         &self.progress
     }
@@ -468,6 +509,11 @@ impl ControllerProjection {
     }
     pub(crate) fn no_execution(&self, caller: &crate::native_delivery::wire::Caller) -> bool {
         self.no_execution.contains(caller)
+    }
+    /// Confirmed K history has no native effect preparation or native fact for
+    /// this selected Caller. This is not a native termination observation.
+    pub(crate) fn unprepared(&self, caller: &crate::native_delivery::wire::Caller) -> bool {
+        self.unprepared.contains(caller)
     }
     pub(crate) fn receipt(
         &self,
@@ -518,6 +564,23 @@ pub(super) fn guarded_projection(
         .filter(|s| s.proven_no_execution())
         .map(|s| s.declaration.caller.clone())
         .collect();
+    let unprepared = progress
+        .attempts
+        .iter()
+        .filter(|attempt| {
+            h.state.slots.get(&attempt.caller).is_none_or(|slot| {
+                slot.unknown.is_none()
+                    && slot.effects.is_empty()
+                    && slot.facts.receipts.is_empty()
+                    && slot.facts.observation.is_none()
+                    && slot.facts.reservation.is_none()
+                    && slot.facts.admission.is_none()
+                    && slot.facts.cancellation.is_none()
+                    && slot.facts.seal.is_none()
+            })
+        })
+        .map(|attempt| attempt.caller.clone())
+        .collect();
     budget
         .check()
         .map_err(|_| Error::new(Reason::StorageUncertain))?;
@@ -540,12 +603,142 @@ pub(super) fn guarded_projection(
             ));
         }
     }
+    let mut semantics = Vec::new();
+    // One ascending revision order for all rows; latest confirmed imports win.
+    let mut entries: Vec<_> = h.entries.values().collect();
+    entries.sort_by_key(|e| e.stage.revision);
+    #[cfg(test)]
+    super::store::read_trace::projection_sort();
+    for row in &progress.rows {
+        budget
+            .check()
+            .map_err(|_| Error::new(Reason::StorageUncertain))?;
+        let slot = h.state.slots.get(&row.caller);
+        let mut evidence = std::collections::BTreeMap::new();
+        // Keep only the latest confirmed import for each currently selected
+        // native fact. Superseded observations and old selection evidence vanish.
+        for &entry in &entries {
+            budget
+                .check()
+                .map_err(|_| Error::new(Reason::StorageUncertain))?;
+            let Some(request) = &entry.stage.request else {
+                continue;
+            };
+            let Control::ImportNative(import) = &request.control else {
+                continue;
+            };
+            let Some(slot) = slot else { continue };
+            if !entry.confirmed
+                || import.header.caller != row.caller
+                || import.header.assignment_revision != slot.revision
+                || import.header.source_manifest_ref
+                    != slot
+                        .selection
+                        .as_ref()
+                        .map(|s| s.source_manifest_ref.clone())
+            {
+                continue;
+            }
+            let record = entry
+                .stage
+                .record
+                .as_ref()
+                .ok_or_else(|| Error::new(Reason::AuthorityCorrupt))?;
+            let native: EvidenceRecord = serde_json::from_value(record.payload.clone())
+                .map_err(|_| Error::new(Reason::AuthorityCorrupt))?;
+            let current = native
+                .receipt
+                .as_ref()
+                .is_some_and(|r| slot.facts.receipts.contains(r))
+                || (native.observation.is_some() && native.observation == slot.facts.observation)
+                || (native.seal.is_some() && native.seal == slot.facts.seal);
+            if current {
+                let key = (native.kind, native.request_ref.map(|r| r.id));
+                let rf = entry
+                    .stage
+                    .receipt
+                    .as_ref()
+                    .and_then(|r| r.record_ref.clone())
+                    .ok_or_else(|| Error::new(Reason::AuthorityCorrupt))?;
+                evidence.insert(key, rf);
+            }
+        }
+        let consumption = h
+            .state
+            .contributions
+            .iter()
+            .find(|c| c.caller == row.caller)
+            .and_then(|c| {
+                h.state
+                    .consumptions
+                    .iter()
+                    .find(|(r, _, _)| *r == c.consumption_ref)
+            })
+            .filter(|(_, r, checks)| {
+                r.payload.assignment_revision == row.assignment_revision
+                    && Some(&r.payload.seal_ref) == row.candidate_seal_ref.as_ref()
+                    && r.at_unix_ms <= query.now_unix_ms
+                    && query.now_unix_ms <= r.valid_until_unix_ms
+                    && checks.iter().all(|c| {
+                        c.current(query.now_unix_ms, query.max_age_ms.min(h.state.freshness))
+                    })
+                    && row.source_state == "current"
+                    && row.freshness == "fresh"
+            })
+            .map(|(r, _, _)| r.clone());
+        let mut evidence: Vec<_> = evidence.into_values().collect();
+        evidence.sort();
+        evidence.dedup();
+        if evidence.len() > 5 {
+            return Err(Error::new(Reason::StorageUncertain));
+        }
+        semantics.push(ControllerRoleSemantics {
+            caller: row.caller.clone(),
+            evidence,
+            consumption,
+            verification: row.verification_refs.last().cloned(),
+            human: row.human_decision_refs.last().cloned(),
+        });
+    }
+    let composition = h
+        .state
+        .candidate
+        .as_ref()
+        .and_then(|c| h.state.slots.get(&c.caller))
+        .and_then(|s| s.selection.as_ref())
+        .and_then(|s| s.composition_vector_ref.clone());
+    // Orchestration completion is not project acceptance. A trusted current
+    // review is required, but its verdict is never inferred from worker text.
+    let completed = h.state.candidate.as_ref().is_some_and(|candidate| {
+        progress
+            .rows
+            .iter()
+            .any(|r| r.caller == candidate.caller && !r.verification_refs.is_empty())
+    }) && progress.rows.len() == 4
+        && progress
+            .rows
+            .iter()
+            .all(|row| slot_reconciled(&h.state, row));
     Ok(ControllerProjection {
         tip: h.tip,
         progress,
         terminal,
         no_execution,
+        unprepared,
         receipts,
+        semantics,
+        completed,
+        composition,
+    })
+}
+fn slot_reconciled(state: &super::reducer::State, row: &crate::native_delivery::wire::Row) -> bool {
+    state.slots.get(&row.caller).is_some_and(|s| {
+        s.unknown.is_none()
+            && (s.terminal() || s.proven_no_execution())
+            && ((row.phase == "submitted"
+                && row.freshness == "fresh"
+                && row.source_state == "current")
+                || row.phase == "excluded")
     })
 }
 impl ControllerSelectionSnapshot {
@@ -567,6 +760,680 @@ impl ControllerSelectionSnapshot {
 /// Shared closed-schema validation only; no eligibility or evidence is inferred.
 pub(crate) fn validate_selection_data(selection: &Selection) -> crate::Result<()> {
     selection.validate()
+}
+
+/// Closed private DATA, not approval or native authority. This bounded link
+/// replaces one attempt; every other selected RolePin must be identical.
+#[derive(Clone)]
+pub(crate) struct LinkedSelectionScope {
+    pub old_batch_ref: ExactRef,
+    pub old_vector_ref: ExactRef,
+    pub new_batch_ref: ExactRef,
+    pub new_vector_ref: ExactRef,
+    pub predecessor: crate::native_delivery::wire::Caller,
+    pub replacement: crate::native_delivery::wire::Caller,
+    pub unaffected: Vec<RolePin>,
+}
+impl LinkedSelectionScope {
+    fn binding(&self) -> crate::Result<Vec<u8>> {
+        let pins: Vec<_> = self
+            .unaffected
+            .iter()
+            .map(|p| {
+                (
+                    &p.role,
+                    &p.owner_ref,
+                    p.ticket_revision,
+                    &p.scope_ref,
+                    &p.profile_ref,
+                )
+            })
+            .collect();
+        encode(&(
+            &self.old_batch_ref,
+            &self.old_vector_ref,
+            &self.new_batch_ref,
+            &self.new_vector_ref,
+            &self.predecessor,
+            &self.replacement,
+            pins,
+        ))
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkedSelectionMode {
+    /// Before new K bind/declaration, for a later T spend-before-mutation gate.
+    Predecessor,
+    Current,
+    Historical,
+}
+pub(crate) struct LinkedSelectionBinding<'a> {
+    pub scope: &'a LinkedSelectionScope,
+    pub tip: &'a Option<ExactRef>,
+    pub predecessor_only: bool,
+}
+fn linked_binding(b: LinkedSelectionBinding<'_>) -> crate::Result<Vec<u8>> {
+    encode(&(
+        "linked-selection",
+        b.scope.binding()?,
+        b.tip,
+        b.predecessor_only,
+    ))
+}
+
+/// Opaque K metadata from confirmed reducer history and selected inventory.
+/// No Clone/Deserialize, DTO constructor, NativePermit or T permission conversion.
+/// Historical EvidenceRecords are durable facts validated by K replay and its
+/// selected ownership inventory, not freshly verified/current native receipts.
+pub(crate) struct LinkedSelectionProof {
+    scope: LinkedSelectionScope,
+    scope_sha256: String,
+    root: std::path::PathBuf,
+    root_identity: crate::native_profile::FileIdentity,
+    workspace: crate::native_delivery::wire::Workspace,
+    authority: String,
+    tip: Option<ExactRef>,
+    inventory: crate::native_sources::artifacts::BudgetInventory,
+    frames: u64,
+    freshness_ms: u64,
+    lineage: LinkedHistory,
+    mode: LinkedSelectionMode,
+    checked_at: u64,
+    valid_through: u64,
+    epoch: Option<ControllerSelectionSnapshot>,
+}
+impl LinkedSelectionProof {
+    /// Callback-free final latch/horizon check; never an execution permit.
+    pub(crate) fn check(&self, now: u64, budget: &EffectBudget) -> NativeResult<()> {
+        budget
+            .check()
+            .map_err(|_| Error::new(Reason::StorageUncertain))?;
+        self.epoch
+            .as_ref()
+            .ok_or_else(|| Error::new(Reason::ProfileUnqualified))?
+            .check()
+            .map_err(|_| Error::new(Reason::ProfileUnqualified))?;
+        if now < self.checked_at || now > self.valid_through || now > SAFE {
+            return Err(Error::new(Reason::SourceBlocked));
+        }
+        Ok(())
+    }
+    pub(crate) fn scope(&self) -> &LinkedSelectionScope {
+        &self.scope
+    }
+    pub(crate) fn scope_fingerprint(&self) -> &str {
+        &self.scope_sha256
+    }
+    pub(crate) fn record_refs(&self) -> &[ExactRef] {
+        &self.lineage.record_refs
+    }
+    pub(crate) fn predecessor_revision(&self) -> u64 {
+        self.lineage.predecessor_revision
+    }
+    pub(crate) fn revision(&self) -> u64 {
+        self.frames
+    }
+    pub(crate) fn freshness_ms(&self) -> u64 {
+        self.freshness_ms
+    }
+    pub(crate) fn predecessor_no_execution(&self) -> bool {
+        self.lineage.no_execution
+    }
+    /// Actual new bind Record ref, replacement declaration Record ref, and its
+    /// reducer-derived revision. None on a predecessor-only proof.
+    pub(crate) fn selection_records(&self) -> Option<(&ExactRef, &ExactRef, u64)> {
+        self.lineage
+            .replacement
+            .as_ref()
+            .map(|(bind, declaration, revision)| (bind, declaration, *revision))
+    }
+
+    pub(crate) fn validate_with_guard(
+        &self,
+        engine: &super::store::NativeCoordination,
+        guard: &crate::storage::WorkspaceGuard,
+        now: u64,
+        budget: &EffectBudget,
+    ) -> NativeResult<()> {
+        let epoch = self
+            .epoch
+            .as_ref()
+            .ok_or_else(|| Error::new(Reason::ProfileUnqualified))?;
+        epoch
+            .check()
+            .map_err(|_| Error::new(Reason::ProfileUnqualified))?;
+        if now < self.checked_at || now > self.valid_through {
+            return Err(Error::new(Reason::SourceBlocked));
+        }
+        let fresh = linked_guarded(
+            engine.caller(),
+            self.scope.clone(),
+            self.mode,
+            now,
+            budget,
+            guard,
+        )?;
+        if !self.same_root(&fresh)
+            || self.tip != fresh.tip
+            || self.inventory != fresh.inventory
+            || self.lineage.fingerprint != fresh.lineage.fingerprint
+            || fresh
+                .epoch
+                .as_ref()
+                .is_none_or(|p| !Arc::ptr_eq(&epoch.epoch, &p.epoch) || epoch.binding != p.binding)
+        {
+            return Err(Error::new(Reason::StorageUncertain));
+        }
+        epoch
+            .check()
+            .map_err(|_| Error::new(Reason::ProfileUnqualified))?;
+        budget
+            .check()
+            .map_err(|_| Error::new(Reason::StorageUncertain))
+    }
+
+    /// Revalidate immutable lineage against a possibly later confirmed tip.
+    /// No profile/native reader, source-currentness gate, epoch or live permission.
+    pub(crate) fn validate_history_with_guard(
+        &self,
+        engine: &super::store::NativeCoordination,
+        guard: &crate::storage::WorkspaceGuard,
+        budget: &EffectBudget,
+    ) -> NativeResult<()> {
+        if self.mode == LinkedSelectionMode::Predecessor {
+            return Err(Error::new(Reason::BindingMismatch));
+        }
+        let fresh = linked_guarded(
+            engine.caller(),
+            self.scope.clone(),
+            LinkedSelectionMode::Historical,
+            0,
+            budget,
+            guard,
+        )?;
+        if !self.same_root(&fresh)
+            || self.lineage.fingerprint != fresh.lineage.fingerprint
+            || self.lineage.record_refs != fresh.lineage.record_refs
+        {
+            return Err(Error::new(Reason::BindingMismatch));
+        }
+        Ok(())
+    }
+    fn same_root(&self, other: &Self) -> bool {
+        self.root == other.root
+            && self.root_identity == other.root_identity
+            && self.workspace == other.workspace
+            && self.authority == other.authority
+            && self.scope_sha256 == other.scope_sha256
+    }
+}
+
+// The complete sibling slot (including receipts/native IDs/checks) and its exact
+// consumption records are compared, never relabelled onto a replacement Caller.
+fn linked_siblings(
+    state: &super::reducer::State,
+    scope: &LinkedSelectionScope,
+) -> crate::Result<Vec<u8>> {
+    let mut data = vec![];
+    for pin in &scope.unaffected {
+        let slot = state.slots.get(&pin.role.caller).map(|s| {
+            (
+                &s.declaration,
+                s.revision,
+                &s.selection,
+                &s.check,
+                &s.effects,
+                &s.claims,
+                s.unknown,
+                s.unknown_at,
+                (
+                    &s.facts.receipts,
+                    &s.facts.store_binding_ref,
+                    &s.facts.admission_request,
+                    &s.facts.reservation,
+                    &s.facts.admission,
+                    &s.facts.cancellation,
+                    &s.facts.seal,
+                    &s.facts.observation,
+                    s.facts.origin,
+                ),
+            )
+        });
+        let consumed: Vec<_> = state
+            .consumptions
+            .iter()
+            .filter(|(_, r, _)| r.payload.caller == pin.role.caller)
+            .collect();
+        data.push((slot, consumed));
+    }
+    encode(&data)
+}
+
+struct LinkedHistory {
+    record_refs: Vec<ExactRef>,
+    fingerprint: String,
+    predecessor_revision: u64,
+    no_execution: bool,
+    replacement: Option<(ExactRef, ExactRef, u64)>,
+}
+fn linked_history(
+    caller: &TrustedCoordinationCaller,
+    h: &super::store::History,
+    scope: &LinkedSelectionScope,
+    predecessor_only: bool,
+    budget: &EffectBudget,
+) -> NativeResult<LinkedHistory> {
+    let bad = || Error::new(Reason::BindingMismatch);
+    let old = caller.batch(&scope.old_batch_ref).ok_or_else(bad)?;
+    let new = caller.batch(&scope.new_batch_ref).ok_or_else(bad)?;
+    let prior_pin = old
+        .pins
+        .iter()
+        .find(|p| p.role.caller == scope.predecessor)
+        .ok_or_else(bad)?;
+    let next_pin = new
+        .pins
+        .iter()
+        .find(|p| p.role.caller == scope.replacement)
+        .ok_or_else(bad)?;
+    if scope.old_batch_ref == scope.new_batch_ref
+        || scope.old_vector_ref == scope.new_vector_ref
+        || old.batch.authorized_batch_vector_ref != scope.old_vector_ref
+        || new.batch.authorized_batch_vector_ref != scope.new_vector_ref
+        || old.batch.sender != new.batch.sender
+        || old.vector.workspace_binding != caller.workspace
+        || new.vector.workspace_binding != caller.workspace
+        || scope.predecessor.authority_id != scope.replacement.authority_id
+        || scope.predecessor.run_id != scope.replacement.run_id
+        || scope.predecessor.assignment_id != scope.replacement.assignment_id
+        || scope.predecessor.attempt_id == scope.replacement.attempt_id
+        || prior_pin.role.purpose != next_pin.role.purpose
+        || scope.unaffected.len() != 3
+        || !scope
+            .unaffected
+            .windows(2)
+            .all(|w| w[0].role.caller < w[1].role.caller)
+        || !old
+            .pins
+            .iter()
+            .filter(|p| p.role.caller != scope.predecessor)
+            .eq(scope.unaffected.iter())
+        || !new
+            .pins
+            .iter()
+            .filter(|p| p.role.caller != scope.replacement)
+            .eq(scope.unaffected.iter())
+    {
+        return Err(bad());
+    }
+    let check_predecessor = |state: &super::reducer::State| -> NativeResult<()> {
+        let slot = state.slot(&scope.predecessor).map_err(Error::new)?;
+        if state
+            .batch
+            .as_ref()
+            .is_none_or(|b| b.batch_ref != scope.old_batch_ref)
+            || state.slots.contains_key(&scope.replacement)
+        {
+            return Err(bad());
+        }
+        if !(slot.terminal() || slot.proven_no_execution()) {
+            return Err(Error::new(Reason::NativeUnknown));
+        }
+        Ok(())
+    };
+    let mut entries: Vec<_> = h.entries.values().collect();
+    entries.sort_by_key(|e| e.stage.revision);
+    let mut state = super::reducer::State::default();
+    let mut records = vec![];
+    let mut stages = vec![];
+    let mut siblings = None;
+    let mut predecessor_revision = None;
+    let mut bind_record_ref = None;
+    let mut no_execution = false;
+    for entry in entries {
+        budget
+            .check()
+            .map_err(|_| Error::new(Reason::StorageUncertain))?;
+        if !entry.confirmed {
+            return Err(Error::new(Reason::StorageUncertain));
+        }
+        stages.push(&entry.stage_ref);
+        let request = entry.stage.request.as_ref().ok_or_else(bad)?;
+        let receipt = entry.stage.receipt.as_ref().ok_or_else(bad)?;
+        if receipt.outcome != Outcome::Recorded {
+            continue;
+        }
+        records.push(receipt.record_ref.clone().ok_or_else(bad)?);
+        if !predecessor_only
+            && let Control::BindBatch(bind) = &request.control
+            && bind.batch_ref == scope.new_batch_ref
+        {
+            if siblings.is_some()
+                || bind.previous_batch_ref.as_ref() != Some(&scope.old_batch_ref)
+                || bind.authorized_batch_vector_ref != scope.new_vector_ref
+            {
+                return Err(bad());
+            }
+            check_predecessor(&state)?;
+            no_execution = state
+                .slot(&scope.predecessor)
+                .map_err(Error::new)?
+                .proven_no_execution();
+            predecessor_revision =
+                Some(state.slot(&scope.predecessor).map_err(Error::new)?.revision);
+            bind_record_ref = receipt.record_ref.clone();
+            siblings = Some(linked_siblings(&state, scope).map_err(|_| bad())?);
+        }
+        super::imports::reduce_record(
+            &mut state,
+            request,
+            entry.stage.record.as_ref().ok_or_else(bad)?,
+            caller,
+        )
+        .map_err(Error::new)?;
+        if !predecessor_only
+            && let Control::DeclareSlot(declaration) = &request.control
+            && declaration.caller == scope.replacement
+        {
+            if siblings.as_ref() != Some(&linked_siblings(&state, scope).map_err(|_| bad())?)
+                || state
+                    .batch
+                    .as_ref()
+                    .is_none_or(|b| b.batch_ref != scope.new_batch_ref)
+                || declaration.previous_attempt_id.as_ref() != Some(&scope.predecessor.attempt_id)
+                || predecessor_revision.and_then(|r: u64| r.checked_add(1))
+                    != Some(state.slot(&scope.replacement).map_err(Error::new)?.revision)
+            {
+                return Err(bad());
+            }
+            return Ok(LinkedHistory {
+                record_refs: records,
+                fingerprint: codec::bytes_hash(&encode(&stages).map_err(|_| bad())?),
+                predecessor_revision: predecessor_revision.ok_or_else(bad)?,
+                no_execution,
+                replacement: Some((
+                    bind_record_ref.ok_or_else(bad)?,
+                    receipt.record_ref.clone().ok_or_else(bad)?,
+                    state.slot(&scope.replacement).map_err(Error::new)?.revision,
+                )),
+            });
+        }
+    }
+    if !predecessor_only {
+        return Err(bad());
+    }
+    check_predecessor(&state)?;
+    Ok(LinkedHistory {
+        record_refs: records,
+        fingerprint: codec::bytes_hash(&encode(&stages).map_err(|_| bad())?),
+        predecessor_revision: state.slot(&scope.predecessor).map_err(Error::new)?.revision,
+        no_execution: state
+            .slot(&scope.predecessor)
+            .map_err(Error::new)?
+            .proven_no_execution(),
+        replacement: None,
+    })
+}
+
+pub(super) fn linked_selection(
+    caller: &TrustedCoordinationCaller,
+    scope: LinkedSelectionScope,
+    mode: LinkedSelectionMode,
+    now: u64,
+    budget: &EffectBudget,
+) -> NativeResult<LinkedSelectionProof> {
+    let guard = budget
+        .guard(&caller.root)
+        .map_err(|_| Error::new(Reason::StorageUncertain))?;
+    linked_guarded(caller, scope, mode, now, budget, &guard)
+}
+
+#[cfg(test)]
+struct LinkedTiming<'a> {
+    budget: &'a EffectBudget,
+    mode: &'static str,
+    phase: Option<&'static str>,
+    at: Instant,
+}
+#[cfg(test)]
+impl<'a> LinkedTiming<'a> {
+    fn new(budget: &'a EffectBudget, mode: LinkedSelectionMode) -> Self {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ENABLED.get_or_init(|| {
+            std::env::var_os("COVEN_T_PHASE_TIMING").as_deref() == Some(std::ffi::OsStr::new("1"))
+        });
+        Self {
+            budget,
+            mode: match mode {
+                LinkedSelectionMode::Historical => "historical",
+                LinkedSelectionMode::Current => "current",
+                LinkedSelectionMode::Predecessor => "predecessor",
+            },
+            phase: enabled.then_some("authorize_binding"),
+            at: Instant::now(),
+        }
+    }
+    fn next(&mut self, next: Option<&'static str>) {
+        if let Some(phase) = self.phase {
+            eprintln!(
+                "K_LINKED_PHASE pid={} thread={} call=linked_guarded mode={} phase={phase} elapsed_us={} remaining_ms={}",
+                std::process::id(),
+                std::thread::current().name().unwrap_or("unnamed"),
+                self.mode,
+                self.at.elapsed().as_micros(),
+                self.budget.remaining_ms()
+            );
+            self.at = Instant::now();
+            self.phase = next;
+        }
+    }
+}
+#[cfg(test)]
+impl Drop for LinkedTiming<'_> {
+    fn drop(&mut self) {
+        self.next(None);
+    }
+}
+
+pub(super) fn linked_guarded(
+    caller: &TrustedCoordinationCaller,
+    scope: LinkedSelectionScope,
+    mode: LinkedSelectionMode,
+    now: u64,
+    budget: &EffectBudget,
+    guard: &crate::storage::WorkspaceGuard,
+) -> NativeResult<LinkedSelectionProof> {
+    #[cfg(test)]
+    let mut timing = LinkedTiming::new(budget, mode);
+    let uncertain = |_| Error::new(Reason::StorageUncertain);
+    budget.check().map_err(uncertain)?;
+    caller
+        .host
+        .authorize_read(&caller.authority)
+        .map_err(|_| Error::new(Reason::Unauthorized))?;
+    budget.check().map_err(uncertain)?;
+    caller.binding(guard).map_err(uncertain)?;
+    #[cfg(test)]
+    timing.next(Some("first_load_replay"));
+    let (h, observation) = if mode == LinkedSelectionMode::Historical {
+        let (history, observation) = super::store::load_observed(caller, budget)?;
+        (history, Some(observation))
+    } else {
+        (super::store::load_with_budget(caller, Some(budget))?, None)
+    };
+    if h.pending.is_some() {
+        return Err(Error::new(Reason::StorageUncertain));
+    }
+    let predecessor_only = mode == LinkedSelectionMode::Predecessor;
+    #[cfg(test)]
+    timing.next(Some("lineage"));
+    let lineage = linked_history(caller, &h, &scope, predecessor_only, budget)?;
+    let epoch = if mode != LinkedSelectionMode::Historical {
+        let old_slot = h.state.slot(&scope.predecessor).map_err(Error::new)?;
+        if !(old_slot.terminal() || old_slot.proven_no_execution()) {
+            return Err(Error::new(Reason::NativeUnknown));
+        }
+        if now < h.time
+            || now > SAFE
+            || h.state.batch.as_ref().is_none_or(|b| {
+                b.batch_ref
+                    != if predecessor_only {
+                        scope.old_batch_ref.clone()
+                    } else {
+                        scope.new_batch_ref.clone()
+                    }
+            })
+        {
+            return Err(Error::new(Reason::BindingMismatch));
+        }
+        let pin = caller
+            .host
+            .controller_linked_selection_snapshot(LinkedSelectionBinding {
+                scope: &scope,
+                tip: &h.tip,
+                predecessor_only,
+            })
+            .map_err(|_| Error::new(Reason::ProfileUnqualified))?;
+        if pin.binding
+            != linked_binding(LinkedSelectionBinding {
+                scope: &scope,
+                tip: &h.tip,
+                predecessor_only,
+            })
+            .map_err(uncertain)?
+        {
+            return Err(Error::new(Reason::ProfileUnqualified));
+        }
+        Some(pin)
+    } else {
+        None
+    };
+    #[cfg(test)]
+    timing.next(Some("inventory"));
+    if !super::store::inventory(caller, guard, &h)?.is_empty() {
+        return Err(Error::new(Reason::StorageUncertain));
+    }
+    let inventory = caller.budget.inventory(guard).map_err(uncertain)?;
+    #[cfg(test)]
+    timing.next(Some("live_dependencies"));
+    let mut valid_through = SAFE;
+    if epoch.is_some() {
+        // Follow selected consumption refs, not superseded immutable history.
+        // Frozen composition bindings are checked by dependencies below.
+        for contribution in &h.state.contributions {
+            let (_, record, _) = h
+                .state
+                .consumptions
+                .iter()
+                .find(|(reference, _, _)| *reference == contribution.consumption_ref)
+                .ok_or_else(|| Error::new(Reason::DependencyBlocked))?;
+            if now < record.at_unix_ms || now > record.valid_until_unix_ms {
+                return Err(Error::new(Reason::ReviewBlocked));
+            }
+            valid_through = valid_through.min(record.valid_until_unix_ms);
+        }
+        for (_, record, _) in &h.state.decisions {
+            if let Some(until) = record.valid_until_unix_ms {
+                if now < record.at_unix_ms || now > until {
+                    return Err(Error::new(Reason::ReviewBlocked));
+                }
+                valid_through = valid_through.min(until);
+            }
+        }
+        for pin in &h
+            .state
+            .batch
+            .as_ref()
+            .ok_or_else(|| Error::new(Reason::BindingMismatch))?
+            .pins
+        {
+            let Some(slot) = h.state.slots.get(&pin.role.caller) else {
+                continue;
+            };
+            let Some(selection) = &slot.selection else {
+                continue;
+            };
+            h.state
+                .dependencies(
+                    slot.declaration.purpose,
+                    &slot.declaration.caller,
+                    slot.revision,
+                    selection,
+                )
+                .map_err(Error::new)?;
+            budget.check().map_err(uncertain)?;
+            let live = caller
+                .host
+                .sources(&pin.role.caller, slot.revision, now)
+                .map_err(|_| Error::new(Reason::SourceBlocked))?;
+            live.resolver
+                .validate(live.resolved, live.check, now)
+                .map_err(|_| Error::new(Reason::SourceBlocked))?;
+            let check: SourceCheckData = serde_json::from_value(live.check.data().clone())
+                .map_err(|_| Error::new(Reason::SourceBlocked))?;
+            if slot.check.as_ref() != Some(&check)
+                || !check.current(now, h.state.freshness)
+                || live.resolved.manifest_ref() != &selection.source_manifest_ref
+                || check.source_manifest_ref != selection.source_manifest_ref
+                || live.resolved.manifest()["packet_ref"] != serde_json::json!(selection.packet_ref)
+                || live.resolved.manifest()["selection_basis_ref"]
+                    != serde_json::json!(pin.role.source_constraints_ref)
+            {
+                return Err(Error::new(Reason::SourceBlocked));
+            }
+            valid_through = valid_through
+                .min(check.valid_until_unix_ms.unwrap_or(0))
+                .min(
+                    check
+                        .checked_at_unix_ms
+                        .saturating_add(h.state.freshness)
+                        .min(SAFE),
+                );
+        }
+    }
+    // No Host callbacks after this reread. Epoch checks are callback-free. This
+    // is cooperative guarded metadata, not an atomic filesystem/native-release proof.
+    budget.check().map_err(uncertain)?;
+    caller.binding(guard).map_err(uncertain)?;
+    #[cfg(test)]
+    timing.next(Some(if observation.is_some() {
+        "final_reread"
+    } else {
+        "final_load_replay"
+    }));
+    let unchanged = if let Some(observation) = &observation {
+        super::store::reread_matches(caller, observation, budget)?
+    } else {
+        let final_history = super::store::load_with_budget(caller, Some(budget))?;
+        final_history.tip == h.tip && final_history.pending.is_none()
+    };
+    if !unchanged || caller.budget.inventory(guard).map_err(uncertain)? != inventory {
+        return Err(Error::new(Reason::StorageUncertain));
+    }
+    #[cfg(test)]
+    timing.next(None);
+    if let Some(pin) = &epoch {
+        pin.check()
+            .map_err(|_| Error::new(Reason::ProfileUnqualified))?;
+    }
+    budget.check().map_err(uncertain)?;
+    Ok(LinkedSelectionProof {
+        scope_sha256: codec::bytes_hash(&scope.binding().map_err(uncertain)?),
+        scope,
+        root: caller.root.clone(),
+        root_identity: caller.root_identity.clone(),
+        workspace: caller.workspace.clone(),
+        authority: caller.authority.clone(),
+        tip: h.tip,
+        inventory,
+        frames: h.frames as u64,
+        freshness_ms: h.state.freshness,
+        lineage,
+        mode,
+        checked_at: now,
+        valid_through,
+        epoch,
+    })
 }
 
 pub(crate) struct ConsentGeneration(Arc<AtomicU64>);

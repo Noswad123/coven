@@ -2,7 +2,100 @@
 use super::*;
 use crate::coordination::native::semantics as service;
 use std::collections::BTreeMap;
+#[path = "../../../../../team_controller/tests/native_run.rs"]
+mod controller_run;
+mod linked;
 mod review;
+
+#[test]
+fn guarded_projection_sorts_once_and_latest_import_wins_for_each_row() {
+    let mut f = Flow::new();
+    f.d.initialize();
+    f.declare("c");
+    f.reserve("c");
+    for name in ["a", "b"] {
+        f.declare(name);
+        f.reserve(name);
+    }
+    for name in ["a", "b"] {
+        f.import(
+            name,
+            "observation",
+            "",
+            &format!("zz-old-observation-{name}"),
+            11,
+        );
+    }
+    for name in ["a", "b"] {
+        f.import(
+            name,
+            "observation",
+            "",
+            &format!("aa-new-observation-{name}"),
+            12,
+        );
+    }
+    let history = store::load(f.d.f.engine.caller()).unwrap();
+    let frames = history.frames;
+    let expected = ["a", "b"].map(|name| {
+        let old = &history.entries[&format!("zz-old-observation-{name}")];
+        let new = &history.entries[&format!("aa-new-observation-{name}")];
+        assert!(old.stage.revision < new.stage.revision);
+        assert!(
+            new.stage.request.as_ref().unwrap().request_id
+                < old.stage.request.as_ref().unwrap().request_id
+        );
+        let old_ref = old
+            .stage
+            .receipt
+            .as_ref()
+            .unwrap()
+            .record_ref
+            .clone()
+            .unwrap();
+        let new_ref = new
+            .stage
+            .receipt
+            .as_ref()
+            .unwrap()
+            .record_ref
+            .clone()
+            .unwrap();
+        assert_ne!(
+            old_ref, new_ref,
+            "verified-at timestamps must distinguish actual import records"
+        );
+        (name, old_ref, new_ref)
+    });
+    let query = ProgressQuery {
+        contract: CONTRACT.into(),
+        authority_id: "authority".into(),
+        batch_ref: f.d.f.batch.batch_ref.clone(),
+        now_unix_ms: 12,
+        max_age_ms: 240000,
+    };
+    let budget = crate::coordination::native::EffectBudget::new(
+        std::time::Instant::now() + Duration::from_secs(3),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    store::read_trace::reset();
+    let projection = f.d.f.engine.controller_projection(&query, &budget).unwrap();
+    let counts = store::read_trace::counts();
+    assert_eq!(projection.progress().rows.len(), 4);
+    assert_eq!(counts.projection_sorts, 1);
+    assert_eq!(counts.loader_replays, 1);
+    assert_eq!(counts.decoded_frames, frames);
+    for (name, old, latest) in expected {
+        let semantics = projection.semantics(&who(name)).unwrap();
+        assert!(semantics.evidence.contains(&latest));
+        assert!(!semantics.evidence.contains(&old));
+        assert!(
+            semantics.evidence.windows(2).all(|pair| pair[0] < pair[1]),
+            "sorted, deduplicated output ordering is unchanged"
+        );
+    }
+}
 
 struct ControllerJournal<'a>(&'a DiskInventory);
 impl ControllerJournal<'_> {
@@ -20,13 +113,19 @@ impl ControllerJournal<'_> {
             inner: &storage::SystemEvidenceIo,
             active: RefCell::new(None),
         };
+        let _diagnostic = self.0.backend.diagnostic_scope();
         let result = call(engine, &io);
         let guard = budget
             .guard(&self.0.root)
             .map_err(|_| Error::new(Reason::StorageUncertain))?;
-        let mut owned = self.0.evidence().unwrap();
+        let mut owned = self
+            .0
+            .evidence()
+            .map_err(|_| Error::new(Reason::StorageUncertain))?;
         owned["budget"] = counts(engine.caller().budget.inventory(&guard).unwrap());
-        self.0.save(&owned);
+        self.0
+            .save_checked(&owned)
+            .map_err(|_| Error::new(Reason::StorageUncertain))?;
         budget
             .check()
             .map_err(|_| Error::new(Reason::StorageUncertain))?;
@@ -63,7 +162,19 @@ impl crate::team_controller::CoordinationPort for ControllerJournal<'_> {
         budget: &crate::coordination::native::EffectBudget,
     ) -> NativeResult<MutationReport> {
         self.mutate(engine, budget, |engine, io| {
-            engine.controller_import_with(header, evidence, budget, io)
+            let started = std::time::Instant::now();
+            let result = engine.controller_import_with(header, evidence, budget, io);
+            if evidence.record()["receipt"]["outcome"] == "rejected" {
+                eprintln!(
+                    "K_REJECTED_RESERVE_IMPORT elapsed_ms={} result={:?}",
+                    started.elapsed().as_millis(),
+                    result
+                        .as_ref()
+                        .map(|r| (&r.durability, &r.receipt.outcome))
+                        .map_err(|e| &e.reason)
+                );
+            }
+            result
         })
     }
 }
@@ -134,6 +245,12 @@ struct ControllerHost {
     source_b: Sources,
 }
 impl CoordinationHost for ControllerHost {
+    fn controller_linked_selection_snapshot(
+        &self,
+        binding: crate::coordination::native::LinkedSelectionBinding<'_>,
+    ) -> crate::Result<crate::coordination::native::ControllerSelectionSnapshot> {
+        self.epoch.capture_linked(binding)
+    }
     fn controller_selection_snapshot(
         &self,
         b: crate::coordination::native::SelectionBinding<'_>,
@@ -777,6 +894,12 @@ struct FlowHost {
     authorized: Rc<Cell<bool>>,
 }
 impl CoordinationHost for FlowHost {
+    fn controller_linked_selection_snapshot(
+        &self,
+        binding: crate::coordination::native::LinkedSelectionBinding<'_>,
+    ) -> crate::Result<crate::coordination::native::ControllerSelectionSnapshot> {
+        self.epoch.capture_linked(binding)
+    }
     fn controller_selection_snapshot(
         &self,
         b: crate::coordination::native::SelectionBinding<'_>,
@@ -928,6 +1051,17 @@ fn roots(root: &Path, name: &str) -> Vec<String> {
     roots
 }
 fn selected(root: &Path, name: &str, plan: &Value) -> Sources {
+    selected_for(root, name, plan, &who(name))
+}
+fn selected_for(root: &Path, name: &str, plan: &Value, caller: &Caller) -> Sources {
+    try_selected_for(root, name, plan, caller).unwrap()
+}
+fn try_selected_for(
+    root: &Path,
+    name: &str,
+    plan: &Value,
+    caller: &Caller,
+) -> crate::Result<Sources> {
     let roots = roots(root, name);
     let purpose = match name {
         "c" => native_sources::selection::Purpose::Compose,
@@ -1071,26 +1205,31 @@ fn selected(root: &Path, name: &str, plan: &Value) -> Sources {
             vec![]
         },
     };
-    let resolver = SourceResolver::provision(Box::new(SourcesHost(host)), 240000).unwrap();
+    let resolver = SourceResolver::provision(Box::new(SourcesHost(host)), 240000)?;
     let revision = plan["revision"].as_u64().unwrap();
-    let (resolved, check) = resolver
-        .resolve(
-            &who(name),
-            revision,
-            plan["question"].as_str().unwrap(),
-            plan["checked"].as_u64().unwrap(),
-        )
-        .unwrap();
-    Sources {
-        caller: who(name),
+    let (resolved, check) = resolver.resolve(
+        caller,
+        revision,
+        plan["question"].as_str().unwrap(),
+        plan["checked"].as_u64().unwrap(),
+    )?;
+    Ok(Sources {
+        caller: caller.clone(),
         revision,
         resolver,
         resolved,
         check,
-    }
+    })
 }
 impl Flow {
     fn prior_verifier_no_execution(&mut self) {
+        self.linked_verifier_no_execution(false, |_, _, _| {});
+    }
+    fn linked_verifier_no_execution(
+        &mut self,
+        after_producers: bool,
+        mut before_bind: impl FnMut(&mut Self, &SelectedBatchAuthority, &Value),
+    ) {
         let final_batch = self.d.f.batch.clone();
         let final_pins = self.d.f.pins.clone();
         let mut prior_pins = final_pins.clone();
@@ -1157,6 +1296,24 @@ impl Flow {
             10,
         );
         assert_eq!(declared.receipt.outcome, Outcome::Recorded);
+        if after_producers {
+            for name in ["c", "a", "b"] {
+                self.declare(name);
+            }
+            self.reserve("c");
+            for name in ["a", "b"] {
+                self.reserve(name);
+                self.admit(name);
+                assert_eq!(
+                    self.consume(name, 10, &format!("consume-{name}"))
+                        .receipt
+                        .outcome,
+                    Outcome::Recorded
+                );
+            }
+            self.finalize("c");
+            self.admit("c");
+        }
         let sha = codec::structured_hash("reserve", &old["reserve_request"]).unwrap();
         let prepared = self.apply(
             "prepare-prior-d",
@@ -1210,25 +1367,37 @@ impl Flow {
             Outcome::Recorded
         );
         drop(proof);
+        before_bind(self, &final_batch, &original);
         self.d.f.batch = final_batch.clone();
         self.d.f.pins = final_pins;
-        assert_eq!(
-            self.apply(
-                "bind-final",
-                Control::BindBatch(BindBatch {
-                    batch_ref: final_batch.batch_ref,
-                    authorized_batch_vector_ref: final_batch.batch.authorized_batch_vector_ref,
-                    previous_batch_ref: Some(prior.batch_ref),
-                    freshness_ms: 240000
-                }),
-                10
-            )
-            .receipt
-            .outcome,
-            Outcome::Recorded
-        );
-        original["historical_receipts"] = json!([old["reserve_receipt"]]);
-        write_owned(&runtime, &original);
+        if self
+            .state()
+            .batch
+            .as_ref()
+            .is_none_or(|b| b.batch_ref != final_batch.batch_ref)
+        {
+            assert_eq!(
+                self.apply(
+                    "bind-final",
+                    Control::BindBatch(BindBatch {
+                        batch_ref: final_batch.batch_ref,
+                        authorized_batch_vector_ref: final_batch.batch.authorized_batch_vector_ref,
+                        previous_batch_ref: Some(prior.batch_ref),
+                        freshness_ms: 240000
+                    }),
+                    10
+                )
+                .receipt
+                .outcome,
+                Outcome::Recorded
+            );
+        }
+        if read_owned(&runtime).unwrap()["reserve_request"]["caller"]
+            == json!(prior_pins[3].role.caller)
+        {
+            original["historical_receipts"] = json!([old["reserve_receipt"]]);
+            write_owned(&runtime, &original);
+        }
         self.install();
     }
     fn grants(&self) -> Grants {
@@ -1862,9 +2031,16 @@ impl Flow {
             active: RefCell::new(None),
         };
         let result = self.d.f.engine.service_with(r, grant, &owned);
-        let mut e = self.d.disk.evidence().unwrap();
+        let mut e = self
+            .d
+            .disk
+            .evidence()
+            .map_err(|_| Error::new(Reason::StorageUncertain))?;
         e["budget"] = counts(self.d.f.usage());
-        self.d.disk.save(&e);
+        self.d
+            .disk
+            .save_checked(&e)
+            .map_err(|_| Error::new(Reason::StorageUncertain))?;
         result
     }
     fn finalize(&mut self, name: &str) {

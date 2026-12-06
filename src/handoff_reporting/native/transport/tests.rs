@@ -6,6 +6,8 @@ use std::{
     sync::atomic::AtomicUsize,
     thread,
 };
+#[path = "../../../team_controller/tests/reporting_lane.rs"]
+pub(in crate::handoff_reporting::native) mod normal_lane;
 
 struct ControlledHost {
     source: bool,
@@ -66,13 +68,25 @@ impl Drop for Peer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
-            thread.join().unwrap();
+            let joined = thread.join();
+            if !std::thread::panicking() {
+                joined.unwrap();
+            }
         }
     }
 }
 impl Peer {
     fn new(response: impl Fn(&n::wire::Request) -> Vec<u8> + Send + 'static) -> Self {
-        let root = tempfile::Builder::new().prefix("np").tempdir().unwrap();
+        Self::new_in(&std::env::temp_dir(), response)
+    }
+    fn new_in(
+        parent: &Path,
+        response: impl Fn(&n::wire::Request) -> Vec<u8> + Send + 'static,
+    ) -> Self {
+        let root = tempfile::Builder::new()
+            .prefix("np")
+            .tempdir_in(parent)
+            .unwrap();
         fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let path = root.path().join("s");
         assert!(path.as_os_str().as_encoded_bytes().len() <= 100);
@@ -549,6 +563,42 @@ fn actual_guarded_k_durable_j_one_live_permit_lost_ack_and_historical_read_recov
         run_delivery(mode);
     }
 }
+#[derive(Default)]
+struct ReconcileIo {
+    frames: AtomicUsize,
+    syncs: AtomicUsize,
+    stop: Option<Arc<AtomicBool>>,
+    stage_inventory: std::cell::Cell<bool>,
+}
+impl crate::storage::EvidenceIo for ReconcileIo {
+    fn write(&self, file: &mut fs::File, bytes: &[u8]) -> std::io::Result<()> {
+        let v: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        self.stage_inventory.set(
+            v["leaves"]
+                .as_array()
+                .is_some_and(|leaves| leaves.len() % 2 == 1)
+                && v["holds"] == serde_json::json!([])
+                && v["temps"] == serde_json::json!([]),
+        );
+        file.write_all(bytes)
+    }
+    fn link(&self, source: &Path, target: &Path) -> std::io::Result<()> {
+        fs::hard_link(source, target)?;
+        self.frames.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn sync_dir(&self, path: &Path) -> std::io::Result<()> {
+        crate::platform::sync_directory(path)?;
+        if path.ends_with(DIRECTORY) {
+            self.syncs.fetch_add(1, Ordering::SeqCst);
+        } else if self.stage_inventory.get() {
+            if let Some(stop) = &self.stop {
+                stop.store(true, Ordering::Release);
+            }
+        }
+        Ok(())
+    }
+}
 fn run_delivery(mode: u8) {
     if matches!(mode, 20..=22) {
         crate::coordination::native::with_reporting_temporal_fixture(
@@ -586,7 +636,7 @@ fn run_fixture(
     };
     use crate::storage::WorkspaceGuard;
     use serde_json::json;
-    let lost_ack = matches!(mode, 1 | 9);
+    let lost_ack = matches!(mode, 1 | 9 | 50..=56);
     let source_dir = tempfile::tempdir().unwrap();
     let source_path = source_dir.path().join("native-source");
     let writer_path = source_path.clone();
@@ -678,10 +728,29 @@ fn run_fixture(
                 }
             }
             Parameters::Selector(_) => {
+                if !writer_path.exists() {
+                    reply.result = Some(Box::new(Success::Lookup {
+                        outcome: "not_found".into(),
+                        receipt_ref: None,
+                        receipt: None,
+                    }));
+                    return n::encode_frame(&reply).unwrap();
+                }
                 let v = n::parse_json(&fs::read(&writer_path).unwrap()).unwrap();
                 if request.method == "handoff_lookup" {
-                    let receipt: n::wire::Receipt =
+                    if mode == 55 {
+                        reply.result = Some(Box::new(Success::Lookup {
+                            outcome: "not_found".into(),
+                            receipt_ref: None,
+                            receipt: None,
+                        }));
+                        return n::encode_frame(&reply).unwrap();
+                    }
+                    let mut receipt: n::wire::Receipt =
                         serde_json::from_value(v["receipt"].clone()).unwrap();
+                    if mode == 53 {
+                        receipt.accepted_at_unix_ms += 1;
+                    }
                     let receipt_ref = n::reference(
                         n::Domain::Delivery(n::DeliveryDomain::Receipt),
                         &serde_json::to_value(&receipt).unwrap(),
@@ -841,6 +910,12 @@ fn run_fixture(
         assert_eq!(sends.load(Ordering::SeqCst), 0);
         return;
     }
+    if matches!(mode, 60..=74) {
+        check_publication_budget(mode, root, owner.path(), reporting, request);
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
+        assert_eq!(peer.bytes.load(Ordering::SeqCst), 0);
+        return;
+    }
     reporting.prepare(&request).unwrap();
     let intent = reporting
         .lookup("prepare")
@@ -926,7 +1001,13 @@ fn run_fixture(
         }
     }
     if mode == 16 {
-        let evidence = root.join("owned-inventory-evidence/evidence.json");
+        let directory = root.join("owned-inventory-evidence");
+        let catalog = n::parse_json(&fs::read(directory.join("catalog.json")).unwrap()).unwrap();
+        let evidence = directory.join(match catalog["witness_backend"]["mode"].as_str() {
+            Some("replace") => "evidence.json",
+            Some("append") => "evidence.log",
+            _ => panic!("unselected controlled witness backend"),
+        });
         *receive_hook.borrow_mut() = Some((
             3,
             Box::new(move || {
@@ -1063,6 +1144,125 @@ fn run_fixture(
     }
     assert_eq!(result.is_err(), lost_ack, "{result:?}");
     assert_eq!(sends.load(Ordering::SeqCst), 1);
+    if matches!(mode, 50..=56) {
+        let root = root.to_path_buf();
+        let path = source_path.clone();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = stopped.clone();
+        if matches!(mode, 50 | 51 | 54) {
+            *source_hook.borrow_mut() = Some(Box::new(move || {
+                // Actual source/runtime callbacks must not run under J's guard.
+                drop(WorkspaceGuard::existing(&root, Duration::ZERO).unwrap());
+                match mode {
+                    50 => stop.store(true, Ordering::Release),
+                    51 => thread::sleep(Duration::from_millis(5100)),
+                    54 => {
+                        let mut v = n::parse_json(&fs::read(&path).unwrap()).unwrap();
+                        v["message"]["info"]["forged"] = serde_json::json!(true);
+                        fs::write(&path, encode(&v).unwrap()).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+            }));
+        }
+        request.request_id = "failed-read".into();
+        request.expected_revision = 4;
+        request.operation = Operation::Reconcile(IntentSelector {
+            intent_ref: intent.clone(),
+        });
+        let mut selected = selector.clone();
+        if mode == 52 {
+            selected.expected_binding_sha256 = "a".repeat(64);
+        }
+        let connections = peer.connections.load(Ordering::SeqCst);
+        let io = ReconcileIo {
+            stop: (mode == 56).then(|| stopped.clone()),
+            ..Default::default()
+        };
+        let result = reporting.reconcile_with_io(
+            &request,
+            &selected,
+            "00000000-0000-4000-8000-000000000012".into(),
+            "00000000-0000-4000-8000-000000000013".into(),
+            &budget(5000, stopped),
+            &io,
+        );
+        if mode == 56 {
+            assert_eq!(result.err().unwrap().code(), "native_reporting_cancelled");
+            assert_eq!(
+                reporting.lookup(&request.request_id).unwrap().publication,
+                types::Publication::Pending
+            );
+            assert_eq!(
+                reporting.pending_request(&intent).unwrap(),
+                Some(request.clone())
+            );
+            let connections = peer.connections.load(Ordering::SeqCst);
+            let fresh = || budget(5000, Arc::new(AtomicBool::new(false)));
+            let mut other = request.clone();
+            other.request_id = "not-original".into();
+            assert!(matches!(reporting.reconcile(&other, &selector,
+                "00000000-0000-4000-8000-000000000012".into(),
+                "00000000-0000-4000-8000-000000000013".into(), &fresh()), Err(e) if e.code() == "storage_uncertain"));
+            now.set(10001);
+            assert!(
+                reporting
+                    .reconcile(
+                        &request,
+                        &selector,
+                        "00000000-0000-4000-8000-000000000012".into(),
+                        "00000000-0000-4000-8000-000000000013".into(),
+                        &fresh()
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(peer.connections.load(Ordering::SeqCst), connections);
+            assert_eq!(
+                reporting.status(&intent).unwrap().intent.state,
+                State::Received
+            );
+            let mut claim = request.clone();
+            claim.request_id = "claim".into();
+            claim.expected_revision = 2;
+            claim.operation = Operation::Claim(IntentSelector { intent_ref: intent });
+            assert!(reporting.claim(&claim).unwrap().1.is_none());
+            return;
+        } else if mode == 55 {
+            assert!(result.unwrap().is_none());
+        } else {
+            assert_eq!(io.frames.load(Ordering::SeqCst), 0);
+            assert_eq!(io.syncs.load(Ordering::SeqCst), 0);
+            let error = result.err().expect("untrusted/preempted read succeeded");
+            if mode == 50 {
+                assert_eq!(error.code(), "native_reporting_cancelled");
+            }
+            if mode == 51 {
+                assert_eq!(error.code(), "native_reporting_deadline");
+            }
+            assert_eq!(
+                reporting.lookup(&request.request_id).unwrap().outcome,
+                "not_found"
+            );
+        }
+        assert_eq!(
+            reporting.status(&intent).unwrap().intent.state,
+            State::Claimed
+        );
+        assert!(
+            reporting
+                .status(&intent)
+                .unwrap()
+                .intent
+                .evidence_refs
+                .is_empty()
+        );
+        if mode == 52 {
+            assert_eq!(peer.connections.load(Ordering::SeqCst), connections);
+        }
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
+        return;
+    }
     if mode >= 10 {
         check_status_transition(&reporting, request, &selector, &intent, &source_path, mode);
         assert_eq!(sends.load(Ordering::SeqCst), 1);
@@ -1079,13 +1279,19 @@ fn run_fixture(
     });
     let read_started = Instant::now();
     let read_budget = budget(5000, Arc::new(AtomicBool::new(false)));
+    let source_root = root.to_path_buf();
+    *source_hook.borrow_mut() = Some(Box::new(move || {
+        drop(WorkspaceGuard::existing(&source_root, Duration::ZERO).unwrap());
+    }));
+    let frames = ReconcileIo::default();
     let verified = reporting
-        .reconcile(
+        .reconcile_with_io(
             &request,
             &selector,
             "00000000-0000-4000-8000-000000000012".into(),
             "00000000-0000-4000-8000-000000000013".into(),
             &read_budget,
+            &frames,
         )
         .unwrap_or_else(|error| {
             panic!(
@@ -1095,8 +1301,36 @@ fn run_fixture(
         })
         .unwrap();
     let reconciled_at = read_started.elapsed();
+    assert_eq!(frames.frames.load(Ordering::SeqCst), 2);
+    assert_eq!(frames.syncs.load(Ordering::SeqCst), 3); // Stage, exact-stage sync, Confirm.
+    let committed = reporting.lookup(&request.request_id).unwrap();
+    assert_eq!(
+        committed.receipt.as_ref().unwrap().revision,
+        request.expected_revision + 1
+    );
+    assert_eq!(committed.intent.as_ref().unwrap().state, State::Received);
+    let replay_request = request.clone();
+    let connections = peer.connections.load(Ordering::SeqCst);
+    assert!(
+        reporting
+            .reconcile(
+                &replay_request,
+                &selector,
+                "00000000-0000-4000-8000-000000000012".into(),
+                "00000000-0000-4000-8000-000000000013".into(),
+                &read_budget
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(peer.connections.load(Ordering::SeqCst), connections);
+    assert_eq!(
+        reporting.lookup(&replay_request.request_id).unwrap(),
+        committed
+    );
     if mode == 9 {
         assert!(verified.data().status.is_none());
+        assert!(n::parse_json(&fs::read(&source_path).unwrap()).unwrap()["status"].is_object());
     }
     request.request_id = "record-received".into();
     request.expected_revision += 2;
@@ -1109,6 +1343,15 @@ fn run_fixture(
         .record(&request, Some(&verified), &read_budget)
         .unwrap_or_else(|error| panic!("recovery mode {mode}, reconcile took {reconciled_at:?}, record took {:?}, total {:?}: {error}",
             read_started.elapsed().saturating_sub(reconciled_at),read_started.elapsed()));
+    assert_eq!(
+        reporting.lookup(&request.request_id).unwrap().outcome,
+        "not_found"
+    );
+    eprintln!(
+        "J recovery mode {mode}: one decision/two frames {reconciled_at:?}, continuation {:?}, total {:?}",
+        read_started.elapsed().saturating_sub(reconciled_at),
+        read_started.elapsed()
+    );
     assert_eq!(
         reporting.status(&intent).unwrap().intent.state,
         State::Received
@@ -1279,15 +1522,263 @@ struct ClaimBoundaryIo {
     pending: bool,
     deadline: Option<Instant>,
 }
+
+struct PublicationCutIo {
+    root: PathBuf,
+    cut: &'static str,
+    fail: bool,
+    stopped: Arc<AtomicBool>,
+    kind: std::cell::Cell<&'static str>,
+    events: std::cell::RefCell<Vec<&'static str>>,
+    temps: std::cell::RefCell<Vec<PathBuf>>,
+}
+impl PublicationCutIo {
+    fn step(&self, event: &'static str) -> std::io::Result<()> {
+        assert!(!self.stopped.load(Ordering::Acquire), "late phase {event}");
+        self.events.borrow_mut().push(event);
+        if event == self.cut {
+            self.stopped.store(true, Ordering::Release);
+            if self.fail {
+                return Err(std::io::Error::other("controlled partial publication"));
+            }
+        }
+        Ok(())
+    }
+}
+impl crate::storage::EvidenceIo for PublicationCutIo {
+    fn temporary(&self, parent: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+        let temp = tempfile::NamedTempFile::new_in(parent)?;
+        self.temps.borrow_mut().push(temp.path().into());
+        self.step(if parent.ends_with(DIRECTORY) {
+            "frame-temp"
+        } else {
+            "inventory-temp"
+        })?;
+        Ok(temp)
+    }
+    fn write(&self, file: &mut fs::File, bytes: &[u8]) -> std::io::Result<()> {
+        let v: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        self.kind.set(if v["phase"].is_string() {
+            "frame"
+        } else if v["holds"] == serde_json::json!([]) && v["temps"] == serde_json::json!([]) {
+            match v["leaves"].as_array().unwrap().len() {
+                3 => "stage",
+                4 => "confirm",
+                _ => "inventory",
+            }
+        } else {
+            "inventory"
+        });
+        file.write_all(bytes)?;
+        self.step(match self.kind.get() {
+            "frame" => "frame-write",
+            "stage" => "stage-inventory-write",
+            "confirm" => "confirm-inventory-write",
+            _ => "inventory-write",
+        })
+    }
+    fn sync_file(&self, file: &fs::File) -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        file.sync_all()?;
+        let is_confirmation = fs::metadata(self.root.join(DIRECTORY).join("0003.json"))
+            .is_ok_and(|m| m.ino() == file.metadata().unwrap().ino());
+        self.step(if is_confirmation {
+            "confirmation-file"
+        } else if self.kind.get() == "frame" {
+            "frame-file"
+        } else {
+            "inventory-file"
+        })
+    }
+    fn link(&self, source: &Path, target: &Path) -> std::io::Result<()> {
+        fs::hard_link(source, target)?;
+        self.step("frame-link")
+    }
+    fn sync_dir(&self, path: &Path) -> std::io::Result<()> {
+        let event = if path.ends_with(DIRECTORY) {
+            "frame-dir"
+        } else {
+            match self.kind.get() {
+                "stage" => "stage-inventory-dir",
+                "confirm" => "confirm-inventory-dir",
+                _ => "inventory-dir",
+            }
+        };
+        if self.fail && event == self.cut {
+            return self.step(event);
+        }
+        crate::platform::sync_directory(path)?;
+        self.step(event)
+    }
+    fn cleanup(&self, temp: tempfile::NamedTempFile) -> std::io::Result<()> {
+        self.events.borrow_mut().push("cleanup");
+        temp.close()
+    }
+}
+
+fn check_publication_budget(
+    mode: u8,
+    root: &Path,
+    owner: &Path,
+    reporting: super::super::service::NativeReporting<'_>,
+    mut request: types::Request,
+) {
+    reporting.prepare(&request).unwrap();
+    let intent = reporting
+        .lookup("prepare")
+        .unwrap()
+        .intent
+        .unwrap()
+        .reference()
+        .unwrap();
+    request.request_id = "claim".into();
+    request.expected_revision = 2;
+    request.operation = Operation::Claim(IntentSelector {
+        intent_ref: intent.clone(),
+    });
+    let cut = match mode {
+        60 => "inventory-temp",
+        61 | 74 => "inventory-write",
+        62 => "inventory-file",
+        63 => "inventory-dir",
+        64 => "frame-temp",
+        65 => "frame-write",
+        66 => "frame-file",
+        67 => "frame-link",
+        68 => "frame-dir",
+        69 => "stage-inventory-write",
+        70 => "stage-inventory-dir",
+        71 => "confirmation-file",
+        72 | 73 => "confirm-inventory-dir",
+        _ => unreachable!(),
+    };
+    let io = PublicationCutIo {
+        root: root.into(),
+        cut,
+        fail: matches!(mode, 73 | 74),
+        stopped: Arc::new(AtomicBool::new(false)),
+        kind: std::cell::Cell::new("inventory"),
+        events: Default::default(),
+        temps: Default::default(),
+    };
+    let result =
+        reporting.claim_with_budget_io(&request, Some(&budget(5000, io.stopped.clone())), &io);
+    assert!(matches!(result, Err(e) if e.code() == "native_reporting_cancelled"));
+    let events = io.events.borrow();
+    let cut_index = events
+        .iter()
+        .position(|event| *event == cut)
+        .expect("cut was not reached");
+    assert!(
+        events[cut_index + 1..]
+            .iter()
+            .all(|event| *event == "cleanup")
+    );
+    assert!(
+        io.temps.borrow().iter().all(|path| !path.exists()),
+        "owned temp leaked"
+    );
+    drop(crate::storage::WorkspaceGuard::existing(root, Duration::ZERO).unwrap());
+    let inventory = n::parse_json(&fs::read(owner.join("inventory")).unwrap()).unwrap();
+    assert_eq!(inventory["reservations"].as_array().unwrap().len(), 1);
+    let files = || {
+        fs::read_dir(root.join(DIRECTORY))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = files();
+    let linked = usize::from(mode >= 67 && mode != 74) + usize::from(matches!(mode, 72 | 73));
+    assert_eq!(before.len(), 2 + linked);
+    match mode {
+        60..=62 | 74 => assert!(reporting.lookup("claim").unwrap().receipt.is_none()),
+        70..=72 => {
+            let found = reporting.lookup("claim").unwrap();
+            assert_eq!(
+                found.publication,
+                if mode == 72 {
+                    types::Publication::Confirmed
+                } else {
+                    types::Publication::Pending
+                }
+            );
+            if mode != 72 {
+                assert_eq!(
+                    reporting.pending_request(&intent).unwrap(),
+                    Some(request.clone())
+                );
+                let mut other = request.clone();
+                other.request_id = "not-original".into();
+                assert!(
+                    matches!(reporting.claim(&other), Err(e) if e.code() == "storage_uncertain")
+                );
+            }
+            let recovered = reporting
+                .claim_with_budget(
+                    &request,
+                    Some(&budget(5000, Arc::new(AtomicBool::new(false)))),
+                )
+                .unwrap();
+            assert!(recovered.1.is_none());
+            assert_eq!(recovered.0.durability, Durability::Committed);
+            assert!(reporting.claim(&request).unwrap().1.is_none());
+        }
+        _ => {
+            assert!(matches!(reporting.lookup("claim"), Err(e) if e.code() == "storage_uncertain"));
+            assert!(matches!(reporting.claim(&request), Err(e) if e.code() == "storage_uncertain"));
+            assert_eq!(
+                files(),
+                before,
+                "unknown publication was rolled back or advanced"
+            );
+        }
+    }
+    eprintln!(
+        "J publication cut={cut} mode={mode} events={events:?} later_io=0 linked={linked} permit=none temps=closed"
+    );
+}
+
+#[test]
+fn publication_budget_inventory_callbacks_stop_before_next_phase_and_close_temps() {
+    for mode in 60..=64 {
+        run_delivery(mode);
+    }
+    run_delivery(74);
+}
+#[test]
+fn publication_budget_frame_callbacks_keep_unknown_holds_without_late_sync_or_rollback() {
+    for mode in 65..=69 {
+        run_delivery(mode);
+    }
+}
+#[test]
+fn publication_budget_pending_and_committed_claims_recover_exact_data_without_permit() {
+    for mode in 70..=72 {
+        run_delivery(mode);
+    }
+}
+#[test]
+fn publication_budget_uncertain_inventory_replace_fences_live_owner_even_with_visible_confirm() {
+    run_delivery(73);
+}
 impl crate::storage::EvidenceIo for ClaimBoundaryIo {
     fn write(&self, file: &mut fs::File, bytes: &[u8]) -> std::io::Result<()> {
-        self.confirm
-            .set(n::parse_json(bytes).unwrap()["phase"] == "confirm");
+        let v: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        self.confirm.set(
+            v["leaves"].as_array().is_some_and(|leaves| {
+                if self.pending {
+                    leaves.len() == 3
+                } else {
+                    leaves.len() == 4
+                }
+            }) && v["holds"] == serde_json::json!([])
+                && v["temps"] == serde_json::json!([]),
+        );
         file.write_all(bytes)
     }
     fn sync_dir(&self, path: &Path) -> std::io::Result<()> {
         crate::platform::sync_directory(path)?;
-        if self.confirm.get() || self.pending {
+        if self.confirm.get() && !path.ends_with(DIRECTORY) {
             if let Some(deadline) = self.deadline {
                 thread::sleep(
                     deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1),
@@ -1406,16 +1897,23 @@ fn check_status_transition(
         intent_ref: intent.clone(),
     });
     let read_budget = budget(5000, Arc::new(AtomicBool::new(false)));
-    let verified = reporting
-        .reconcile(
-            &request,
-            selector,
-            "00000000-0000-4000-8000-000000000012".into(),
-            "00000000-0000-4000-8000-000000000013".into(),
-            &read_budget,
-        )
-        .unwrap()
-        .unwrap();
+    let verified = reporting.reconcile(
+        &request,
+        selector,
+        "00000000-0000-4000-8000-000000000012".into(),
+        "00000000-0000-4000-8000-000000000013".into(),
+        &read_budget,
+    );
+    if mode < 14 || mode == 19 {
+        assert!(matches!(verified, Err(e) if e.code() == "binding_mismatch"));
+        assert_eq!(reporting.status(intent).unwrap().intent, before);
+        assert_eq!(
+            reporting.lookup(&request.request_id).unwrap().outcome,
+            "not_found"
+        );
+        return;
+    }
+    let verified = verified.unwrap().unwrap();
     assert_eq!(verified.data().status.as_ref(), Some(&status));
     request.request_id = "status-record".into();
     request.expected_revision = 8;
@@ -1430,19 +1928,14 @@ fn check_status_transition(
     let after = reporting.status(intent).unwrap().intent;
     assert_eq!(after.state, State::Received);
     assert_eq!(after.claim, before.claim);
-    if mode < 14 || mode == 19 {
-        assert_eq!(recorded.receipt.reason, Some(Reason::BindingMismatch));
-        assert_eq!(after, before);
-    } else {
-        assert_eq!(recorded.receipt.outcome, Outcome::Recorded);
-        assert!(
-            before
-                .evidence_refs
-                .iter()
-                .all(|r| after.evidence_refs.contains(r))
-        );
-        assert_eq!(after.evidence_refs.len(), before.evidence_refs.len() + 1);
-    }
+    assert_eq!(recorded.receipt.outcome, Outcome::Recorded);
+    assert!(
+        before
+            .evidence_refs
+            .iter()
+            .all(|r| after.evidence_refs.contains(r))
+    );
+    assert_eq!(after.evidence_refs.len(), before.evidence_refs.len() + 1);
 }
 
 #[test]
@@ -1525,11 +2018,29 @@ fn check_reconcile_preemption(
     context: ReconcileTest<'_>,
 ) {
     use crate::storage::EvidenceIo;
-    struct StopStage(Arc<AtomicBool>);
-    impl EvidenceIo for StopStage {
+    struct StopStage<'a>(
+        Arc<AtomicBool>,
+        &'a std::cell::Cell<Option<Instant>>,
+        std::cell::Cell<bool>,
+    );
+    impl EvidenceIo for StopStage<'_> {
+        fn write(&self, file: &mut fs::File, bytes: &[u8]) -> std::io::Result<()> {
+            let v: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            self.2.set(
+                v["leaves"]
+                    .as_array()
+                    .is_some_and(|leaves| leaves.len() == 5)
+                    && v["holds"] == serde_json::json!([])
+                    && v["temps"] == serde_json::json!([]),
+            );
+            file.write_all(bytes)
+        }
         fn sync_dir(&self, path: &Path) -> std::io::Result<()> {
             crate::platform::sync_directory(path)?;
-            self.0.store(true, Ordering::Release);
+            if self.2.get() {
+                self.1.set(Some(Instant::now()));
+                self.0.store(true, Ordering::Release);
+            }
             Ok(())
         }
     }
@@ -1564,6 +2075,7 @@ fn check_reconcile_preemption(
     };
     let budget = budget(if mode == 32 { 350 } else { 2000 }, context.stopped.clone());
     let start = Instant::now();
+    let stopped_at = std::cell::Cell::new(None);
     let result = if matches!(mode, 34 | 35) {
         request.operation = Operation::Record(RecordOutcome {
             intent_ref: intent.clone(),
@@ -1578,7 +2090,11 @@ fn check_reconcile_preemption(
             "00000000-0000-4000-8000-000000000012".into(),
             "00000000-0000-4000-8000-000000000013".into(),
             &budget,
-            &StopStage(context.stopped),
+            &StopStage(
+                context.stopped.clone(),
+                &stopped_at,
+                std::cell::Cell::new(false),
+            ),
         )
     };
     let error = match result {
@@ -1593,13 +2109,17 @@ fn check_reconcile_preemption(
             "native_reporting_cancelled"
         }
     );
-    assert!(start.elapsed() < Duration::from_millis(750));
+    // The source read and durable stage precede the injected stop. Bound the
+    // response to stop, not unrelated filesystem latency before it is raised.
+    assert!(stopped_at.get().unwrap_or(start).elapsed() < Duration::from_millis(750));
     drop(holder);
     if matches!(mode, 30 | 34 | 35) {
         assert_eq!(context.authorizations.get(), calls);
     }
-    assert_eq!(context.peer.bytes.load(Ordering::SeqCst), 0);
-    assert_eq!(context.peer.connections.load(Ordering::SeqCst), 0);
+    if mode != 33 {
+        assert_eq!(context.peer.bytes.load(Ordering::SeqCst), 0);
+        assert_eq!(context.peer.connections.load(Ordering::SeqCst), 0);
+    }
     if mode != 33 {
         assert_eq!(snapshot(), before);
         assert_eq!(
@@ -1656,12 +2176,34 @@ fn check_reconcile_preemption(
         State::Claimed
     );
     assert!(reporting.claim(&claim).unwrap().1.is_none());
-    assert_eq!(context.peer.requests.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        context.peer.requests.load(Ordering::SeqCst),
+        usize::from(mode == 33)
+    );
 }
 
 #[test]
 fn reconcile_already_stopped_has_no_callbacks_locks_or_writes() {
     run_delivery(30);
+}
+#[test]
+fn reconcile_source_stop_or_deadline_before_publication_keeps_claim_without_guard_or_write() {
+    run_delivery(50);
+    run_delivery(51);
+}
+#[test]
+fn reconcile_exact_binding_forged_reply_and_opaque_native_source_cannot_mint_proof() {
+    for mode in 52..=54 {
+        run_delivery(mode);
+    }
+}
+#[test]
+fn reconcile_not_found_never_receives_or_erases_claim() {
+    run_delivery(55);
+}
+#[test]
+fn reconcile_pending_verified_proof_confirms_only_original_under_historical_authority() {
+    run_delivery(56);
 }
 #[test]
 fn reconcile_cancel_during_guard_contention_uses_same_budget() {

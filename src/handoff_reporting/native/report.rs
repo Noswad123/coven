@@ -14,7 +14,7 @@ pub fn derive_report(
         .map_err(|_| crate::Error("native_reporting_progress_unavailable"))?;
     from_basis(progress.basis()?)
 }
-pub(super) fn derive_snapshot(
+pub(crate) fn derive_snapshot(
     root: &Path,
     query: &[u8],
     caller: &k::TrustedCoordinationCaller,

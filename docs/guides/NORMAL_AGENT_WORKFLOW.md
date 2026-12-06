@@ -497,7 +497,8 @@ no new Kit/Djinn source, API or binary-version changes.
 
 ### Receiver freshness and retention
 
-Normal native observations identify the provider as `djinn`, not `opencode`.
+In this Djinn reporting path, native observations identify the provider as
+`djinn`, not `opencode`.
 This does not add Djinn to the legacy five-provider v1 allowlist. Root eligibility
 is declared `producer_checked`; the caller and native origin remain unverified,
 not authenticated by Coven.

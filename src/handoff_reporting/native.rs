@@ -20,6 +20,8 @@ mod transport;
 pub mod types;
 
 pub use report::derive_report;
+#[cfg(test)]
+pub(crate) use report::derive_snapshot;
 pub use types::*;
 
 #[cfg(unix)]

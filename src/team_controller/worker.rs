@@ -134,7 +134,7 @@ impl WorkerInput {
     }
     #[cfg(test)]
     pub(super) fn controlled_admit_running(
-        mut self,
+        self,
         root: &Path,
         state: File,
         outcome: &[u8],
@@ -147,6 +147,29 @@ impl WorkerInput {
             "controlled_producer_scenario",
         )?;
         crate::coordination::wire::pair(&value["admit_request"], &value["admit_receipt"])?;
+        let request = self.request.clone();
+        self.controlled_publish(root, state, &n::parse_json(&request)?, outcome)
+    }
+    #[cfg(test)]
+    pub(super) fn controlled_publish(
+        mut self,
+        root: &Path,
+        state: File,
+        request: &serde_json::Value,
+        outcome: &[u8],
+    ) -> Result<Self> {
+        let value = n::parse_json(outcome)?;
+        let operation = request["operation"]
+            .as_str()
+            .ok_or(crate::Error("controlled_producer_scenario"))?;
+        require(
+            matches!(operation, "reserve" | "admit" | "cancel")
+                && outcome.len() <= MIB
+                && encode(request)? == self.request
+                && value[format!("{operation}_request")] == *request,
+            "controlled_producer_scenario",
+        )?;
+        crate::coordination::wire::pair(request, &value[format!("{operation}_receipt")])?;
         let mut file = tempfile::NamedTempFile::new_in(root)?;
         file.write_all(&(self.request.len() as u32).to_be_bytes())?;
         file.write_all(&self.request)?;
@@ -217,6 +240,7 @@ struct ControlledAck {
     ready: bool,
 }
 pub(super) struct OwnedWorker {
+    _authorization: super::effect::AuthorizedInvocation,
     child: Child,
     stdout: ChildStdout,
     input: WorkerInput,
@@ -247,6 +271,13 @@ impl OwnedWorker {
             .env("LANG", "C")
             .env("LC_ALL", "C")
             .args(["--request", "/proc/self/fd/197"])
+            .current_dir(
+                input
+                    ._file
+                    .path()
+                    .parent()
+                    .ok_or(crate::Error("team_worker_request"))?,
+            )
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -329,6 +360,7 @@ impl OwnedWorker {
             return Err(crate::Error("team_worker_pipe"));
         }
         Ok(Self {
+            _authorization,
             child,
             stdout,
             input,
@@ -438,6 +470,9 @@ pub(super) struct WorkerId {
     nonce: String,
 }
 impl WorkerPool {
+    pub(super) fn is_empty(&self) -> bool {
+        self.children.iter().all(Option::is_none)
+    }
     pub(super) fn new() -> Self {
         Self {
             children: [None, None],

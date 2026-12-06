@@ -1,12 +1,12 @@
 //! Actual owned Child and private IPC. No detached process, PID adoption, public
 //! bootstrap command, or recovered start permit. Native orchestration is separate.
+use super::publication::OwnershipLogIo;
 use super::{
     budget::{ControlUnit, SharedStop},
     journal::{Journal, StartPermit},
     types::*,
     *,
 };
-use crate::storage::EvidenceIo;
 use serde::Deserialize;
 #[cfg(test)]
 use std::os::{fd::FromRawFd, unix::process::CommandExt};
@@ -18,22 +18,176 @@ use std::{
         unix::{fs::MetadataExt, net::UnixStream},
     },
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 const CHILD_FD: i32 = 198;
 
+pub(super) struct OperatorAction {
+    pub checkpoint: [u8; 32],
+    pub lineage: [u8; 32],
+}
+fn private_control(ipc: &UnixStream) -> Result<()> {
+    // SAFETY: the live owned descriptor is not transferred by fcntl.
+    let flags = unsafe { libc::fcntl(ipc.as_raw_fd(), libc::F_GETFD) };
+    require(
+        flags >= 0
+            && unsafe { libc::fcntl(ipc.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) }
+                >= 0,
+        "team_controller_ipc",
+    )
+}
+
+/// Owned private IPC monitor. It closes the execution gate before any cleanup
+/// publication and is polled/joined in the concurrent owned-join allowance.
+pub(super) struct StopMonitor {
+    done: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    action: Arc<Mutex<Option<OperatorAction>>>,
+    advisory: UnixStream,
+}
+impl StopMonitor {
+    pub(super) fn take_action(&self) -> Result<Option<OperatorAction>> {
+        self.action
+            .lock()
+            .map(|mut action| action.take())
+            .map_err(|_| crate::Error("team_controller_ipc"))
+    }
+    pub(super) fn needs_operator(
+        &mut self,
+        checkpoint: &ExactRef,
+        unit: &ControlUnit,
+    ) -> Result<()> {
+        send(
+            &mut self.advisory,
+            format!("needs-operator:{}\n", checkpoint.sha256).as_bytes(),
+            unit,
+        )
+    }
+    pub(super) fn request_stop(&self) {
+        self.done.store(true, Ordering::Release);
+    }
+    pub(super) fn poll_joined(&mut self) -> bool {
+        if self
+            .thread
+            .as_ref()
+            .is_some_and(|thread| thread.is_finished())
+        {
+            let _ = self.thread.take().unwrap().join();
+        }
+        self.thread.is_none()
+    }
+    pub(super) fn start(
+        mut ipc: UnixStream,
+        gate: ExecutionGate,
+        deadline: Instant,
+    ) -> Result<Self> {
+        private_control(&ipc)?;
+        ipc.set_nonblocking(true)?;
+        let advisory = ipc.try_clone()?;
+        private_control(&advisory)?;
+        let done = Arc::new(AtomicBool::new(false));
+        let stop = done.clone();
+        let action = Arc::new(Mutex::new(None));
+        let commands = action.clone();
+        let thread = std::thread::Builder::new()
+            .name("team-stop".into())
+            .spawn(move || {
+                let mut frame = [0; 73];
+                let mut used = 0;
+                let mut partial_since = None;
+                let mut spent = false;
+                while !stop.load(Ordering::Acquire) {
+                    if Instant::now() >= deadline
+                        || partial_since
+                            .is_some_and(|at: Instant| at.elapsed() >= Duration::from_millis(200))
+                    {
+                        gate.close();
+                        break;
+                    }
+                    match ipc.read(&mut frame[used..]) {
+                        Ok(0) => {
+                            gate.close();
+                            break;
+                        }
+                        Ok(count) => {
+                            partial_since.get_or_insert_with(Instant::now);
+                            used += count;
+                            if frame[0] != b'L' || spent {
+                                gate.close();
+                                break;
+                            }
+                            if used == frame.len() {
+                                if u64::from_be_bytes(frame[1..9].try_into().unwrap()) != 1 {
+                                    gate.close();
+                                    break;
+                                }
+                                let Ok(mut latch) = commands.lock() else {
+                                    gate.close();
+                                    break;
+                                };
+                                *latch = Some(OperatorAction {
+                                    checkpoint: frame[9..41].try_into().unwrap(),
+                                    lineage: frame[41..73].try_into().unwrap(),
+                                });
+                                spent = true;
+                                used = 0;
+                                partial_since = None;
+                            }
+                        }
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                || e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => {
+                            gate.close();
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })?;
+        Ok(Self {
+            done,
+            thread: Some(thread),
+            action,
+            advisory,
+        })
+    }
+}
+impl Drop for StopMonitor {
+    fn drop(&mut self) {
+        self.request_stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct ExecutionGate {
     open: Arc<Mutex<bool>>,
     stop: SharedStop,
+    dispatch: Arc<Mutex<usize>>,
+}
+pub(super) struct DispatchLease(Arc<Mutex<usize>>);
+impl Drop for DispatchLease {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+    }
 }
 impl ExecutionGate {
+    pub(super) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.open, &other.open)
+    }
     pub(super) fn new() -> Self {
         Self {
             open: Arc::new(Mutex::new(true)),
             stop: SharedStop::new(),
+            dispatch: Arc::new(Mutex::new(0)),
         }
     }
     pub(super) fn close(&self) {
@@ -51,6 +205,24 @@ impl ExecutionGate {
     }
     pub(super) fn stop_flag(&self) -> &SharedStop {
         &self.stop
+    }
+    pub(super) fn operation(&self) -> Result<DispatchLease> {
+        let mut count = self
+            .dispatch
+            .try_lock()
+            .map_err(|_| crate::Error("team_controller_selection_busy"))?;
+        drop(self.lock_open()?);
+        *count += 1;
+        Ok(DispatchLease(self.dispatch.clone()))
+    }
+    pub(super) fn quiesce(&self) -> Result<std::sync::MutexGuard<'_, usize>> {
+        let count = self
+            .dispatch
+            .try_lock()
+            .map_err(|_| crate::Error("team_controller_selection_busy"))?;
+        require(*count == 0, "team_controller_selection_busy")?;
+        drop(self.lock_open()?);
+        Ok(count)
     }
     fn release(
         &self,
@@ -78,12 +250,25 @@ impl ExecutionGate {
 }
 pub(super) enum Clock {
     System,
+    Elapsed {
+        wall: u64,
+        start: Instant,
+    },
     #[cfg(test)]
     Controlled(Arc<std::sync::atomic::AtomicU64>),
 }
 impl Clock {
     pub(super) fn now(&self) -> Result<u64> {
         let now = match self {
+            Self::Elapsed { wall, start } => wall
+                .checked_add(
+                    start
+                        .elapsed()
+                        .as_millis()
+                        .try_into()
+                        .map_err(|_| crate::Error("team_controller_overflow"))?,
+                )
+                .ok_or(crate::Error("team_controller_overflow"))?,
             Self::System => std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_err(|_| crate::Error("team_controller_clock_regression"))?
@@ -109,6 +294,10 @@ pub(super) struct TrustedRunSelection {
     clock: Clock,
     #[cfg(test)]
     fixture_inventory: std::path::PathBuf,
+    #[cfg(test)]
+    fixture_lineage: Option<std::path::PathBuf>,
+    #[cfg(test)]
+    fixture_native: bool,
 }
 impl TrustedRunSelection {
     #[cfg(test)]
@@ -118,7 +307,10 @@ impl TrustedRunSelection {
         inventory: std::path::PathBuf,
         clock: Arc<std::sync::atomic::AtomicU64>,
     ) -> Result<Self> {
+        let _ = crate::coordination::native::controlled_witness_backend()?;
+        let selected_at = Instant::now();
         plan.validate()?;
+        super::budget::enroll_limits(&plan.limits)?;
         let executable = File::open("/proc/self/exe")?;
         let m = executable.metadata()?;
         require(
@@ -157,6 +349,12 @@ impl TrustedRunSelection {
                 sha256,
             }
         };
+        eprintln!(
+            "T_SELECT test={} executable_bytes={} elapsed_us={}",
+            std::thread::current().name().unwrap_or("unnamed"),
+            m.len(),
+            selected_at.elapsed().as_micros()
+        );
         Ok(Self {
             journal,
             plan,
@@ -165,7 +363,19 @@ impl TrustedRunSelection {
             executable_ref,
             clock: Clock::Controlled(clock),
             fixture_inventory: inventory,
+            fixture_lineage: None,
+            fixture_native: false,
         })
+    }
+    #[cfg(test)]
+    pub(super) fn with_lineage_source(mut self, source: std::path::PathBuf) -> Self {
+        self.fixture_lineage = Some(source);
+        self
+    }
+    #[cfg(test)]
+    pub(super) fn with_native_program(mut self) -> Self {
+        self.fixture_native = true;
+        self
     }
     fn command(&self, _child_ipc: &UnixStream) -> Result<Command> {
         let m = self.executable.metadata()?;
@@ -186,15 +396,32 @@ impl TrustedRunSelection {
             .stderr(Stdio::null());
         #[cfg(test)]
         {
+            super::publication::experiment()?.forward(&mut cmd);
+            cmd.env(
+                "COVEN_K_WITNESS_BACKEND",
+                crate::coordination::native::controlled_witness_backend()?,
+            );
             cmd.args([
                 "--exact",
-                "team_controller::tests::controlled_child_entry",
+                if self.fixture_native {
+                    "coordination::native::tests::durable::imports::services::controller_run::owned_native_child_entry"
+                } else if self.fixture_lineage.is_some() {
+                    "team_controller::tests::rework::controlled_link_child_entry"
+                } else {
+                    "team_controller::tests::controlled_child_entry"
+                },
                 "--nocapture",
                 "--quiet",
             ])
             .env("COVEN_T_CONTROLLED_CHILD", "1")
             .env("COVEN_T_CONTROLLED_ROOT", self.journal.root())
             .env("COVEN_T_CONTROLLED_INVENTORY", &self.fixture_inventory);
+            if let Some(source) = &self.fixture_lineage {
+                cmd.env("COVEN_T_LINEAGE_SOURCE", source);
+            }
+            if self.fixture_native {
+                cmd.stderr(Stdio::inherit());
+            }
         }
         #[cfg(not(test))]
         {
@@ -241,6 +468,8 @@ pub(super) struct OwnedHost {
     pub released: bool,
     binding: HostBinding,
     owner_ref: Option<ExactRef>,
+    deadline_monotonic_ms: u64,
+    last_wall: u64,
 }
 /// Live-only external Host binding. Its opaque Ref resolves only through this
 /// owned scope, never through a serialized Owner or an executable/PID lookup.
@@ -251,6 +480,40 @@ struct HostBinding {
     ipc_fd: i32,
 }
 impl OwnedHost {
+    #[cfg(test)]
+    pub(super) fn lose_controlled_child(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+    }
+    /// Borrowed only from the actual released Child, never from a Handle lookup
+    /// or a reconstructed StartPermit. The child retains the original batch lock.
+    #[cfg(test)]
+    pub(super) fn selection_check(
+        &mut self,
+        checkpoint: &Checkpoint,
+        limits: &Limits,
+        now: u64,
+        unit: &ControlUnit,
+    ) -> Result<()> {
+        unit.check()?;
+        require(
+            self.live_for(&self.handle.clone(), &checkpoint.owner_ref)
+                && checkpoint.handle_ref == Some(reference(Domain::Handle, &self.handle)?)
+                && !checkpoint.stop_requested
+                && now >= self.last_wall
+                && now >= checkpoint.started_at_unix_ms
+                && checkpoint.deadline_unix_ms.saturating_sub(now)
+                    >= super::budget::admit_floor(limits)?.as_millis() as u64
+                && self.deadline_monotonic_ms.saturating_sub(monotonic_ms()?)
+                    >= super::budget::admit_floor(limits)?.as_millis() as u64,
+            "team_controller_owner_unavailable",
+        )?;
+        self.last_wall = now;
+        drop(self.gate.lock_open()?);
+        Ok(())
+    }
     pub(super) fn live_for(&mut self, handle: &Handle, owner_ref: &Option<ExactRef>) -> bool {
         self.handle == *handle
             && self.owner_ref == *owner_ref
@@ -301,7 +564,7 @@ impl OwnedHost {
         journal: &Journal,
         request: Request,
         unit: &ControlUnit,
-        io: &impl EvidenceIo,
+        io: &impl OwnershipLogIo,
     ) -> (Result<MutationResult>, Result<()>) {
         self.close();
         // Publication failure (including an unrelated pending stage) cannot skip
@@ -313,7 +576,7 @@ impl OwnedHost {
                 "team_controller_schema",
             )?;
             let guard = unit.guard(journal.root())?;
-            let h = journal.load(&guard)?;
+            let h = journal.load_with_unit(&guard, unit)?;
             let mut checkpoint = h
                 .latest
                 .ok_or(crate::Error("team_controller_authority_unknown"))?;
@@ -323,9 +586,11 @@ impl OwnedHost {
                 .checked_add(1)
                 .filter(|v| *v <= SAFE)
                 .ok_or(crate::Error("team_controller_overflow"))?;
-            checkpoint.phase = Phase::Stopping;
-            checkpoint.stop_requested = true;
-            checkpoint.next_gate = "owned-cleanup".into();
+            if checkpoint.phase != Phase::Completed {
+                checkpoint.phase = Phase::Stopping;
+                checkpoint.stop_requested = true;
+                checkpoint.next_gate = "owned-cleanup".into();
+            }
             journal.apply(
                 Record {
                     request: request.into(),
@@ -339,7 +604,20 @@ impl OwnedHost {
                 io,
             )
         })();
-        let cleanup = self.cleanup(Instant::now() + Duration::from_secs(2));
+        // The original released child owns the finite native prefix/wait/suffix.
+        // The two-second resource reap allowance is NOT that native allowance.
+        // No stored Handle, foreign scope or expired execution window renews it.
+        let remaining = monotonic_ms().map(|now| {
+            Duration::from_millis(self.deadline_monotonic_ms.saturating_sub(now))
+                .min(super::budget::cleanup_bound())
+        });
+        let cleanup = remaining.and_then(|remaining| {
+            let native_end = Instant::now() + remaining;
+            while self.released && Instant::now() < native_end && self.is_active()? {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.cleanup(Instant::now() + Duration::from_secs(2))
+        });
         (publication, cleanup)
     }
 }
@@ -358,22 +636,25 @@ impl Drop for OwnedHost {
 pub(super) fn start(
     selection: &TrustedRunSelection,
     request: Request,
-    io: &impl EvidenceIo,
+    io: &impl OwnershipLogIo,
 ) -> Result<(MutationResult, Option<OwnedHost>)> {
     start_with(selection, request, io, |_| Ok(()))
 }
 fn start_with(
     selection: &TrustedRunSelection,
     request: Request,
-    io: &impl EvidenceIo,
+    io: &impl OwnershipLogIo,
     before_owner: impl FnOnce(&ExecutionGate) -> Result<()>,
 ) -> Result<(MutationResult, Option<OwnedHost>)> {
+    #[cfg(test)]
+    super::publication::experiment()?;
     #[cfg(test)]
     let tracing_start = Instant::now();
     #[cfg(test)]
     let trace = |stage: &str| {
         eprintln!(
-            "T_START stage={stage} elapsed_us={}",
+            "T_START test={} stage={stage} elapsed_us={}",
+            std::thread::current().name().unwrap_or("unnamed"),
             tracing_start.elapsed().as_micros()
         );
     };
@@ -398,6 +679,7 @@ fn start_with(
         request.operation == Operation::Run && request.at_unix_ms == selection.clock.now()?,
         "team_controller_clock_regression",
     )?;
+    super::budget::enroll_limits(&selection.plan.limits)?;
     let deadline_monotonic_ms = monotonic_ms()?
         .checked_add(selection.plan.limits.batch_ms)
         .filter(|v| *v <= SAFE)
@@ -451,6 +733,8 @@ fn start_with(
         released: false,
         binding: scope_binding,
         owner_ref: None,
+        deadline_monotonic_ms,
+        last_wall: owner_record.request.at_unix_ms,
     };
     let release = (|| {
         send(&mut ipc, &bytes, &unit)?;
@@ -505,6 +789,7 @@ fn start_with(
         return Err(error);
     }
     owned.ipc = Some(ipc);
+    selection.journal.bind_gate(gate.clone());
     #[cfg(test)]
     trace("released");
     bytes.fill(0);
@@ -746,12 +1031,64 @@ fn receive(ipc: &mut UnixStream, limit: usize, unit: &ControlUnit) -> Result<Vec
     }
 }
 
-/// Runs only after a trusted in-child fixture builder selects the real journal.
-/// The foundation deliberately performs no native effect or automatic decision.
-pub(super) fn run_owned(journal: Journal, plan: Plan, mut ipc: UnixStream) -> Result<()> {
+/// Created only by the original authenticated child after Owner/latch checks.
+/// Its batch lock is transferred, never reacquired from stored handle data.
+pub(super) struct OwnedHostContext {
+    lock: File,
+    handle: Handle,
+    checkpoint: Checkpoint,
+    deadline: Instant,
+    gate: ExecutionGate,
+}
+impl OwnedHostContext {
+    pub(super) fn into_parts(self) -> (File, Handle, Checkpoint, Instant, ExecutionGate) {
+        (
+            self.lock,
+            self.handle,
+            self.checkpoint,
+            self.deadline,
+            self.gate,
+        )
+    }
+}
+
+pub(super) fn run_owned(journal: Journal, plan: Plan, ipc: UnixStream) -> Result<()> {
+    run_owned_with(journal, plan, ipc, |_, _, context, mut ipc| {
+        let (_lock, _, _, deadline, gate) = context.into_parts();
+        let mut byte = [0];
+        loop {
+            if Instant::now() >= deadline {
+                gate.close();
+                return Err(crate::Error("team_controller_deadline"));
+            }
+            match ipc.read(&mut byte) {
+                Ok(_) => {
+                    gate.close();
+                    return Ok(());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    gate.close();
+                    return Err(e.into());
+                }
+            }
+        }
+    })
+}
+
+pub(super) fn run_owned_with(
+    journal: Journal,
+    plan: Plan,
+    mut ipc: UnixStream,
+    program: impl FnOnce(&Journal, &Plan, OwnedHostContext, UnixStream) -> Result<()>,
+) -> Result<()> {
+    private_control(&ipc)?;
     ipc.set_nonblocking(true)?;
     let unit = ControlUnit::new(Instant::now() + Duration::from_secs(3), SharedStop::new())?;
-    let _lock = journal.batch_lock()?;
+    let lock = journal.batch_lock()?;
     let bytes = receive(&mut ipc, 4096, &unit)?;
     let binding: StartBinding = serde_json::from_value(n::parse_json(&bytes)?)?;
     require(
@@ -764,8 +1101,9 @@ pub(super) fn run_owned(journal: Journal, plan: Plan, mut ipc: UnixStream) -> Re
             && binding.deadline_monotonic_ms <= now.saturating_add(plan.limits.batch_ms).min(SAFE),
         "team_controller_deadline",
     )?;
+    let deadline = Instant::now() + Duration::from_millis(binding.deadline_monotonic_ms - now);
     let guard = unit.guard(journal.root())?;
-    let h = journal.load(&guard)?;
+    let h = journal.load_with_unit(&guard, &unit)?;
     let e = h
         .entries
         .get(&binding.request_id)
@@ -779,6 +1117,10 @@ pub(super) fn run_owned(journal: Journal, plan: Plan, mut ipc: UnixStream) -> Re
             }),
         "team_controller_binding",
     )?;
+    let handle = record
+        .handle
+        .clone()
+        .ok_or(crate::Error("team_controller_binding"))?;
     drop(guard);
     send(
         &mut ipc,
@@ -798,11 +1140,14 @@ pub(super) fn run_owned(journal: Journal, plan: Plan, mut ipc: UnixStream) -> Re
     require(latch[0] == b'R', "team_controller_stopped")?;
     // Independently verify Owner confirmation inside the inert child too.
     let guard = unit.guard(journal.root())?;
-    let h = journal.load(&guard)?;
+    let h = journal.load_with_unit(&guard, &unit)?;
+    let checkpoint = h
+        .latest
+        .ok_or(crate::Error("team_controller_owner_unavailable"))?;
     require(
-        h.latest.as_ref().is_some_and(|c| {
-            c.handle_ref.as_ref() == Some(&binding.handle_ref) && c.owner_ref.is_some()
-        }),
+        checkpoint.handle_ref.as_ref() == Some(&binding.handle_ref)
+            && checkpoint.owner_ref.is_some()
+            && !checkpoint.stop_requested,
         "team_controller_owner_unavailable",
     )?;
     drop(guard);
@@ -812,21 +1157,20 @@ pub(super) fn run_owned(journal: Journal, plan: Plan, mut ipc: UnixStream) -> Re
         b"released after confirmed Owner",
     )?;
     send(&mut ipc, b"active\n", &unit)?;
-    loop {
-        require(
-            monotonic_ms()? < binding.deadline_monotonic_ms,
-            "team_controller_deadline",
-        )?;
-        match ipc.read(&mut latch) {
-            Ok(0) => return Ok(()),
-            Ok(_) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(10))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
+    let gate = ExecutionGate::new();
+    journal.bind_gate(gate.clone());
+    program(
+        &journal,
+        &plan,
+        OwnedHostContext {
+            lock,
+            handle,
+            checkpoint,
+            deadline,
+            gate,
+        },
+        ipc,
+    )
 }
 
 fn monotonic_ms() -> Result<u64> {
@@ -853,14 +1197,16 @@ fn monotonic_ms() -> Result<u64> {
 pub(super) fn controlled_entry_ipc() -> UnixStream {
     // SAFETY: only the isolated test bootstrap calls this, after its trusted
     // parent installed this private descriptor. Ownership transfers exactly once.
-    unsafe { UnixStream::from_raw_fd(CHILD_FD) }
+    let ipc = unsafe { UnixStream::from_raw_fd(CHILD_FD) };
+    private_control(&ipc).expect("private child IPC must be close-on-exec");
+    ipc
 }
 
 #[cfg(test)]
 pub(super) fn start_before_owner(
     selection: &TrustedRunSelection,
     request: Request,
-    io: &impl EvidenceIo,
+    io: &impl OwnershipLogIo,
     hook: impl FnOnce(&ExecutionGate) -> Result<()>,
 ) -> Result<(MutationResult, Option<OwnedHost>)> {
     start_with(selection, request, io, hook)
@@ -872,5 +1218,52 @@ pub(super) fn wait_active(host: &mut OwnedHost) -> Result<()> {
     require(
         receive(host.ipc.as_mut().unwrap(), 128, &unit)? == b"active",
         "team_controller_readiness",
+    )
+}
+
+#[cfg(test)]
+pub(super) fn poll_operator_advisory(host: &mut OwnedHost) -> Result<Option<String>> {
+    let ipc = host
+        .ipc
+        .as_mut()
+        .ok_or(crate::Error("team_controller_ipc"))?;
+    let mut byte = [0];
+    // SAFETY: one writable byte, live owned nonblocking socket; no fd transfer.
+    let count = unsafe { libc::recv(ipc.as_raw_fd(), byte.as_mut_ptr().cast(), 1, libc::MSG_PEEK) };
+    let peek = if count < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(count as usize)
+    };
+    match peek {
+        Ok(0) => Ok(None),
+        Ok(_) => {
+            let unit =
+                ControlUnit::new(Instant::now() + Duration::from_secs(1), SharedStop::new())?;
+            let message = receive(ipc, 128, &unit)?;
+            let digest = message
+                .strip_prefix(b"needs-operator:")
+                .ok_or(crate::Error("team_controller_ipc"))?;
+            let digest =
+                std::str::from_utf8(digest).map_err(|_| crate::Error("team_controller_ipc"))?;
+            require(digest.len() == 64, "team_controller_ipc")?;
+            Ok(Some(digest.into()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+#[cfg(test)]
+pub(super) fn send_operator_frame(host: &mut OwnedHost, frame: &[u8]) -> Result<()> {
+    let unit = ControlUnit::new(
+        Instant::now() + Duration::from_secs(1),
+        host.gate.stop_flag().clone(),
+    )?;
+    send(
+        host.ipc
+            .as_mut()
+            .ok_or(crate::Error("team_controller_ipc"))?,
+        frame,
+        &unit,
     )
 }

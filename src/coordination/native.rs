@@ -15,6 +15,7 @@ pub mod types;
 pub(crate) use controller::{
     ConsentBinding, ConsentGeneration, ConsentIdentity, ConsentSnapshot, ControllerProjection,
     ControllerSelectionGeneration, ControllerSelectionSnapshot, CurrentEffect, EffectBudget,
+    LinkedSelectionBinding, LinkedSelectionMode, LinkedSelectionProof, LinkedSelectionScope,
     SelectionBinding, validate_selection_data,
 };
 pub(crate) use store::reporting_snapshot_with_guard;
@@ -87,5 +88,7 @@ fn decode<T: serde::de::DeserializeOwned>(raw: &[u8]) -> crate::Result<T> {
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use tests::controlled_witness_backend;
 #[cfg(test)]
 pub(crate) use tests::{ReportingClock, with_reporting_fixture, with_reporting_temporal_fixture};

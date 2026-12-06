@@ -71,6 +71,7 @@ impl<'a> NativeCleanup<'a> {
             selection,
             Some(journal.batch_lock()?),
             None,
+            Instant::now() + Duration::from_secs(3),
         )
     }
     pub(super) fn active(
@@ -82,6 +83,26 @@ impl<'a> NativeCleanup<'a> {
         workers: &mut WorkerPool,
         reporting: Option<&mut dyn OwnedReportLane>,
     ) -> Result<Self> {
+        Self::active_at(
+            journal,
+            engine,
+            owner,
+            clock,
+            (selection, Instant::now() + Duration::from_secs(3)),
+            workers,
+            reporting,
+        )
+    }
+    pub(super) fn active_at(
+        journal: &'a Journal,
+        engine: &'a mut NativeCoordination,
+        owner: &'a effect::LiveOwner,
+        clock: &'a Clock,
+        selection: (CleanupSelection<'a>, Instant),
+        workers: &mut WorkerPool,
+        reporting: Option<&mut dyn OwnedReportLane>,
+    ) -> Result<Self> {
+        let (selection, initial_deadline) = selection;
         owner.stop();
         workers.begin_stop();
         if let Some(lane) = reporting {
@@ -91,7 +112,19 @@ impl<'a> NativeCleanup<'a> {
             owner.handle() == selection.historical_handle,
             "team_controller_binding",
         )?;
-        Self::build(journal, engine, clock, selection, None, Some(owner))
+        require(
+            owner.deadline().saturating_duration_since(Instant::now()) >= cleanup_bound(),
+            "team_controller_cleanup_budget",
+        )?;
+        Self::build(
+            journal,
+            engine,
+            clock,
+            selection,
+            None,
+            Some(owner),
+            initial_deadline.min(owner.deadline()),
+        )
     }
     fn build(
         journal: &'a Journal,
@@ -100,34 +133,50 @@ impl<'a> NativeCleanup<'a> {
         selection: CleanupSelection<'a>,
         batch_lock: Option<std::fs::File>,
         active_owner: Option<&'a effect::LiveOwner>,
+        initial_deadline: Instant,
     ) -> Result<Self> {
-        let initial_deadline = Instant::now() + Duration::from_secs(3);
+        let unit = ControlUnit::new(initial_deadline, SharedStop::new())?;
+        let issued = Instant::now();
         let now = clock.now()?;
         require(
             selection.deadline_unix_ms.saturating_sub(now) >= cleanup_bound().as_millis() as u64
                 && selection.deadline_unix_ms.saturating_sub(now) <= 240000,
             "team_controller_cleanup_scope",
         )?;
-        let deadline = Instant::now() + Duration::from_millis(selection.deadline_unix_ms - now);
-        let unit = ControlUnit::new(initial_deadline, SharedStop::new())?;
+        let mut deadline = issued + Duration::from_millis(selection.deadline_unix_ms - now);
+        if let Some(owner) = active_owner {
+            deadline = deadline.min(owner.deadline());
+        }
         let guard = unit.guard(journal.root())?;
         let c = journal
-            .load(&guard)?
+            .load_with_unit(&guard, &unit)?
             .latest
             .ok_or(crate::Error("team_controller_authority_unknown"))?;
         let handle_ref = reference(Domain::Handle, selection.historical_handle)?;
+        require(c.phase != Phase::Completed, "team_controller_completed")?;
         require(
             c.handle_ref.as_ref() == Some(&handle_ref) && c.owner_ref.is_some(),
             "team_controller_binding",
         )?;
         let plan = journal.plan(&c.plan_ref)?;
+        enroll_limits(&plan.limits)?;
+        let scope_deadline = if active_owner.is_some() {
+            selection.deadline_unix_ms.min(c.deadline_unix_ms)
+        } else {
+            selection.deadline_unix_ms
+        };
+        require(
+            scope_deadline.saturating_sub(now) >= cleanup_bound().as_millis() as u64,
+            "team_controller_cleanup_budget",
+        )?;
+        deadline = deadline.min(issued + Duration::from_millis(scope_deadline - now));
         let scope = CleanupScope {
             handle_ref,
             batch_ref: plan.batch_ref.clone(),
             generation: n::raw_sha256(&super::host::random()?),
             cancellation_authority_ref: selection.cancellation_authority_ref,
             issued_at_unix_ms: now,
-            deadline_unix_ms: selection.deadline_unix_ms,
+            deadline_unix_ms: scope_deadline,
         };
         unit.check()?;
         Ok(Self {
@@ -161,7 +210,7 @@ impl<'a> NativeCleanup<'a> {
         let guard = unit.guard(self.journal.root())?;
         let c = self
             .journal
-            .load(&guard)?
+            .load_with_unit(&guard, unit)?
             .latest
             .ok_or(crate::Error("team_controller_authority_unknown"))?;
         let plan = self.journal.plan(&c.plan_ref)?;
@@ -185,7 +234,7 @@ impl<'a> NativeCleanup<'a> {
     fn checkpoint(&self, unit: &ControlUnit) -> Result<Checkpoint> {
         let guard = unit.guard(self.journal.root())?;
         self.journal
-            .load(&guard)?
+            .load_with_unit(&guard, unit)?
             .latest
             .ok_or(crate::Error("team_controller_authority_unknown"))
     }
@@ -214,7 +263,7 @@ impl<'a> NativeCleanup<'a> {
         })
     }
     fn verify(
-        &self,
+        &mut self,
         slot: usize,
         operation: &str,
         profile: ExactRef,
@@ -222,6 +271,10 @@ impl<'a> NativeCleanup<'a> {
         unit: &ControlUnit,
     ) -> Result<(k::types::ImportHeader, VerifiedNativeEvidence)> {
         let header = self.header(slot, operation, profile, unit)?;
+        #[cfg(test)]
+        self.journal_port
+            .select_native_read(self.engine, &header, &Self::budget(unit)?)
+            .map_err(|_| crate::Error("team_controller_native_unknown"))?;
         // No WorkspaceGuard survives into this actual NativeVerifier call.
         let evidence = self
             .engine
@@ -230,7 +283,12 @@ impl<'a> NativeCleanup<'a> {
                 ProofSelector::decode(&encode(&selector)?)?,
                 &Self::budget(unit)?,
             )
-            .map_err(|_| crate::Error("team_controller_native_unknown"))?;
+            .map_err(|error| {
+                #[cfg(test)]
+                eprintln!("T_CLEANUP_VERIFY slot={slot} reason={:?}", error.reason);
+                let _ = error;
+                crate::Error("team_controller_native_unknown")
+            })?;
         Ok((header, evidence))
     }
     fn import(
@@ -242,7 +300,19 @@ impl<'a> NativeCleanup<'a> {
         let report = self
             .journal_port
             .import(self.engine, header, evidence, &Self::budget(unit)?)
-            .map_err(|_| crate::Error("team_controller_native_unknown"))?;
+            .map_err(|error| {
+                #[cfg(test)]
+                eprintln!("T_CLEANUP_IMPORT reason={:?}", error.reason);
+                let _ = error;
+                crate::Error("team_controller_native_unknown")
+            })?;
+        #[cfg(test)]
+        if report.receipt.outcome != k::types::Outcome::Recorded {
+            eprintln!(
+                "T_CLEANUP_IMPORT outcome={:?} reason={:?}",
+                report.receipt.outcome, report.receipt.reason
+            );
+        }
         require(
             report.durability == k::types::Durability::Committed
                 && report.receipt.outcome == k::types::Outcome::Recorded,
@@ -297,6 +367,10 @@ impl CleanupPort for NativeCleanup<'_> {
     }
     fn call(&mut self, call: CleanupCall, unit: &ControlUnit) -> Result<()> {
         unit.check()?;
+        require(
+            unit.deadline() <= self.deadline,
+            "team_controller_cleanup_budget",
+        )?;
         for reader in self.readers {
             reader.enroll(unit)?;
         }
@@ -321,8 +395,19 @@ impl CleanupPort for NativeCleanup<'_> {
                         &Self::budget(unit)?,
                     )
                     .map_err(|_| crate::Error("team_controller_native_unknown"))?;
+                let checkpoint = self.checkpoint(unit)?;
                 for (slot, row) in self.slots.iter_mut().zip(&progress.rows) {
-                    slot.terminal = proof.terminal(&row.caller) || proof.no_execution(&row.caller);
+                    let unused = checkpoint
+                        .roles
+                        .iter()
+                        .find(|r| r.caller == row.caller)
+                        .is_some_and(|role| {
+                            proof.unprepared(&role.caller)
+                                && role.operations.reserve.is_none()
+                                && role.operations.admit.is_none()
+                        });
+                    slot.terminal =
+                        proof.terminal(&row.caller) || proof.no_execution(&row.caller) || unused;
                 }
                 effect::publish_scope(self.journal, self.engine, &self.scope, now, unit)?;
             }
@@ -351,6 +436,25 @@ impl CleanupPort for NativeCleanup<'_> {
                     return Ok(());
                 }
                 let plan = self.journal.plan(&c.plan_ref)?;
+                // Original-key imports may have discovered authoritative
+                // completion since StopAndScope. Do not prepare a late cancel.
+                let proof = self
+                    .engine
+                    .controller_projection(
+                        &k::types::ProgressQuery {
+                            contract: k::CONTRACT.into(),
+                            authority_id: plan.coordination_authority_id.clone(),
+                            batch_ref: plan.batch_ref.clone(),
+                            now_unix_ms: now,
+                            max_age_ms: plan.limits.batch_ms,
+                        },
+                        &Self::budget(unit)?,
+                    )
+                    .map_err(|_| crate::Error("team_controller_native_unknown"))?;
+                if proof.terminal(&role.caller) || proof.no_execution(&role.caller) {
+                    self.slots[i].terminal = true;
+                    return Ok(());
+                }
                 let request = &self.slots[i].original_cancel;
                 require(
                     request["request_id"] == plan.roles[i].keys.cancel
@@ -569,7 +673,7 @@ pub(super) fn reconcile(
     }
     for (header, selector) in reads {
         let guard = unit.guard(journal.root())?;
-        let h = journal.load(&guard)?;
+        let h = journal.load_with_unit(&guard, unit)?;
         let c = h
             .latest
             .as_ref()
@@ -611,6 +715,9 @@ pub(super) fn reconcile(
         }
         drop(guard);
         let budget = EffectBudget::new(unit.deadline(), unit.stop().flag())?;
+        #[cfg(test)]
+        port.select_native_read(engine, &header, &budget)
+            .map_err(|_| crate::Error("team_controller_native_unknown"))?;
         let evidence = engine
             .controller_verify_native(&header, selector, &budget)
             .map_err(|_| crate::Error("team_controller_native_unknown"))?;
@@ -641,12 +748,30 @@ pub(super) struct CleanupResult {
     pub unknown: bool,
     pub joined: bool,
     pub ledger: Vec<CleanupCall>,
+    pub join_deadline: Instant,
 }
 /// Report-lane wiring supplies owned, nonblocking stop/reap operations. No lane
 /// completion is awaited before the native cancellation prefix starts.
-pub(super) trait OwnedReportLane {
+pub(crate) trait OwnedReportLane {
     fn request_stop(&mut self);
     fn poll_joined(&mut self) -> bool;
+}
+/// Always called after native setup/run, including every setup error. Polls all
+/// resources concurrently; no callback may hide an ordinary blocking lock wait.
+pub(super) fn join_owned(
+    workers: &mut WorkerPool,
+    reporting: &mut dyn OwnedReportLane,
+    end: Instant,
+) -> bool {
+    workers.begin_stop();
+    reporting.request_stop();
+    loop {
+        let joined = workers.all_reaped() & reporting.poll_joined();
+        if joined || Instant::now() >= end {
+            return joined;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 /// Execution is deliberately separate from publication. No failed call skips the
 /// remaining owned cleanup, and all unknown slots keep the complete allowance.
@@ -702,6 +827,7 @@ fn run_with_clock(
         unknown: false,
         joined: false,
         ledger: vec![],
+        join_deadline: deadline,
     };
     for call in cleanup_schedule() {
         result.ledger.push(call);
@@ -715,6 +841,10 @@ fn run_with_clock(
                 clock.wait_until(end);
             }
             CleanupCall::ConcurrentOwnedJoin => {
+                // Resource ownership survives native authority expiry. This is
+                // the one join allowance, not permission for another native unit.
+                end = clock.now() + call.allowance();
+                result.join_deadline = end;
                 loop {
                     let workers_joined = workers.all_reaped();
                     let lane_joined = reporting.as_mut().is_none_or(|lane| lane.poll_joined());
@@ -737,6 +867,10 @@ fn run_with_clock(
                     port.call(call, &unit)?;
                     unit.check()
                 });
+                #[cfg(test)]
+                if let Err(error) = &call_result {
+                    eprintln!("T_CLEANUP call={call:?} error={}", error.code());
+                }
                 result.unknown |= call_result.is_err();
             }
         }
@@ -748,6 +882,80 @@ fn run_with_clock(
 mod tests {
     use super::*;
     use std::cell::Cell;
+    #[test]
+    fn active_cleanup_boundary_expired_native_units_never_restart_but_resources_join() {
+        struct Port {
+            end: Instant,
+            calls: usize,
+        }
+        impl CleanupPort for Port {
+            fn deadline(&self) -> Option<Instant> {
+                Some(self.end)
+            }
+            fn call(&mut self, _: CleanupCall, unit: &ControlUnit) -> Result<()> {
+                assert!(unit.deadline() <= self.end);
+                assert!(Instant::now() < self.end);
+                self.calls += 1;
+                loop {
+                    unit.pause()?;
+                }
+            }
+        }
+        struct Lane(Option<std::thread::JoinHandle<()>>, SharedStop);
+        impl OwnedReportLane for Lane {
+            fn request_stop(&mut self) {
+                self.1.close();
+            }
+            fn poll_joined(&mut self) -> bool {
+                if self.0.as_ref().is_some_and(|t| t.is_finished()) {
+                    self.0.take().unwrap().join().unwrap();
+                }
+                self.0.is_none()
+            }
+        }
+        impl Drop for Lane {
+            fn drop(&mut self) {
+                self.1.close();
+                if let Some(t) = self.0.take() {
+                    t.join().unwrap();
+                }
+            }
+        }
+        let started = Instant::now();
+        let native_end = started + Duration::from_millis(30);
+        let mut port = Port {
+            end: native_end,
+            calls: 0,
+        };
+        let stop = SharedStop::new();
+        let stopped = stop.clone();
+        let mut lane = Lane(
+            Some(std::thread::spawn(move || {
+                while !stopped.is_closed() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::thread::sleep(Duration::from_millis(120));
+            })),
+            stop,
+        );
+        let mut workers = WorkerPool::new();
+        let result = run_with_reporting(
+            &ExecutionGate::new(),
+            &mut port,
+            &mut workers,
+            &mut lane,
+            started + cleanup_bound(),
+        );
+        assert_eq!(
+            port.calls, 1,
+            "no callbacks/claims/publications may start after native expiry"
+        );
+        assert!(result.unknown && result.joined);
+        assert_eq!(result.ledger, cleanup_schedule());
+        assert!(Instant::now() > native_end);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(lane.0.is_none());
+    }
     struct Clock(Cell<Instant>);
     impl ScheduleClock for Clock {
         fn now(&self) -> Instant {

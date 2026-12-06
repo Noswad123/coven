@@ -41,15 +41,31 @@ impl<'a> ReportingCaller<'a> {
         query: Vec<u8>,
         host: Box<dyn ReportingHost>,
     ) -> Result<Self> {
+        Self::provision_with_budget(root, coordination, query, host, None)
+    }
+    pub(super) fn provision_with_budget(
+        root: &Path,
+        coordination: &'a k::TrustedCoordinationCaller,
+        query: Vec<u8>,
+        host: Box<dyn ReportingHost>,
+        budget: Option<&CallBudget>,
+    ) -> Result<Self> {
+        check_budget(budget)?;
         // The first guarded derivation authenticates the sealed K caller and
         // selected batch. Labels and parsed progress are never accepted.
-        let guard = WorkspaceGuard::existing(root, Duration::from_secs(3))?;
+        let guard = match budget {
+            Some(budget) => budget.guard(root)?,
+            None => WorkspaceGuard::existing(root, Duration::from_secs(3))?,
+        };
+        check_budget(budget)?;
         derive_report(root, &query, coordination, &guard)?;
+        check_budget(budget)?;
         use ring::rand::SecureRandom;
         let mut identity = [0; 32];
         ring::rand::SystemRandom::new()
             .fill(&mut identity)
             .map_err(|_| crate::Error("owner_unavailable"))?;
+        check_budget(budget)?;
         Ok(Self {
             root: guard.root().into(),
             coordination,
@@ -86,6 +102,7 @@ impl Drop for DispatchPermit {
 }
 pub(super) struct VerifiedDeliveryEvidence {
     data: Evidence,
+    reconciled: Option<(Request, MutationResult)>,
 }
 impl VerifiedDeliveryEvidence {
     pub(super) fn data(&self) -> &Evidence {
@@ -93,7 +110,10 @@ impl VerifiedDeliveryEvidence {
     }
     // Only the selected transport's source-checked issuer calls this constructor.
     pub(in crate::handoff_reporting::native) fn from_selected_source(data: Evidence) -> Self {
-        Self { data }
+        Self {
+            data,
+            reconciled: None,
+        }
     }
 }
 
@@ -103,6 +123,21 @@ pub(super) struct NativeReporting<'a> {
     channel: SelectedChannel,
 }
 impl<'a> NativeReporting<'a> {
+    #[cfg(test)]
+    pub(super) fn into_controlled_store(self) -> (Journal, SelectedChannel) {
+        (self.journal, self.channel)
+    }
+    #[cfg(test)]
+    pub(super) fn from_controlled_store(
+        (journal, channel): (Journal, SelectedChannel),
+        caller: ReportingCaller<'a>,
+    ) -> Self {
+        Self {
+            journal,
+            caller,
+            channel,
+        }
+    }
     pub(super) fn provision(
         ownership: KnownOwnership,
         caller: ReportingCaller<'a>,
@@ -477,6 +512,28 @@ impl<'a> NativeReporting<'a> {
         }
         self.caller.host.authorize(request, true)?;
         budget.check()?;
+        // Reconcile already published this selected-source proof causally. The
+        // controller's explicit Record continuation is data-only, not a new fact.
+        if let Some((original, result)) = verified.and_then(|e| e.reconciled.as_ref()) {
+            schema::request(request)?;
+            let Operation::Reconcile(selected) = &original.operation else {
+                return Err(crate::Error("binding_mismatch"));
+            };
+            let retained = self.journal.lookup(&original.request_id, guard)?;
+            require(
+                p.intent_ref == selected.intent_ref
+                    && request.authority_id == original.authority_id
+                    && p.state == RecordState::Received
+                    && p.evidence_ref
+                        == verified
+                            .map(|e| reference(Domain::Evidence, e.data()))
+                            .transpose()?
+                    && retained.publication == Publication::Confirmed
+                    && retained.receipt.as_ref() == Some(&result.receipt),
+                "binding_mismatch",
+            )?;
+            return Ok(result.clone());
+        }
         let mut intent = self.journal.status(&p.intent_ref, guard)?.intent;
         intent.state = match p.state {
             RecordState::Withheld => State::Withheld,
@@ -539,51 +596,54 @@ impl<'a> NativeReporting<'a> {
         io: &impl crate::storage::EvidenceIo,
     ) -> Result<Option<VerifiedDeliveryEvidence>> {
         budget.check()?;
-        let Operation::Reconcile(p) = &request.operation else {
+        let Operation::Reconcile(_) = &request.operation else {
             return Err(crate::Error("schema_invalid"));
         };
         self.caller.host.authorize(request, true)?;
         budget.check()?;
-        let intent = {
+        let snapshot = {
             let guard = budget.guard(&self.caller.root)?;
             if self.replay(request, &guard, Some(budget))?.is_some() {
                 budget.check()?;
                 return Ok(None);
             }
-            require(
-                self.journal
-                    .pending_request(&p.intent_ref, &guard)?
-                    .is_none(),
-                "storage_uncertain",
-            )?;
-            let intent = self.journal.status(&p.intent_ref, &guard)?.intent;
-            let (result, _) = self.journal.apply_with_budget(
-                request,
-                Some(intent.clone()),
-                None,
-                &guard,
-                io,
-                Some(budget),
-            )?;
-            budget.check()?;
-            require(
-                result.durability == Durability::Committed,
-                "storage_uncertain",
-            )?;
-            require(
-                result.receipt.outcome == Outcome::Recorded,
-                "native_reporting_unknown",
-            )?;
-            intent
+            self.journal.reconcile_snapshot(request, &guard)?
         };
+        let intent = &snapshot.intent;
         require(
             selector.delivery_key == intent.receive.delivery_key
                 && selector.expected_binding_sha256 == intent.binding_sha256
                 && selector.receiver_id == intent.receive.destination.receiver_id,
             "binding_mismatch",
         )?;
-        self.channel
-            .read_evidence(&intent, selector, lookup_id, status_id, budget)
+        let mut verified = self
+            .channel
+            .read_evidence(intent, selector, lookup_id, status_id, budget)?;
+        budget.check()?;
+        let guard = budget.guard(&self.caller.root)?;
+        self.caller.host.authorize(request, true)?;
+        budget.check()?;
+        let result = self.journal.reconcile_commit(
+            request,
+            snapshot,
+            verified.as_ref(),
+            &guard,
+            io,
+            budget,
+        )?;
+        budget.check()?;
+        require(
+            result.durability == Durability::Committed,
+            "storage_uncertain",
+        )?;
+        require(
+            result.receipt.outcome == Outcome::Recorded,
+            "native_reporting_unknown",
+        )?;
+        if let Some(evidence) = &mut verified {
+            evidence.reconciled = Some((request.clone(), result));
+        }
+        Ok(verified)
     }
 }
 

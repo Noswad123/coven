@@ -17,6 +17,45 @@ use std::{
 
 const DIRECTORY: &str = "state/coordination-native-v1";
 const WAIT: Duration = Duration::from_secs(3);
+#[cfg(test)]
+struct ImportTiming<'a> {
+    budget: Option<&'a super::controller::EffectBudget>,
+    phase: Option<&'static str>,
+    at: std::time::Instant,
+}
+#[cfg(test)]
+impl<'a> ImportTiming<'a> {
+    fn new(importing: bool, budget: Option<&'a super::controller::EffectBudget>) -> Self {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ENABLED.get_or_init(|| {
+            std::env::var_os("COVEN_T_PHASE_TIMING").as_deref() == Some(std::ffi::OsStr::new("1"))
+        });
+        Self {
+            budget,
+            phase: (enabled && importing && budget.is_some()).then_some("preflight"),
+            at: std::time::Instant::now(),
+        }
+    }
+    fn next(&mut self, next: Option<&'static str>) {
+        if let Some(phase) = self.phase {
+            let now = std::time::Instant::now();
+            eprintln!(
+                "K_IMPORT_PHASE pid={} phase={phase} elapsed_us={} remaining_ms={}",
+                std::process::id(),
+                now.duration_since(self.at).as_micros(),
+                self.budget.map_or(0, |b| b.remaining_ms()),
+            );
+            self.at = now;
+            self.phase = next;
+        }
+    }
+}
+#[cfg(test)]
+impl Drop for ImportTiming<'_> {
+    fn drop(&mut self) {
+        self.next(None);
+    }
+}
 fn check_budget(budget: Option<&super::controller::EffectBudget>) -> NativeResult<()> {
     budget
         .map_or(Ok(()), |b| b.check())
@@ -51,6 +90,85 @@ pub(super) struct History {
     pub holds_frames: usize,
     pub stop_bytes: usize,
     pub stop_frames: usize,
+}
+#[derive(Default, PartialEq, Eq)]
+struct ReadNamespace {
+    present: bool,
+    frames: Vec<String>,
+    raw_directories: Vec<String>,
+    temps: Vec<(String, u64)>,
+}
+// Call-local data, never a proof or a cross-guard cache. At most 256 * LIMIT
+// frame bytes, 16 temp occupancy records and the existing bounded namespace.
+pub(super) struct ReadObservation {
+    namespace: ReadNamespace,
+    frames: Vec<Vec<u8>>,
+}
+
+#[cfg(test)]
+pub(super) mod read_trace {
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Counts {
+        pub observations: usize,
+        pub frame_reads: usize,
+        pub loader_replays: usize,
+        pub decoded_frames: usize,
+        pub projection_sorts: usize,
+    }
+    type Hook = Rc<dyn Fn(usize, u64)>;
+    thread_local! {
+        static COUNTS: Cell<Counts> = const { Cell::new(Counts { observations: 0, frame_reads: 0, loader_replays: 0, decoded_frames: 0, projection_sorts: 0 }) };
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+    pub fn counts() -> Counts {
+        COUNTS.get()
+    }
+    pub fn reset() {
+        COUNTS.set(Counts::default());
+    }
+    pub(super) fn timing_enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var_os("COVEN_T_PHASE_TIMING").as_deref() == Some(std::ffi::OsStr::new("1"))
+        })
+    }
+    fn update(change: impl FnOnce(&mut Counts)) {
+        let mut c = COUNTS.get();
+        change(&mut c);
+        COUNTS.set(c);
+    }
+    pub(super) fn observation() {
+        update(|c| c.observations += 1);
+    }
+    pub(super) fn replay() {
+        update(|c| c.loader_replays += 1);
+    }
+    pub(super) fn decode() {
+        update(|c| c.decoded_frames += 1);
+    }
+    pub fn projection_sort() {
+        update(|c| c.projection_sorts += 1);
+    }
+    pub(super) fn frame(revision: u64) {
+        update(|c| c.frame_reads += 1);
+        let hook = HOOK.with(|h| h.borrow().clone());
+        if let Some(hook) = hook {
+            hook(counts().observations, revision);
+        }
+    }
+    pub struct Scope(Option<Hook>);
+    pub fn scope(hook: impl Fn(usize, u64) + 'static) -> Scope {
+        Scope(HOOK.with(|h| h.replace(Some(Rc::new(hook)))))
+    }
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            HOOK.with(|h| h.replace(self.0.take()));
+        }
+    }
 }
 fn path(revision: u64) -> PathBuf {
     Path::new(DIRECTORY).join(format!("{revision:06}.json"))
@@ -114,22 +232,70 @@ pub(super) fn load_with_budget(
     caller: &TrustedCoordinationCaller,
     budget: Option<&super::controller::EffectBudget>,
 ) -> NativeResult<History> {
-    check_budget(budget)?;
-    let mut h = History {
-        state: State::default(),
-        entries: BTreeMap::new(),
-        tip: None,
-        frames: 0,
-        bytes: 0,
-        time: 0,
-        pending: None,
-        temps: 0,
-        temp_bytes: 0,
-        holds_bytes: 8 * MIB,
-        holds_frames: 16,
-        stop_bytes: 8 * MIB,
-        stop_frames: 16,
+    let namespace = read_namespace(caller, budget)?;
+    interpret(caller, budget, &namespace, None)
+}
+pub(super) fn load_observed(
+    caller: &TrustedCoordinationCaller,
+    budget: &super::controller::EffectBudget,
+) -> NativeResult<(History, ReadObservation)> {
+    let mut observation = ReadObservation {
+        namespace: read_namespace(caller, Some(budget))?,
+        frames: vec![],
     };
+    #[cfg(test)]
+    let replay_started = std::time::Instant::now();
+    let history = interpret(
+        caller,
+        Some(budget),
+        &observation.namespace,
+        Some(&mut observation.frames),
+    );
+    #[cfg(test)]
+    if read_trace::timing_enabled() {
+        eprintln!(
+            "K_LINKED_PHASE pid={} thread={} call=load_observed mode=historical phase=replay elapsed_us={} remaining_ms={} status={} reason={:?}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("unnamed"),
+            replay_started.elapsed().as_micros(),
+            budget.remaining_ms(),
+            if history.is_ok() { "ok" } else { "error" },
+            history.as_ref().err().map(|e| e.reason)
+        );
+    }
+    Ok((history?, observation))
+}
+pub(super) fn reread_matches(
+    caller: &TrustedCoordinationCaller,
+    observation: &ReadObservation,
+    budget: &super::controller::EffectBudget,
+) -> NativeResult<bool> {
+    let fresh = read_namespace(caller, Some(budget))?;
+    let mut matches = fresh == observation.namespace;
+    let mut bytes = 0;
+    // Do not short-circuit a valid changed namespace: read EVERY fresh frame.
+    // No changed tail is decoded, reduced, adopted or returned as current history.
+    for (i, name) in fresh.frames.iter().enumerate() {
+        let raw = read_frame(caller, name, i, Some(budget))?;
+        bytes += raw.len();
+        if bytes > 64 * MIB {
+            return Err(Error::new(Reason::StorageLimit));
+        }
+        if observation.frames.get(i) != Some(&raw) {
+            matches = false;
+        }
+    }
+    check_budget(Some(budget))?;
+    Ok(matches)
+}
+fn read_namespace(
+    caller: &TrustedCoordinationCaller,
+    budget: Option<&super::controller::EffectBudget>,
+) -> NativeResult<ReadNamespace> {
+    check_budget(budget)?;
+    #[cfg(test)]
+    read_trace::observation();
+    let mut namespace = ReadNamespace::default();
     let directory = corrupt(crate::read_fs::managed(
         &caller.root,
         Path::new(DIRECTORY),
@@ -137,10 +303,10 @@ pub(super) fn load_with_budget(
     ))?;
     let iter = match std::fs::read_dir(directory) {
         Ok(i) => i,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(h),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(namespace),
         Err(_) => return Err(Error::new(Reason::AuthorityCorrupt)),
     };
-    let mut names = Vec::new();
+    namespace.present = true;
     for (i, e) in iter.enumerate() {
         check_budget(budget)?;
         if i >= 256 + 16 + 4 {
@@ -157,12 +323,14 @@ pub(super) fn load_with_budget(
                 .path()
                 .symlink_metadata()
                 .map_err(|_| Error::new(Reason::AuthorityCorrupt))?;
-            if !m.is_file() || m.file_type().is_symlink() || m.len() > LIMIT as u64 || h.temps >= 16
+            if !m.is_file()
+                || m.file_type().is_symlink()
+                || m.len() > LIMIT as u64
+                || namespace.temps.len() >= 16
             {
                 return Err(Error::new(Reason::AuthorityCorrupt));
             }
-            h.temps += 1;
-            h.temp_bytes += m.len() as usize;
+            namespace.temps.push((name, m.len()));
         } else if name.starts_with("raw-") {
             // ARC-0035 does not adopt these directories. Only the selected trusted
             // durable inventory can establish their accounting; do not inspect bodies.
@@ -173,21 +341,65 @@ pub(super) fn load_with_budget(
             {
                 return Err(Error::new(Reason::AuthorityCorrupt));
             }
+            namespace.raw_directories.push(name);
         } else {
-            names.push(name)
+            namespace.frames.push(name)
         }
     }
-    names.sort();
-    if names.len() > 256 {
+    namespace.frames.sort();
+    namespace.raw_directories.sort();
+    namespace.temps.sort();
+    if namespace.frames.len() > 256 {
         return Err(Error::new(Reason::StorageLimit));
     }
-    for (i, name) in names.iter().enumerate() {
-        check_budget(budget)?;
+    Ok(namespace)
+}
+fn read_frame(
+    caller: &TrustedCoordinationCaller,
+    name: &str,
+    index: usize,
+    budget: Option<&super::controller::EffectBudget>,
+) -> NativeResult<Vec<u8>> {
+    check_budget(budget)?;
+    let revision = (index + 1) as u64;
+    if path(revision).file_name().and_then(|n| n.to_str()) != Some(name) {
+        return Err(Error::new(Reason::AuthorityCorrupt));
+    }
+    let raw = corrupt(journal_bytes(&caller.root, revision))?;
+    #[cfg(test)]
+    read_trace::frame(revision);
+    Ok(raw)
+}
+fn interpret(
+    caller: &TrustedCoordinationCaller,
+    budget: Option<&super::controller::EffectBudget>,
+    namespace: &ReadNamespace,
+    mut observed_frames: Option<&mut Vec<Vec<u8>>>,
+) -> NativeResult<History> {
+    #[cfg(test)]
+    read_trace::replay();
+    // Interpretation/reduction uses retained data and immutable caller.batch
+    // selections only. No host, inventory or native-I/O callbacks run here.
+    let mut h = History {
+        state: State::default(),
+        entries: BTreeMap::new(),
+        tip: None,
+        frames: 0,
+        bytes: 0,
+        time: 0,
+        pending: None,
+        temps: namespace.temps.len(),
+        temp_bytes: namespace.temps.iter().map(|(_, len)| *len as usize).sum(),
+        holds_bytes: 8 * MIB,
+        holds_frames: 16,
+        stop_bytes: 8 * MIB,
+        stop_frames: 16,
+    };
+    for (i, name) in namespace.frames.iter().enumerate() {
         let revision = (i + 1) as u64;
-        if path(revision).file_name().and_then(|n| n.to_str()) != Some(name) {
-            return Err(Error::new(Reason::AuthorityCorrupt));
-        }
-        let raw = corrupt(journal_bytes(&caller.root, revision))?;
+        let raw = read_frame(caller, name, i, budget)?;
+        #[cfg(test)]
+        read_trace::decode();
         let f: Frame = corrupt(decode(&raw))?;
         if encoded(&f)? != raw
             || f.contract != CONTRACT
@@ -340,6 +552,9 @@ pub(super) fn load_with_budget(
         if h.bytes > 64 * MIB {
             return Err(Error::new(Reason::StorageLimit));
         }
+        if let Some(frames) = observed_frames.as_deref_mut() {
+            frames.push(raw);
+        }
     }
     Ok(h)
 }
@@ -414,6 +629,36 @@ pub struct NativeCoordination {
     blocked: bool,
 }
 impl NativeCoordination {
+    pub(crate) fn controller_linked_history_with_guard(
+        &self,
+        scope: super::controller::LinkedSelectionScope,
+        guard: &WorkspaceGuard,
+        budget: &super::controller::EffectBudget,
+    ) -> NativeResult<super::controller::LinkedSelectionProof> {
+        if self.blocked || !self.pending_charges.is_empty() {
+            return Err(Error::new(Reason::StorageUncertain));
+        }
+        super::controller::linked_guarded(
+            &self.caller,
+            scope,
+            super::controller::LinkedSelectionMode::Historical,
+            0,
+            budget,
+            guard,
+        )
+    }
+    pub(crate) fn controller_linked_selection(
+        &self,
+        scope: super::controller::LinkedSelectionScope,
+        mode: super::controller::LinkedSelectionMode,
+        now: u64,
+        budget: &super::controller::EffectBudget,
+    ) -> NativeResult<super::controller::LinkedSelectionProof> {
+        if self.blocked || !self.pending_charges.is_empty() {
+            return Err(Error::new(Reason::StorageUncertain));
+        }
+        super::controller::linked_selection(&self.caller, scope, mode, now, budget)
+    }
     pub(crate) fn controller_validate_projection(
         &self,
         proof: &super::controller::ControllerProjection,
@@ -539,7 +784,12 @@ impl NativeCoordination {
             .map_err(|_| Error::new(Reason::ProfileUnqualified))?;
         let evidence = crate::native_profile::NativeVerifier
             .verify(profile, selector, header.at_unix_ms)
-            .map_err(|_| Error::new(Reason::NativeUnknown))?;
+            .map_err(|error| {
+                #[cfg(test)]
+                eprintln!("K_CONTROLLER_NATIVE_VERIFY error={}", error.code());
+                let _ = error;
+                Error::new(Reason::NativeUnknown)
+            })?;
         check_budget(Some(budget))?;
         Ok(evidence)
     }
@@ -756,6 +1006,8 @@ impl NativeCoordination {
         let io = &checked_io;
         let r = Request::decode(raw).map_err(|_| Error::new(Reason::SchemaInvalid))?;
         let importing = matches!(r.control, Control::ImportNative(_));
+        #[cfg(test)]
+        let mut timing = ImportTiming::new(importing, budget);
         if r.control.semantic() && grant.is_none() {
             return Err(Error::new(Reason::Unauthorized));
         }
@@ -772,6 +1024,8 @@ impl NativeCoordination {
             .map_err(|_| Error::new(Reason::Unauthorized))?;
         // First keyed lookup must precede ALL readiness, CAS and clock checks.
         check_budget(budget)?;
+        #[cfg(test)]
+        timing.next(Some("first_guard_load"));
         let guard = control_guard(&self.caller.root, budget)?;
         storage_error(self.caller.binding(&guard))?;
         let h = load_with_budget(&self.caller, budget)?;
@@ -830,6 +1084,8 @@ impl NativeCoordination {
         drop(guard);
         check_budget(budget)?;
         // This may invoke selected native read I/O. NO workspace guard is held.
+        #[cfg(test)]
+        timing.next(Some("native_reverify"));
         let mut validated_profile = None;
         let mut fresh_evidence = None;
         let mut response_bound = None;
@@ -875,6 +1131,8 @@ impl NativeCoordination {
             return Err(Error::new(Reason::NativeUnknown));
         }
         check_budget(budget)?;
+        #[cfg(test)]
+        timing.next(Some("second_guard_load"));
         let guard = control_guard(&self.caller.root, budget)?;
         storage_error(self.caller.binding(&guard))?;
         let h = load_with_budget(&self.caller, budget)?;
@@ -923,9 +1181,13 @@ impl NativeCoordination {
         if profile_error.is_none() && selection_error.is_some() {
             return Err(Error::new(Reason::ProfileUnqualified));
         }
+        #[cfg(test)]
+        timing.next(Some("inventory"));
         if !inventory(&self.caller, &guard, &h)?.is_empty() {
             return Err(Error::new(Reason::StorageUncertain));
         }
+        #[cfg(test)]
+        timing.next(Some("reduce_validate_encode"));
         if h.frames == 0 && !matches!(control, Control::BindBatch(_)) {
             return Err(Error::new(Reason::AuthorityUnknown));
         }
@@ -1065,6 +1327,8 @@ impl NativeCoordination {
             return Err(Error::new(Reason::StorageLimit));
         }
         let mut holds: Vec<BudgetReservation> = Vec::new();
+        #[cfg(test)]
+        timing.next(Some("reserve_materialize"));
         // Reserve complete metadata pair before any entry creation. These bytes
         // transfer to actual usage; they are NOT extra operation headroom.
         let pair_bytes = e.stage_bytes.len() + confirm_bytes.len();
@@ -1143,6 +1407,8 @@ impl NativeCoordination {
             }
             return Err(error);
         }
+        #[cfg(test)]
+        timing.next(Some("prepare_directory"));
         if let Err(error) = storage::prepare_directory_with(&guard, Path::new(DIRECTORY), io) {
             storage_error(stage_charge.rollback_uncreated(&guard))?;
             for hold in holds {
@@ -1156,6 +1422,8 @@ impl NativeCoordination {
                 },
             ));
         }
+        #[cfg(test)]
+        timing.next(Some("stage_publish"));
         let (delivery, created) =
             self.publish(&guard, &e.stage, &e.stage_bytes, stage_charge, io)?;
         if !created {
@@ -1177,8 +1445,12 @@ impl NativeCoordination {
         let charge = holds[0]
             .publication(&guard, confirm_bytes.len(), true)
             .map_err(|_| Error::new(Reason::StorageLimit))?;
+        #[cfg(test)]
+        timing.next(Some("confirm_publish"));
         let (d, created) = self.publish(&guard, &confirm, &confirm_bytes, charge, io)?;
         check_budget(budget)?;
+        #[cfg(test)]
+        timing.next(None);
         Ok(MutationReport {
             receipt,
             durability: publication(d),

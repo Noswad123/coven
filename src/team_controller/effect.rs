@@ -3,22 +3,48 @@ use super::{
     budget::*,
     host::{Clock, ExecutionGate},
     journal::{Journal, StartPermit},
+    publication::OwnershipLogIo,
     types::*,
     worker::*,
     *,
 };
 use crate::{
     coordination::native::{self as k, CurrentEffect, EffectBudget, NativeCoordination},
-    storage::{EvidenceIo, SystemEvidenceIo},
+    storage::SystemEvidenceIo,
 };
 use std::{
     fs::File,
     sync::{Arc, Mutex},
     time::Instant,
 };
+#[cfg(test)]
+pub(super) fn phase_diagnostic(
+    deadline: Instant,
+    phase: &'static str,
+    detail: std::fmt::Arguments<'_>,
+) {
+    if super::publication::experiment().is_ok_and(|e| e.timing) {
+        eprintln!(
+            "T_NORMAL_PHASE pid={} phase={phase} remaining_ms={} {detail}",
+            std::process::id(),
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis(),
+        );
+    }
+}
 /// Selects the existing K publisher, not another mutator or authority policy.
 /// Controlled durable sources also maintain their independent ownership witness.
 pub(crate) trait CoordinationPort {
+    #[cfg(test)]
+    fn select_native_read(
+        &mut self,
+        _engine: &NativeCoordination,
+        _header: &k::types::ImportHeader,
+        _budget: &EffectBudget,
+    ) -> k::types::NativeResult<()> {
+        Ok(())
+    }
     fn service(
         &mut self,
         engine: &mut NativeCoordination,
@@ -65,7 +91,8 @@ impl CoordinationPort for ServiceCoordinationPort {
 
 /// A selected controlled reader shares this absolute deadline in EVERY nested
 /// binding/read callback. Enrollment is private, never a wire assertion.
-pub(crate) struct ReaderDeadline(Arc<Mutex<Option<Instant>>>);
+type ReaderWindow = (Instant, Arc<std::sync::atomic::AtomicBool>);
+pub(crate) struct ReaderDeadline(Arc<Mutex<Option<ReaderWindow>>>);
 impl ReaderDeadline {
     #[cfg(test)]
     fn new() -> Self {
@@ -77,7 +104,9 @@ impl ReaderDeadline {
             .lock()
             .map_err(|_| crate::Error("team_reader_unqualified"))?;
         require(
-            d.is_some_and(|d| Instant::now() < d),
+            d.as_ref().is_some_and(|(deadline, stop)| {
+                Instant::now() < *deadline && !stop.load(std::sync::atomic::Ordering::Acquire)
+            }),
             "team_reader_deadline",
         )
     }
@@ -86,12 +115,24 @@ impl ReaderDeadline {
         *self
             .0
             .lock()
-            .map_err(|_| crate::Error("team_reader_unqualified"))? = Some(unit.deadline());
+            .map_err(|_| crate::Error("team_reader_unqualified"))? =
+            Some((unit.deadline(), unit.stop().flag()));
         Ok(())
     }
     #[cfg(test)]
     pub(crate) fn controlled_enroll(&self, deadline: Instant) {
-        *self.0.lock().unwrap() = Some(deadline);
+        self.controlled_enroll_with_stop(
+            deadline,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+    }
+    #[cfg(test)]
+    pub(crate) fn controlled_enroll_with_stop(
+        &self,
+        deadline: Instant,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        *self.0.lock().unwrap() = Some((deadline, stop));
     }
 }
 
@@ -102,6 +143,17 @@ pub(crate) fn controlled_reader(
     Box<dyn crate::native_profile::trust::SelectedRead>,
     Arc<ReaderDeadline>,
 ) {
+    let deadline = Arc::new(ReaderDeadline::new());
+    (
+        controlled_reader_with_deadline(inner, deadline.clone()),
+        deadline,
+    )
+}
+#[cfg(test)]
+pub(crate) fn controlled_reader_with_deadline(
+    inner: Box<dyn crate::native_profile::trust::SelectedRead>,
+    deadline: Arc<ReaderDeadline>,
+) -> Box<dyn crate::native_profile::trust::SelectedRead> {
     use crate::native_profile::{
         Mode, StoreBinding,
         trust::{ReadOperation, SelectedRead},
@@ -130,7 +182,15 @@ pub(crate) fn controlled_reader(
             {
                 self.deadline.check()?;
             }
-            self.inner.check_binding(root, binding)
+            loop {
+                match self.inner.check_binding(root, binding) {
+                    Err(e) if e.code() == "workspace_lock_busy" => {
+                        self.deadline.check()?;
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    result => return result,
+                }
+            }
         }
         fn read(
             &self,
@@ -140,20 +200,24 @@ pub(crate) fn controlled_reader(
             request: &[u8],
         ) -> Result<Vec<u8>> {
             self.deadline.check()?;
-            let response = self.inner.read(root, binding, operation, request)?;
+            // This selected synthetic Runtime uses zero-wait local guard probes.
+            // Contention retries are read-only and share the original unit;
+            // this does not qualify a generic NativeRead adapter.
+            let response = loop {
+                match self.inner.read(root, binding, operation, request) {
+                    Err(e) if e.code() == "workspace_lock_busy" => {
+                        self.deadline.check()?;
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    result => break result?,
+                }
+            };
             self.deadline.check()?;
             require(response.len() <= MIB, "team_reader_limit")?;
             Ok(response)
         }
     }
-    let deadline = Arc::new(ReaderDeadline::new());
-    (
-        Box::new(ControlledQualifiedReaderSource {
-            inner,
-            deadline: deadline.clone(),
-        }),
-        deadline,
-    )
+    Box::new(ControlledQualifiedReaderSource { inner, deadline })
 }
 /// Only the selected controlled reader implementation can enroll this capability.
 /// No production default or constructor from a profile/ref/boolean is provided.
@@ -195,6 +259,7 @@ impl<'a> QualifiedReader<'a> {
 
 pub(super) struct LiveOwner {
     handle: Handle,
+    owner_ref: Option<ExactRef>,
     _lock: File,
     gate: ExecutionGate,
     deadline: Instant,
@@ -202,6 +267,27 @@ pub(super) struct LiveOwner {
     last_wall: std::cell::Cell<u64>,
 }
 impl LiveOwner {
+    pub(super) fn from_bootstrap(context: super::host::OwnedHostContext) -> Self {
+        let (lock, handle, checkpoint, deadline, gate) = context.into_parts();
+        Self {
+            handle,
+            owner_ref: checkpoint.owner_ref,
+            _lock: lock,
+            gate,
+            deadline,
+            wall_deadline: checkpoint.deadline_unix_ms,
+            last_wall: std::cell::Cell::new(checkpoint.started_at_unix_ms),
+        }
+    }
+    pub(super) fn gate(&self) -> &ExecutionGate {
+        &self.gate
+    }
+    pub(super) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+    pub(super) fn last_wall(&self) -> u64 {
+        self.last_wall.get()
+    }
     pub(super) fn from_start(
         permit: StartPermit,
         journal: &Journal,
@@ -211,7 +297,7 @@ impl LiveOwner {
         require(permit.valid(), "team_controller_binding")?;
         let lock = journal.batch_lock()?;
         let guard = unit.guard(journal.root())?;
-        let h = journal.load(&guard)?;
+        let h = journal.load_with_unit(&guard, unit)?;
         let c = h
             .latest
             .as_ref()
@@ -225,6 +311,7 @@ impl LiveOwner {
         journal.bind_gate(gate.clone());
         Ok(Self {
             handle: permit.handle.clone(),
+            owner_ref: c.owner_ref.clone(),
             _lock: lock,
             gate,
             deadline: permit.deadline(),
@@ -235,6 +322,29 @@ impl LiveOwner {
     pub(super) fn stop(&self) {
         self.gate.close();
     }
+    pub(super) fn selection_check(
+        &self,
+        checkpoint: &Checkpoint,
+        limits: &Limits,
+        now: u64,
+        unit: &ControlUnit,
+    ) -> Result<()> {
+        unit.check()?;
+        self.clock_check(now)?;
+        let floor = admit_floor(limits)?;
+        require(
+            self.owner_ref.is_some()
+                && checkpoint.owner_ref == self.owner_ref
+                && checkpoint.handle_ref == Some(reference(Domain::Handle, &self.handle)?)
+                && !checkpoint.stop_requested
+                && checkpoint.deadline_unix_ms == self.wall_deadline
+                && checkpoint.deadline_unix_ms.saturating_sub(now) >= floor.as_millis() as u64
+                && self.deadline.saturating_duration_since(Instant::now()) >= floor,
+            "team_controller_owner_unavailable",
+        )?;
+        drop(self.gate.lock_open()?);
+        Ok(())
+    }
     pub(super) fn handle(&self) -> &Handle {
         &self.handle
     }
@@ -244,6 +354,20 @@ impl LiveOwner {
             .checked_sub(cleanup_bound())
             .ok_or(crate::Error("team_controller_deadline"))?;
         ControlUnit::new(deadline.min(execution_end), self.gate.stop_flag().clone())
+    }
+    pub(super) fn unit_at(&self, deadline: Instant, now: u64) -> Result<ControlUnit> {
+        let result = (|| {
+            self.clock_check(now)?;
+            require(
+                self.wall_deadline.saturating_sub(now) > cleanup_bound().as_millis() as u64,
+                "team_controller_deadline",
+            )?;
+            self.unit(deadline)
+        })();
+        if result.is_err() {
+            self.stop();
+        }
+        result
     }
     fn clock_check(&self, now: u64) -> Result<()> {
         require(
@@ -292,11 +416,24 @@ pub(super) struct InternalOperationCheckpoint<'a> {
     proof: Option<(&'a NativeCoordination, k::ControllerProjection)>,
 }
 impl InternalOperationCheckpoint<'_> {
+    pub(super) fn settles(&self, caller: &n::wire::Caller) -> bool {
+        self.proof
+            .as_ref()
+            .is_some_and(|(_, proof)| proof.terminal(caller) || proof.no_execution(caller))
+    }
     pub(super) fn validate(
         &self,
         guard: &crate::storage::WorkspaceGuard,
         unit: &ControlUnit,
     ) -> Result<()> {
+        require(
+            self.record.checkpoint.phase != Phase::Completed
+                || self
+                    .proof
+                    .as_ref()
+                    .is_some_and(|(_, proof)| proof.completed()),
+            "team_controller_terminal_proof_required",
+        )?;
         if let Some((engine, proof)) = &self.proof {
             engine
                 .controller_validate_projection(
@@ -304,7 +441,16 @@ impl InternalOperationCheckpoint<'_> {
                     guard,
                     &EffectBudget::new(unit.deadline(), unit.stop().flag())?,
                 )
-                .map_err(|_| crate::Error("team_controller_native_unknown"))?;
+                .map_err(|error| {
+                    #[cfg(test)]
+                    phase_diagnostic(
+                        unit.deadline(),
+                        "checkpoint_projection_validation_error",
+                        format_args!("reason={:?}", error.reason),
+                    );
+                    let _ = error;
+                    crate::Error("team_controller_native_unknown")
+                })?;
         }
         Ok(())
     }
@@ -316,6 +462,7 @@ impl InternalOperationCheckpoint<'_> {
     }
 }
 pub(super) struct EffectPermit {
+    lease: Option<super::host::DispatchLease>,
     claim: Claim,
     secret: [u8; 32],
     request: Vec<u8>,
@@ -323,11 +470,12 @@ pub(super) struct EffectPermit {
     execution_window: Option<(u64, u64)>,
     claimed_at: u64,
     worker_binding: String,
+    selected_provider: Option<serde_json::Value>,
 }
-pub(super) struct AuthorizedInvocation(());
+pub(super) struct AuthorizedInvocation(Option<super::host::DispatchLease>);
 #[cfg(test)]
 pub(super) fn controlled_producer_invocation() -> AuthorizedInvocation {
-    AuthorizedInvocation(())
+    AuthorizedInvocation(None)
 }
 impl Drop for EffectPermit {
     fn drop(&mut self) {
@@ -418,7 +566,16 @@ fn native_facts(
     let budget = EffectBudget::new(unit.deadline(), unit.stop().flag())?;
     let proof = engine
         .controller_projection(&query, &budget)
-        .map_err(|_| crate::Error("team_controller_native_unknown"))?;
+        .map_err(|error| {
+            #[cfg(test)]
+            phase_diagnostic(
+                unit.deadline(),
+                "native_facts_projection_error",
+                format_args!("reason={:?}", error.reason),
+            );
+            let _ = error;
+            crate::Error("team_controller_native_unknown")
+        })?;
     let p = proof.progress();
     unit.check()?;
     require(
@@ -436,6 +593,18 @@ fn native_facts(
             .iter()
             .find(|a| a.caller == role.caller)
             .ok_or(crate::Error("team_controller_binding"))?;
+        #[cfg(test)]
+        if a.publication != k::types::Publication::Confirmed {
+            let slot = plan
+                .roles
+                .iter()
+                .position(|selected| selected.caller == role.caller);
+            phase_diagnostic(
+                unit.deadline(),
+                "native_facts_role_publication",
+                format_args!("slot={slot:?} publication={:?}", a.publication),
+            );
+        }
         require(
             a.publication == k::types::Publication::Confirmed
                 || (a.publication == k::types::Publication::Absent
@@ -454,6 +623,27 @@ fn native_facts(
             .iter()
             .find(|r| r.caller == role.caller)
             .and_then(|r| r.result_artifact_ref.clone());
+        let semantic = proof
+            .semantics(&role.caller)
+            .ok_or(crate::Error("team_controller_native_unknown"))
+            .inspect_err(|_| {
+                #[cfg(test)]
+                {
+                    let slot = plan
+                        .roles
+                        .iter()
+                        .position(|selected| selected.caller == role.caller);
+                    phase_diagnostic(
+                        unit.deadline(),
+                        "native_facts_semantics_missing",
+                        format_args!("slot={slot:?}"),
+                    );
+                }
+            })?;
+        role.evidence_refs = semantic.evidence.clone();
+        role.consumption_ref = semantic.consumption.clone();
+        role.verification_ref = semantic.verification.clone();
+        role.human_decision_ref = semantic.human.clone();
         for op in [
             &mut role.operations.reserve,
             &mut role.operations.admit,
@@ -470,16 +660,57 @@ fn native_facts(
             }
         }
     }
+    next.composition_vector_ref = proof.composition().clone();
+    if !next.stop_requested {
+        let role = |purpose| {
+            plan.roles
+                .iter()
+                .find(|r| r.purpose == purpose)
+                .and_then(|r| next.roles.iter().find(|state| state.caller == r.caller))
+        };
+        let contributors: Vec<_> = plan
+            .roles
+            .iter()
+            .filter(|r| r.purpose == Purpose::Contribute)
+            .filter_map(|r| next.roles.iter().find(|state| state.caller == r.caller))
+            .collect();
+        let phase = if proof.completed() {
+            Some((Phase::Completed, "none"))
+        } else if role(Purpose::Verify).is_some_and(|r| r.seal_ref.is_some()) {
+            Some((Phase::AwaitingHuman, "explicit-review-and-human-decision"))
+        } else if role(Purpose::Compose).is_some_and(|r| r.seal_ref.is_some()) {
+            Some((Phase::Verifying, "independent-verifier"))
+        } else if role(Purpose::Compose).is_some_and(|r| {
+            r.selection
+                .as_ref()
+                .is_some_and(|s| s.composition_vector_ref.is_some())
+        }) {
+            Some((Phase::Composing, "native-candidate"))
+        } else if contributors.len() == 2 && contributors.iter().all(|r| r.seal_ref.is_some()) {
+            Some((Phase::InputReview, "input-review"))
+        } else if contributors.iter().any(|r| r.operations.admit.is_some()) {
+            Some((Phase::Contributing, "native-contributor-results"))
+        } else if role(Purpose::Compose).is_some_and(|r| r.reservation_ref.is_some()) {
+            Some((Phase::ComposerReserved, "contributors"))
+        } else {
+            None
+        };
+        if let Some((phase, gate)) = phase {
+            next.phase = phase;
+            next.next_gate = gate.into();
+        }
+    }
     if next.stop_requested
         && next.roles.iter().all(|r| {
             proof.terminal(&r.caller)
                 || proof.no_execution(&r.caller)
-                || (r.assignment_revision == 0
+                || (proof.unprepared(&r.caller)
                     && r.operations.reserve.is_none()
                     && r.operations.admit.is_none())
         })
     {
         next.phase = Phase::Stopped;
+        next.next_gate = "none".into();
     }
     Ok((next, proof))
 }
@@ -510,6 +741,20 @@ impl<'a> FrozenEffect<'a> {
         let initial = engine
             .controller_current_effect(key, prepared, now, &budget)
             .map_err(|_| crate::Error("team_controller_native_unknown"))?;
+        Self::freeze_current(initial, key, reader, now, unit)
+    }
+    /// Consume metadata within its original unit; invoke still revalidates after claim.
+    pub(super) fn freeze_current(
+        initial: CurrentEffect<'a>,
+        key: &str,
+        reader: &QualifiedReader<'_>,
+        now: u64,
+        unit: &ControlUnit,
+    ) -> Result<Self> {
+        initial.check(
+            now,
+            &EffectBudget::new(unit.deadline(), unit.stop().flag())?,
+        )?;
         reader.enroll(initial.profile(), unit)?;
         let bytes = encode(initial.request())?;
         let op = initial.effect();
@@ -531,7 +776,7 @@ impl<'a> FrozenEffect<'a> {
         journal: &Journal,
         engine: &NativeCoordination,
         context: &EffectContext<'_, '_>,
-        io: &impl EvidenceIo,
+        io: &impl OwnershipLogIo,
     ) -> Result<Option<EffectPermit>> {
         let EffectContext {
             owner,
@@ -539,6 +784,7 @@ impl<'a> FrozenEffect<'a> {
             unit,
             clock,
         } = *context;
+        let lease = owner.gate.operation()?;
         require(
             unit.deadline() == self.claim_deadline,
             "team_controller_renewed_claim_unit",
@@ -546,7 +792,7 @@ impl<'a> FrozenEffect<'a> {
         reader.enroll(self.initial.profile(), unit)?;
         drop(owner.gate.lock_open()?);
         let guard = unit.guard(journal.root())?;
-        let h = journal.load(&guard)?;
+        let h = journal.load_with_unit(&guard, unit)?;
         let prior = h
             .latest
             .as_ref()
@@ -565,6 +811,7 @@ impl<'a> FrozenEffect<'a> {
             "team_controller_cleanup_scope_required",
         )?;
         let plan = journal.plan(&prior.plan_ref)?;
+        enroll_limits(&plan.limits)?;
         let role = plan
             .roles
             .iter()
@@ -577,6 +824,9 @@ impl<'a> FrozenEffect<'a> {
         };
         require(
             *key == e.request_ref.id
+                && (kind != NativeOperation::Admit
+                    || self.initial.request()["payload"]["provider"]
+                        == serde_json::json!(role.provider))
                 && serde_json::json!(role.store_binding_ref)
                     == serde_json::json!(self.initial.profile().data().store_binding_ref),
             "team_controller_binding",
@@ -649,7 +899,7 @@ impl<'a> FrozenEffect<'a> {
             Some(claim.clone()),
             None,
         )?;
-        let future = outcome_bound(&record)?;
+        let future = outcome_bound(&record, journal.selected_plan_bounds())?;
         let internal = InternalOperationCheckpoint {
             record,
             future,
@@ -662,6 +912,7 @@ impl<'a> FrozenEffect<'a> {
         }
         unit.check()?;
         Ok(Some(EffectPermit {
+            lease: Some(lease),
             worker_binding: worker_binding(&claim, self.initial.prepared_ref(), &self.bytes)?,
             claim,
             secret,
@@ -669,11 +920,13 @@ impl<'a> FrozenEffect<'a> {
             pin: self.initial.selection_pin(),
             execution_window: Some((prior.started_at_unix_ms, prior.deadline_unix_ms)),
             claimed_at: now,
+            selected_provider: (kind == NativeOperation::Admit)
+                .then(|| serde_json::json!(role.provider)),
         }))
     }
     pub(super) fn invoke(
         &self,
-        permit: EffectPermit,
+        mut permit: EffectPermit,
         engine: &NativeCoordination,
         selected: &SelectedWorker,
         input: WorkerInput,
@@ -716,6 +969,9 @@ impl<'a> FrozenEffect<'a> {
         require(
             self.initial.same_selection(&fresh)
                 && fresh.matches_pin(&permit.pin)
+                && (fresh.effect().operation != k::types::PilotOperation::Admit
+                    || permit.selected_provider.as_ref()
+                        == Some(&fresh.request()["payload"]["provider"]))
                 && encode(fresh.request())? == self.bytes,
             "team_controller_binding",
         )?;
@@ -752,8 +1008,9 @@ impl<'a> FrozenEffect<'a> {
         self.initial.check(now, &budget)?;
         fresh.check(now, &budget)?;
         // No authority/source/profile callbacks after these final pure checks.
+        let authorization = AuthorizedInvocation(permit.lease.take());
         drop(permit);
-        OwnedWorker::spawn(selected, input, AuthorizedInvocation(()))
+        OwnedWorker::spawn(selected, input, authorization)
     }
 }
 
@@ -766,10 +1023,11 @@ pub(super) fn publish_scope(
 ) -> Result<MutationResult> {
     let guard = unit.guard(journal.root())?;
     let prior = journal
-        .load(&guard)?
+        .load_with_unit(&guard, unit)?
         .latest
         .ok_or(crate::Error("team_controller_authority_unknown"))?;
     drop(guard);
+    require(prior.phase != Phase::Completed, "team_controller_completed")?;
     require(
         prior.handle_ref.as_ref() == Some(&scope.handle_ref)
             && now >= scope.issued_at_unix_ms
@@ -779,6 +1037,7 @@ pub(super) fn publish_scope(
     let (mut next, proof) = native_facts(journal, engine, &prior, now, unit)?;
     next.stop_requested = true;
     next.phase = Phase::Stopping;
+    next.next_gate = "owned-cleanup".into();
     let record = checkpoint_record(
         &prior,
         next,
@@ -813,10 +1072,11 @@ pub(super) fn claim_cancel(
     )?;
     let guard = unit.guard(journal.root())?;
     let prior = journal
-        .load(&guard)?
+        .load_with_unit(&guard, unit)?
         .latest
         .ok_or(crate::Error("team_controller_authority_unknown"))?;
     drop(guard);
+    require(prior.phase != Phase::Completed, "team_controller_completed")?;
     let plan = journal.plan(&prior.plan_ref)?;
     require(
         prior.handle_ref.as_ref() == Some(&scope.handle_ref) && scope.batch_ref == plan.batch_ref,
@@ -880,7 +1140,7 @@ pub(super) fn claim_cancel(
         Some(scope.clone()),
     )?;
     let internal = InternalOperationCheckpoint {
-        future: outcome_bound(&record)?,
+        future: outcome_bound(&record, journal.selected_plan_bounds())?,
         record,
         future_frames: 16,
         proof: None,
@@ -890,6 +1150,7 @@ pub(super) fn claim_cancel(
         return Ok(None);
     }
     Ok(Some(EffectPermit {
+        lease: None,
         worker_binding: worker_binding(
             &claim,
             current.prepared_ref(),
@@ -901,6 +1162,7 @@ pub(super) fn claim_cancel(
         pin: current.selection_pin(),
         execution_window: None,
         claimed_at: now,
+        selected_provider: None,
     }))
 }
 
@@ -941,10 +1203,10 @@ pub(super) fn invoke_cancel(
     )?;
     current.check(now, &budget)?;
     drop(permit);
-    OwnedWorker::spawn(selected, input, AuthorizedInvocation(()))
+    OwnedWorker::spawn(selected, input, AuthorizedInvocation(None))
 }
 
-fn outcome_bound(record: &Record) -> Result<usize> {
+fn outcome_bound(record: &Record, plans: &[Plan]) -> Result<usize> {
     // Encode the worst allowed checkpoint outcome, including two copies in the
     // internal request and maximum escaped IDs. Eight pairs cover bounded
     // unknown/receipt/terminal outcomes plus scope, cancel and final publication.
@@ -953,13 +1215,35 @@ fn outcome_bound(record: &Record) -> Result<usize> {
         id: "\u{1}".repeat(128),
         sha256: "f".repeat(64),
     };
-    let caller = n::wire::Caller {
-        authority_id: "\u{1}".repeat(128),
-        run_id: "\u{1}".repeat(128),
-        assignment_id: "\u{1}".repeat(128),
-        attempt_id: "\u{1}".repeat(128),
+    let caller = plans
+        .iter()
+        .flat_map(|plan| &plan.roles)
+        .map(|r| &r.caller)
+        .max_by_key(|c| encode(c).map_or(usize::MAX, |b| b.len()))
+        .ok_or(crate::Error("team_controller_binding"))?
+        .clone();
+    let generated = ExactRef {
+        id: "f".repeat(64),
+        sha256: "f".repeat(64),
     };
+    max.checkpoint.next_gate = "\u{1}".repeat(128);
     for role in &mut max.checkpoint.roles {
+        let selected: Vec<_> = plans
+            .iter()
+            .flat_map(|p| &p.roles)
+            .filter(|r| {
+                r.caller.authority_id == role.caller.authority_id
+                    && r.caller.run_id == role.caller.run_id
+                    && r.caller.assignment_id == role.caller.assignment_id
+            })
+            .collect();
+        require(!selected.is_empty(), "team_controller_binding")?;
+        role.caller = selected
+            .iter()
+            .map(|r| &r.caller)
+            .max_by_key(|caller| encode(caller).map_or(usize::MAX, |b| b.len()))
+            .ok_or(crate::Error("team_controller_binding"))?
+            .clone();
         role.assignment_revision = SAFE;
         role.selection = Some(k::types::Selection {
             packet_ref: rf.clone(),
@@ -984,20 +1268,45 @@ fn outcome_bound(record: &Record) -> Result<usize> {
             NativeOperation::Admit,
             NativeOperation::Cancel,
         ] {
+            // These IDs cannot grow to arbitrary escaped wire IDs: the gateway
+            // binds pilot keys to this immutable Plan, and K/T preparation and
+            // claim refs are generated SHA256 identities. Native receipt/result
+            // IDs and future selected source refs retain their full wire maxima.
+            let key = selected
+                .iter()
+                .map(|selected| match kind {
+                    NativeOperation::Reserve => &selected.keys.reserve,
+                    NativeOperation::Admit => &selected.keys.admit,
+                    NativeOperation::Cancel => &selected.keys.cancel,
+                })
+                .max_by_key(|key| encode(key).map_or(usize::MAX, |b| b.len()))
+                .ok_or(crate::Error("team_controller_binding"))?
+                .clone();
             *op_mut(role, kind) = Some(RoleStateOp {
                 operation: kind,
-                request_id: "\u{1}".repeat(128),
-                request_ref: rf.clone(),
+                request_id: key.clone(),
+                request_ref: ExactRef {
+                    id: key,
+                    sha256: "f".repeat(64),
+                },
                 request_sha256: "f".repeat(64),
-                prepared_ref: rf.clone(),
-                claim_ref: Some(rf.clone()),
+                prepared_ref: generated.clone(),
+                claim_ref: Some(generated.clone()),
                 receipt_ref: Some(rf.clone()),
                 state: OpState::Withheld,
             });
         }
-        // This mapper preserves evidence/decision arrays; it cannot append to
-        // them. Bound only the fields this unit can actually populate.
+        role.evidence_refs = (0..5)
+            .map(|i| ExactRef {
+                id: format!("{i}{}", "f".repeat(63)),
+                sha256: "f".repeat(64),
+            })
+            .collect();
+        role.consumption_ref = Some(generated.clone());
+        role.verification_ref = Some(generated.clone());
+        role.human_decision_ref = Some(generated.clone());
     }
+    max.checkpoint.composition_vector_ref = Some(rf.clone());
     max.request.request_id = "\u{1}".repeat(128);
     max.cleanup_scope = Some(CleanupScope {
         handle_ref: rf.clone(),
@@ -1033,11 +1342,55 @@ pub(super) fn import_checkpoint(
     now: u64,
     unit: &ControlUnit,
 ) -> Result<MutationResult> {
-    let guard = unit.guard(journal.root())?;
-    let prior = journal
-        .load(&guard)?
-        .latest
-        .ok_or(crate::Error("team_controller_authority_unknown"))?;
+    import_checkpoint_with_state(journal, engine, key, now, unit).map(|(result, _)| result)
+}
+/// The returned state is the exact proof-derived checkpoint submitted for
+/// confirmation, never a subsequent fallible read or an execution capability.
+pub(super) fn import_checkpoint_with_state(
+    journal: &Journal,
+    engine: &NativeCoordination,
+    key: String,
+    now: u64,
+    unit: &ControlUnit,
+) -> Result<(MutationResult, Checkpoint)> {
+    #[cfg(test)]
+    let initial_load_started = Instant::now();
+    #[cfg(test)]
+    phase_diagnostic(
+        unit.deadline(),
+        "checkpoint_initial_load_start",
+        format_args!("reader_context=t_journal"),
+    );
+    let guard = unit.guard(journal.root()).inspect_err(|error| {
+        #[cfg(test)]
+        phase_diagnostic(
+            unit.deadline(),
+            "checkpoint_initial_load_end",
+            format_args!(
+                "reader_context=t_journal stage=guard status=error elapsed_us={} reason={}",
+                initial_load_started.elapsed().as_micros(),
+                error.code()
+            ),
+        );
+        let _ = error;
+    })?;
+    let prior = journal.load_with_unit(&guard, unit).and_then(|history| {
+        history
+            .latest
+            .ok_or(crate::Error("team_controller_authority_unknown"))
+    });
+    #[cfg(test)]
+    phase_diagnostic(
+        unit.deadline(),
+        "checkpoint_initial_load_end",
+        format_args!(
+            "reader_context=t_journal stage=load status={} elapsed_us={} reason={:?}",
+            if prior.is_ok() { "ok" } else { "error" },
+            initial_load_started.elapsed().as_micros(),
+            prior.as_ref().err().map(|error| error.code())
+        ),
+    );
+    let prior = prior?;
     drop(guard);
     let (next, proof) = native_facts(journal, engine, &prior, now, unit)?;
     let internal = InternalOperationCheckpoint {
@@ -1046,7 +1399,121 @@ pub(super) fn import_checkpoint(
         future_frames: 0,
         proof: Some((engine, proof)),
     };
+    let (result, _) = journal.native_checkpoint(&internal, unit, &SystemEvidenceIo)?;
+    Ok((result, internal.record.checkpoint))
+}
+
+/// Controlled test accounting model only: withdraw a T claim against an actual
+/// confirmed K preparation/receipt, returning no EffectPermit and invoking no
+/// worker. This cannot assert native facts or qualify the normal T pipeline.
+#[cfg(test)]
+pub(super) fn withdraw_confirmed_effect(
+    journal: &Journal,
+    engine: &NativeCoordination,
+    prepared: &ExactRef,
+    unit: &ControlUnit,
+) -> Result<MutationResult> {
+    let budget = EffectBudget::new(unit.deadline(), unit.stop().flag())?;
+    let (request, profile_ref) = engine
+        .controller_original_request(prepared, &budget)
+        .map_err(|_| crate::Error("team_controller_native_unknown"))?;
+    let caller: n::wire::Caller = serde_json::from_value(request["caller"].clone())?;
+    let kind = match request["operation"].as_str() {
+        Some("reserve") => ClaimKind::Reserve,
+        Some("admit") => ClaimKind::Admit,
+        _ => return Err(crate::Error("team_controller_binding")),
+    };
+    let key = request["request_id"]
+        .as_str()
+        .ok_or(crate::Error("team_controller_binding"))?
+        .to_owned();
+    let digest = crate::coordination::codec::structured_hash(
+        if kind == ClaimKind::Admit {
+            "admit"
+        } else {
+            "reserve"
+        },
+        &request,
+    )?;
+    let guard = unit.guard(journal.root())?;
+    let prior = journal
+        .load_with_unit(&guard, unit)?
+        .latest
+        .ok_or(crate::Error("team_controller_binding"))?;
+    drop(guard);
+    let (mut next, proof) = native_facts(journal, engine, &prior, 10, unit)?;
+    let receipt = proof
+        .receipt(&caller, &key, &digest)
+        .ok_or(crate::Error("team_controller_native_unknown"))?
+        .clone();
+    let plan = journal.plan(&prior.plan_ref)?;
+    let role = plan
+        .roles
+        .iter()
+        .find(|r| r.caller == caller)
+        .ok_or(crate::Error("team_controller_binding"))?;
+    let state = next.roles.iter_mut().find(|r| r.caller == caller).unwrap();
+    let claim = Claim {
+        handle_ref: prior.handle_ref.clone().unwrap(),
+        cleanup_scope_ref: None,
+        kind,
+        caller: Some(caller),
+        request_ref: ExactRef {
+            id: key.clone(),
+            sha256: digest.clone(),
+        },
+        request_sha256: digest,
+        profile_ref,
+        store_binding_ref: Some(role.store_binding_ref.clone()),
+        assignment_revision: Some(state.assignment_revision),
+        secret_sha256: n::raw_sha256(&super::host::random()?),
+    };
+    let operation = if kind == ClaimKind::Admit {
+        NativeOperation::Admit
+    } else {
+        NativeOperation::Reserve
+    };
+    *op_mut(state, operation) = Some(RoleStateOp {
+        operation,
+        request_id: key,
+        request_ref: claim.request_ref.clone(),
+        request_sha256: claim.request_sha256.clone(),
+        prepared_ref: prepared.clone(),
+        claim_ref: Some(reference(Domain::Claim, &claim)?),
+        receipt_ref: Some(receipt),
+        state: OpState::Known,
+    });
+    let record = checkpoint_record(
+        &prior,
+        next,
+        format!("withdraw-{}", reference(Domain::Claim, &claim)?.sha256),
+        10,
+        Some(claim),
+        None,
+    )?;
+    // The producer withdrawals model already-terminal effects, not dispatches
+    // needing future outcome/cleanup reservations. The rejected Reserve retains
+    // its conservative hold specifically to exercise proof-gated settlement.
+    require(
+        kind != ClaimKind::Admit
+            || record
+                .claim
+                .as_ref()
+                .and_then(|c| c.caller.as_ref())
+                .is_some_and(|caller| proof.terminal(caller)),
+        "team_controller_native_unknown",
+    )?;
+    let internal = InternalOperationCheckpoint {
+        future: if kind == ClaimKind::Reserve {
+            outcome_bound(&record, journal.selected_plan_bounds())?
+        } else {
+            0
+        },
+        future_frames: if kind == ClaimKind::Reserve { 16 } else { 0 },
+        record,
+        proof: Some((engine, proof)),
+    };
     journal
         .native_checkpoint(&internal, unit, &SystemEvidenceIo)
-        .map(|v| v.0)
+        .map(|r| r.0)
 }

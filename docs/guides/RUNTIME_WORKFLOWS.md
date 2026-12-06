@@ -33,6 +33,9 @@ Agent selectors are exact persisted IDs, not display labels.
 
 Legacy mode uses Herdr by default. Generated agent panes use `oc` when available
 and fall back to `opencode`; initialize with `--opencode-command` to override.
+These are defaults for harnesses launched by Coven's legacy workflow, not an
+indication of the harness hosting the current assistant session. Shared context
+paths likewise do not establish session identity.
 The following are **effectful reference commands**, not a validation recipe:
 
 ```text

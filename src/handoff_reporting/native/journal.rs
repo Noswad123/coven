@@ -7,9 +7,9 @@ use crate::{
 use n::wire::{ExactRef, Workspace};
 use serde::{Deserialize, de::DeserializeOwned};
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     fs,
-    io::Write,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
@@ -83,6 +83,7 @@ struct Inventory {
 pub(super) struct KnownOwnership {
     directory: PathBuf,
     catalog: Catalog,
+    uncertain: Cell<bool>,
 }
 fn disk_read<T: DeserializeOwned>(path: &Path, limit: usize) -> Result<T> {
     let raw = read_fs::read_regular(path, limit)?;
@@ -90,19 +91,96 @@ fn disk_read<T: DeserializeOwned>(path: &Path, limit: usize) -> Result<T> {
     // still pass the strict J/N parser and the canonical byte equality check.
     Ok(serde_json::from_value(crate::strict_json::decode(&raw)?)?)
 }
-fn save(path: &Path, value: &impl Serialize) -> Result<()> {
+fn phase<T>(
+    budget: Option<&super::transport::CallBudget>,
+    action: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if let Some(budget) = budget {
+        budget.check()?;
+    }
+    let result = action();
+    if let Some(budget) = budget {
+        budget.check()?;
+    }
+    result
+}
+
+struct ConfirmationIo<'a, I> {
+    io: &'a I,
+    budget: Option<&'a super::transport::CallBudget>,
+}
+impl<I: EvidenceIo> ConfirmationIo<'_, I> {
+    fn call<T>(&self, action: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+        phase(self.budget, || Ok(action()?)).map_err(|e| std::io::Error::other(e.code()))
+    }
+}
+impl<I: EvidenceIo> EvidenceIo for ConfirmationIo<'_, I> {
+    fn read_for_sync(&self, path: &Path, limit: usize) -> Result<Vec<u8>> {
+        phase(self.budget, || self.io.read_for_sync(path, limit))
+    }
+    fn open_for_sync(&self, path: &Path) -> std::io::Result<fs::File> {
+        self.call(|| self.io.open_for_sync(path))
+    }
+    fn regular_for_sync(&self, file: &fs::File) -> std::io::Result<bool> {
+        self.call(|| self.io.regular_for_sync(file))
+    }
+    fn sync_file(&self, file: &fs::File) -> std::io::Result<()> {
+        self.call(|| self.io.sync_file(file))
+    }
+    fn sync_dir(&self, path: &Path) -> std::io::Result<()> {
+        self.call(|| self.io.sync_dir(path))
+    }
+}
+
+fn save(
+    path: &Path,
+    value: &impl Serialize,
+    io: &impl EvidenceIo,
+    budget: Option<&super::transport::CallBudget>,
+    uncertain: &Cell<bool>,
+) -> Result<()> {
+    phase(budget, || Ok(()))?;
     let bytes = serde_json::to_vec(value)?;
     let parent = path.parent().ok_or(crate::Error("authority_unknown"))?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    temp.write_all(&bytes)?;
-    temp.as_file().sync_all()?;
-    let file = temp.persist(path).map_err(|e| e.error)?;
-    crate::platform::sync_directory(parent)?;
-    drop(file);
-    Ok(())
+    phase(budget, || Ok(()))?;
+    let created = io.temporary(parent);
+    let mut temp = match created {
+        Ok(temp) => Some(temp),
+        Err(error) => return phase(budget, || Err(error.into())),
+    };
+    let result = (|| {
+        phase(budget, || {
+            Ok(io.write(temp.as_mut().unwrap().as_file_mut(), &bytes)?)
+        })?;
+        phase(budget, || {
+            Ok(io.sync_file(temp.as_ref().unwrap().as_file())?)
+        })?;
+        phase(budget, || {
+            // Replacement may be visible without its directory barrier. Do not
+            // let this live owner infer durability from those visible bytes.
+            uncertain.set(true);
+            let file = temp.take().unwrap().persist(path).map_err(|e| e.error)?;
+            drop(file);
+            Ok(())
+        })?;
+        phase(budget, || Ok(()))?;
+        let synced = io.sync_dir(parent);
+        if synced.is_ok() {
+            uncertain.set(false);
+        }
+        phase(budget, || Ok(synced?))?;
+        Ok(())
+    })();
+    // Resource cleanup is mandatory, but never follows stop with another sync.
+    if let Some(temp) = temp {
+        let cleaned = io.cleanup(temp);
+        return result.and_then(|()| phase(budget, || Ok(cleaned?)));
+    }
+    result
 }
 impl KnownOwnership {
     fn inventory(&self) -> Result<Inventory> {
+        require(!self.uncertain.get(), "storage_uncertain")?;
         require(
             identity(&self.directory)? == self.catalog.ownership_identity,
             "authority_corrupt",
@@ -123,8 +201,34 @@ impl KnownOwnership {
         )?;
         Ok(i)
     }
+    #[cfg(test)]
     fn save(&self, inventory: &Inventory) -> Result<()> {
-        save(&self.directory.join("inventory"), inventory)
+        self.save_with_budget(inventory, &storage::SystemEvidenceIo, None)
+    }
+    fn save_with_budget(
+        &self,
+        inventory: &Inventory,
+        io: &impl EvidenceIo,
+        budget: Option<&super::transport::CallBudget>,
+    ) -> Result<()> {
+        require(!self.uncertain.get(), "storage_uncertain")?;
+        if budget.is_some() {
+            save(
+                &self.directory.join("inventory"),
+                inventory,
+                io,
+                budget,
+                &self.uncertain,
+            )
+        } else {
+            save(
+                &self.directory.join("inventory"),
+                inventory,
+                &storage::SystemEvidenceIo,
+                None,
+                &self.uncertain,
+            )
+        }
     }
     /// Explicit controlled-host enrollment, never called by open/read/mutate.
     #[cfg(test)]
@@ -150,8 +254,18 @@ impl KnownOwnership {
             !directory.join("catalog").exists() && !directory.join("inventory").exists(),
             "authority_corrupt",
         )?;
-        save(&directory.join("catalog"), &catalog)?;
-        let this = Self { directory, catalog };
+        save(
+            &directory.join("catalog"),
+            &catalog,
+            &storage::SystemEvidenceIo,
+            None,
+            &Cell::new(false),
+        )?;
+        let this = Self {
+            directory,
+            catalog,
+            uncertain: Cell::new(false),
+        };
         this.save(&Inventory {
             catalog_sha256: n::raw_sha256(&serde_json::to_vec(&this.catalog)?),
             tip: None,
@@ -167,6 +281,10 @@ impl KnownOwnership {
 
 pub(super) struct Journal {
     ownership: KnownOwnership,
+}
+pub(super) struct ReconcileSnapshot {
+    inventory: Inventory,
+    pub(super) intent: Intent,
 }
 struct History {
     inventory: Inventory,
@@ -190,6 +308,71 @@ impl History {
     }
 }
 impl Journal {
+    pub(super) fn reconcile_snapshot(
+        &self,
+        request: &Request,
+        guard: &WorkspaceGuard,
+    ) -> Result<ReconcileSnapshot> {
+        schema::request(request)?;
+        require(
+            request.authority_id == self.ownership.catalog.authority,
+            "unauthorized",
+        )?;
+        let Operation::Reconcile(selected) = &request.operation else {
+            return Err(crate::Error("schema_invalid"));
+        };
+        let h = self.load(guard)?;
+        require(h.pending.is_none(), "storage_uncertain")?;
+        require(
+            request.expected_revision == h.revision(),
+            "revision_conflict",
+        )?;
+        require(request.at_unix_ms >= h.time(), "clock_regression")?;
+        Ok(ReconcileSnapshot {
+            intent: find(&h.intents, &selected.intent_ref)?.clone(),
+            inventory: h.inventory,
+        })
+    }
+
+    pub(super) fn reconcile_commit(
+        &self,
+        request: &Request,
+        snapshot: ReconcileSnapshot,
+        verified: Option<&super::service::VerifiedDeliveryEvidence>,
+        guard: &WorkspaceGuard,
+        io: &impl EvidenceIo,
+        budget: &super::transport::CallBudget,
+    ) -> Result<MutationResult> {
+        budget.check()?;
+        let current = self.reconcile_snapshot(request, guard)?;
+        require(
+            current.inventory == snapshot.inventory && current.intent == snapshot.intent,
+            "binding_mismatch",
+        )?;
+        let evidence = verified.map(super::service::VerifiedDeliveryEvidence::data);
+        let mut intent = snapshot.intent;
+        if let Some(evidence) = evidence {
+            intent.state = State::Received;
+            let r = reference(Domain::Evidence, evidence)?;
+            if !intent.evidence_refs.contains(&r) {
+                intent.evidence_refs.push(r);
+                intent.evidence_refs.sort();
+            }
+        }
+        let record = Record {
+            request: request.clone(),
+            intent: intent.clone(),
+            evidence: evidence.cloned(),
+        };
+        let h = self.load(guard)?;
+        validate_transition(&h.intents, &record)?;
+        validate_evidence_history(&h.frames, &record)?;
+        budget.check()?;
+        Ok(self
+            .apply_with_budget(request, Some(intent), evidence, guard, io, Some(budget))?
+            .0)
+    }
+
     pub(super) fn head(&self, guard: &WorkspaceGuard) -> Result<(u64, u64)> {
         let history = self.load(guard)?;
         Ok((history.revision(), history.time()))
@@ -528,7 +711,7 @@ impl Journal {
         if let Some(budget) = budget {
             budget.check()?;
         }
-        let staged = self.append(&mut h, &stage, guard, io)?;
+        let staged = self.append(&mut h, &stage, guard, io, budget)?;
         if let Some(budget) = budget {
             budget.check()?;
         }
@@ -638,64 +821,79 @@ impl Journal {
         frame: &Frame,
         guard: &WorkspaceGuard,
         io: &impl EvidenceIo,
+        budget: Option<&super::transport::CallBudget>,
     ) -> Result<bool> {
+        phase(budget, || Ok(()))?;
         let bytes = frame.canonical_bytes()?;
         let name = format!("{:04}.json", frame.revision);
         let directory = self.root().join(DIRECTORY);
         require(h.inventory.temps.len() < 16, "storage_limit")?;
-        let before = self.ownership.inventory()?;
+        let before = phase(budget, || self.ownership.inventory())?;
         h.inventory.holds.push(Hold {
             name: name.clone(),
             bytes: bytes.len(),
             sha256: n::raw_sha256(&bytes),
         });
-        self.ownership.save(&h.inventory)?;
+        self.ownership.save_with_budget(&h.inventory, io, budget)?;
+        phase(budget, || Ok(()))?;
         let mut temp = match io.temporary(&directory) {
             Ok(temp) => temp,
             Err(_) => {
-                self.ownership.save(&before)?;
+                self.ownership.save_with_budget(&before, io, budget)?;
                 return Err(crate::Error("storage_limit"));
             }
         };
+        let mut stamp = None;
+        let publication = (|| -> Result<bool> {
+            phase(budget, || Ok(()))?;
+            let temp_name = temp
+                .path()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .ok_or(crate::Error("authority_corrupt"))?
+                .to_owned();
+            let identity = phase(budget, || identity(temp.path()))?;
+            stamp = Some(identity.clone());
+            // Persist the temp charge before writing. An uncertain cleanup retains it.
+            h.inventory.temps.push(Leaf {
+                name: temp_name.clone(),
+                identity,
+                bytes: bytes.len(),
+                sha256: n::raw_sha256(&bytes),
+                durable: false,
+            });
+            self.ownership.save_with_budget(&h.inventory, io, budget)?;
+            phase(budget, || Ok(io.write(temp.as_file_mut(), &bytes)?))?;
+            phase(budget, || Ok(io.sync_file(temp.as_file())?))?;
+            phase(budget, || guard.validate_for(self.root()))?;
+            phase(budget, || Ok(io.link(temp.path(), &directory.join(&name))?))?;
+            phase(budget, || Ok(io.sync_dir(&directory).is_ok()))
+        })();
+        // Always close/unlink our temporary, including after any failed check.
         let temp_name = temp
             .path()
             .file_name()
             .unwrap()
             .to_str()
-            .ok_or(crate::Error("authority_corrupt"))?
+            .unwrap()
             .to_owned();
-        let stamp = identity(temp.path())?;
-        // Persist the temp charge before writing. An uncertain cleanup retains it.
-        h.inventory.temps.push(Leaf {
-            name: temp_name.clone(),
-            identity: stamp.clone(),
-            bytes: bytes.len(),
-            sha256: n::raw_sha256(&bytes),
-            durable: false,
-        });
-        if let Err(error) = self.ownership.save(&h.inventory) {
-            let _ = io.cleanup(temp);
-            return Err(error);
-        }
-        let publication = (|| -> Result<bool> {
-            io.write(temp.as_file_mut(), &bytes)?;
-            io.sync_file(temp.as_file())?;
-            guard.validate_for(self.root())?;
-            io.link(temp.path(), &directory.join(&name))?;
-            Ok(io.sync_dir(&directory).is_ok())
-        })();
-        let created = directory.join(&name).exists();
+        let cleaned = io.cleanup(temp).is_ok();
+        phase(budget, || Ok(()))?;
+        let created = phase(budget, || Ok(directory.join(&name).exists()))?;
+        let stamp = stamp.ok_or(crate::Error("storage_uncertain"))?;
         if created {
             require(
-                identity(&directory.join(&name))? == stamp
-                    && read_fs::read_regular(&directory.join(&name), MIB)? == bytes,
+                phase(budget, || identity(&directory.join(&name)))? == stamp
+                    && phase(budget, || {
+                        read_fs::read_regular(&directory.join(&name), MIB)
+                    })? == bytes,
                 "authority_corrupt",
             )?;
         }
-        let cleaned = io.cleanup(temp).is_ok();
         if !created {
             if cleaned {
-                self.ownership.save(&before)?;
+                self.ownership.save_with_budget(&before, io, budget)?;
             }
             return Err(crate::Error("storage_uncertain"));
         }
@@ -715,7 +913,7 @@ impl Journal {
         if frame.phase == Phase::Confirm && durable {
             h.inventory.publication_reserve = 0;
         }
-        self.ownership.save(&h.inventory)?;
+        self.ownership.save_with_budget(&h.inventory, io, budget)?;
         h.frames.push(frame.clone());
         Ok(durable)
     }
@@ -742,21 +940,28 @@ impl Journal {
             }
             let leaf = &h.inventory.leaves[index];
             let relative = Path::new(DIRECTORY).join(&leaf.name);
-            let raw = read_fs::read_regular(&self.root().join(&relative), MIB)?;
-            if storage::confirm_existing_with(guard, &relative, &raw, io)?
-                != storage::Delivery::Committed
-            {
+            let raw = phase(budget, || {
+                read_fs::read_regular(&self.root().join(&relative), MIB)
+            })?;
+            let confirmation = storage::confirm_existing_with(
+                guard,
+                &relative,
+                &raw,
+                &ConfirmationIo { io, budget },
+            );
+            phase(budget, || Ok(()))?;
+            if confirmation? != storage::Delivery::Committed {
                 return Ok(uncertain());
             }
             h.inventory.leaves[index].durable = true;
-            self.ownership.save(&h.inventory)?;
+            self.ownership.save_with_budget(&h.inventory, io, budget)?;
         }
         if let Some(budget) = budget {
             budget.check()?;
         }
         if h.frames.last().is_some_and(|f| f.phase == Phase::Confirm) {
             h.inventory.publication_reserve = 0;
-            self.ownership.save(&h.inventory)?;
+            self.ownership.save_with_budget(&h.inventory, io, budget)?;
             return Ok(MutationResult {
                 receipt,
                 durability: Durability::Committed,
@@ -775,7 +980,7 @@ impl Journal {
             stage_ref: Some(stage_ref),
             at_unix_ms: stage.at_unix_ms,
         };
-        let committed = self.append(h, &confirm, guard, io)?;
+        let committed = self.append(h, &confirm, guard, io, budget)?;
         Ok(MutationResult {
             receipt,
             durability: if committed {
@@ -892,10 +1097,19 @@ fn validate_transition(intents: &BTreeMap<String, Intent>, record: &Record) -> R
             require(*next == expected, "binding_mismatch")?;
         }
         Operation::Reconcile(s) => {
-            require(
-                *find(intents, &s.intent_ref)? == *next && record.evidence.is_none(),
-                "binding_mismatch",
-            )?;
+            let old = find(intents, &s.intent_ref)?;
+            let mut expected = old.clone();
+            if let Some(evidence) = &record.evidence {
+                require(old.claim.is_some(), "binding_mismatch")?;
+                schema::evidence(evidence, &old.receive)?;
+                expected.state = State::Received;
+                let r = reference(Domain::Evidence, evidence)?;
+                if !expected.evidence_refs.contains(&r) {
+                    expected.evidence_refs.push(r);
+                    expected.evidence_refs.sort();
+                }
+            }
+            require(expected == *next, "binding_mismatch")?;
         }
     }
     Ok(())

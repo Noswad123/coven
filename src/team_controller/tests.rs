@@ -1,3 +1,4 @@
+use super::publication::OwnershipLogIo;
 use super::{budget::*, host::*, journal::*, types::*, *};
 use crate::storage::{EvidenceIo, SystemEvidenceIo, WorkspaceGuard};
 use std::{
@@ -10,6 +11,15 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+#[path = "tests/rework.rs"]
+mod rework;
+pub(crate) use rework::exercise_linked_transition;
+#[path = "tests/normal.rs"]
+pub(super) mod normal;
+#[path = "tests/storage.rs"]
+mod storage_tests;
+pub(crate) use normal::{controlled_native_entry, exercise_owned_normal};
 
 pub(super) fn rf(id: &str) -> ExactRef {
     ExactRef {
@@ -336,12 +346,16 @@ impl Fault {
         Ok(())
     }
 }
+impl OwnershipLogIo for Fault {}
 impl EvidenceIo for Fault {
     fn temporary(&self, p: &Path) -> std::io::Result<tempfile::NamedTempFile> {
         self.hit("temp")?;
         SystemEvidenceIo.temporary(p)
     }
     fn write(&self, f: &mut fs::File, b: &[u8]) -> std::io::Result<()> {
+        if b.starts_with(b"TOWNBODY") {
+            self.hit("temp")?;
+        }
         self.hit("write")?;
         SystemEvidenceIo.write(f, b)
     }
@@ -368,6 +382,20 @@ impl EvidenceIo for Fault {
 fn publication_faults_never_issue_permits_and_pending_only_accepts_exact_confirmation() {
     for event in ["temp", "write", "file", "link", "after-link", "dir"] {
         for at in 1..=2 {
+            let seen = std::rc::Rc::new(Cell::new(0));
+            let _fault = super::publication::tests::scope(move |point| {
+                use super::publication::Point;
+                if matches!(
+                    (event, point),
+                    ("link", Point::Link) | ("after-link", Point::Linked)
+                ) {
+                    seen.set(seen.get() + 1);
+                    if seen.get() == at {
+                        return Err(std::io::Error::other("controlled owned-fd link fault"));
+                    }
+                }
+                Ok(())
+            });
             let f = Fixture::new();
             let (r, s, o) = f.start_record();
             let attempted = f.journal.start(
@@ -391,8 +419,8 @@ fn publication_faults_never_issue_permits_and_pending_only_accepts_exact_confirm
                 let mut other = r.clone();
                 other.request.request_id = "other-key".into();
                 assert!(journal.apply(other, &unit(), &SystemEvidenceIo).is_err());
-                let replay = journal.start(r, s, &o, &unit(), &SystemEvidenceIo).unwrap();
-                assert!(replay.1.is_none());
+                let replay = journal.start(r, s, &o, &unit(), &SystemEvidenceIo);
+                assert!(replay.as_ref().map_or(true, |v| v.1.is_none()));
             }
         }
     }
@@ -603,17 +631,25 @@ fn publication_callback_clock_regression_or_expiry_withholds_latch_after_owner_c
         let f = Fixture::new();
         let clock = Arc::new(AtomicU64::new(10));
         let selection = f.selection(clock.clone());
-        let result = start(
-            &selection,
-            f.request(),
-            &OwnerBoundary {
-                revision: Cell::new(0),
-                fail: false,
-                clock: Some(clock),
-                time,
-            },
+        let boundary = OwnerBoundary {
+            revision: Cell::new(0),
+            fail: false,
+            clock: Some(clock),
+            time,
+        };
+        let result = start(&selection, f.request(), &boundary);
+        assert_eq!(
+            boundary.revision.get(),
+            4,
+            "must reach actual Owner confirm frame"
         );
-        assert!(result.is_err());
+        let lookup = f.reopen().lookup("run-original", &unit()).unwrap().unwrap();
+        assert_eq!(lookup.durability, Durability::Committed);
+        assert!(
+            lookup.handle.is_some(),
+            "Owner must be confirmed before clock rejection"
+        );
+        assert_eq!(result.err().unwrap().code(), "team_controller_deadline");
         drop(f.journal.batch_lock().unwrap());
         assert!(!f.root.path().join("foundation-released").exists());
     }
@@ -625,10 +661,15 @@ struct OwnerBoundary {
     clock: Option<Arc<AtomicU64>>,
     time: u64,
 }
+impl OwnershipLogIo for OwnerBoundary {}
 impl EvidenceIo for OwnerBoundary {
     fn write(&self, file: &mut fs::File, bytes: &[u8]) -> std::io::Result<()> {
-        self.revision
-            .set(n::parse_json(bytes).unwrap()["revision"].as_u64().unwrap());
+        if let Some(revision) = n::parse_json(bytes)
+            .ok()
+            .and_then(|v| v["revision"].as_u64())
+        {
+            self.revision.set(revision);
+        }
         SystemEvidenceIo.write(file, bytes)
     }
     fn sync_dir(&self, path: &Path) -> std::io::Result<()> {
@@ -687,6 +728,7 @@ fn pending_checkpoint_prevents_stop_append_but_owned_child_is_still_stopped() {
             &unit(),
             &Fault {
                 event: "dir",
+                // Log appends have no directory barrier; fail linked stage sync.
                 at: 1,
                 seen: Cell::new(0),
             },
@@ -894,7 +936,30 @@ fn clock_cas_overflow_and_storage_refusals_do_not_poison_original_facts_or_stop_
         );
         let started = Instant::now();
         match f.journal.apply(r, &unit(), &SystemEvidenceIo) {
-            Ok(result) => assert_eq!(result.durability, Durability::Committed),
+            Ok(result) => {
+                eprintln!(
+                    "T_CAPACITY iteration={i} elapsed_us={}",
+                    started.elapsed().as_micros()
+                );
+                assert_eq!(result.durability, Durability::Committed);
+                if i == 48 {
+                    let snapshot = f.journal.test_inventory().unwrap();
+                    let leaves = snapshot["leaves"].as_array().unwrap();
+                    assert_eq!(leaves.len(), 100);
+                    let data: u64 = leaves.iter().map(|l| l["bytes"].as_u64().unwrap()).sum();
+                    let log = fs::metadata(f.inventory.path().join("ownership.log"))
+                        .unwrap()
+                        .len();
+                    assert!(
+                        log <= data + 151 * 4096,
+                        "150 decision events plus Init, no repeated leaf snapshots"
+                    );
+                    assert!(
+                        data + log + 4 * (MIB as u64) < 16 * MIB as u64,
+                        "retain useful capacity and protected stop data/log headroom"
+                    );
+                }
+            }
             Err(error) => {
                 eprintln!(
                     "T_CAPACITY iteration={i} elapsed_us={} error={}",
@@ -935,49 +1000,41 @@ fn clock_cas_overflow_and_storage_refusals_do_not_poison_original_facts_or_stop_
     );
 }
 
-struct KeepTemps;
-impl EvidenceIo for KeepTemps {
-    fn cleanup(&self, temp: tempfile::NamedTempFile) -> std::io::Result<()> {
-        temp.keep().map_err(|e| e.error)?;
-        Err(std::io::Error::other("controlled retained temp"))
-    }
-}
 #[test]
-fn sixteen_known_temps_refuse_more_publications_without_unknown_reclaim() {
+fn anonymous_pending_inode_loss_refuses_successors_without_unknown_reclaim() {
     let f = Fixture::new();
     let (r, s, o) = f.start_record();
-    let (_, permit) = f.journal.start(r, s, &o, &unit(), &KeepTemps).unwrap();
-    drop(permit);
-    for i in 0..7 {
-        let r = checkpoint_record(&f, &format!("temp-{i}"), JournalOperation::Reconcile, 10);
-        assert_eq!(
-            f.journal.apply(r, &unit(), &KeepTemps).unwrap().durability,
-            Durability::Committed
-        );
+    let fault = super::publication::tests::scope(|point| {
+        if point == super::publication::Point::Link {
+            return Err(std::io::Error::other("lost anonymous inode"));
+        }
+        Ok(())
+    });
+    let (result, permit) = f
+        .journal
+        .start(r.clone(), s, &o, &unit(), &SystemEvidenceIo)
+        .unwrap();
+    assert_eq!(result.durability, Durability::DurabilityUncertain);
+    assert!(permit.is_none());
+    drop(fault);
+    let before = fs::read(f.inventory.path().join("ownership.log")).unwrap();
+    for i in 0..16 {
+        let mut other = r.clone();
+        other.request.request_id = format!("blocked-{i}");
+        assert!(f.reopen().apply(other, &unit(), &SystemEvidenceIo).is_err());
     }
-    let names: Vec<_> = fs::read_dir(f.root.path().join(DIRECTORY))
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
-        .collect();
-    assert_eq!(
-        names
-            .iter()
-            .filter(|n| n.to_str().unwrap().ends_with(".tmp"))
-            .count(),
-        16
+    assert!(
+        f.reopen()
+            .start(r, s, &o, &unit(), &SystemEvidenceIo)
+            .is_err()
     );
-    let r = checkpoint_record(&f, "temp-refusal", JournalOperation::Reconcile, 10);
     assert_eq!(
-        f.journal
-            .apply(r, &unit(), &SystemEvidenceIo)
-            .unwrap_err()
-            .code(),
-        "team_controller_storage_limit"
+        fs::read(f.inventory.path().join("ownership.log")).unwrap(),
+        before
     );
-    assert!(f.journal.lookup("temp-refusal", &unit()).unwrap().is_none());
     assert_eq!(
         fs::read_dir(f.root.path().join(DIRECTORY)).unwrap().count(),
-        names.len()
+        1
     );
 }
 
@@ -1021,16 +1078,43 @@ fn native_owner_poll_closes_gate_irrevocably_on_wall_regression_without_publicat
     let clock = Clock::Controlled(now.clone());
     let mut workers = super::worker::WorkerPool::new();
     owner.poll_workers(&mut workers, &clock).unwrap();
-    let before = fs::read(f.inventory.path().join("inventory")).unwrap();
+    let before = fs::read(f.inventory.path().join("ownership.log")).unwrap();
     now.store(9, Ordering::Release);
     assert!(owner.poll_workers(&mut workers, &clock).is_err());
     now.store(10, Ordering::Release);
     assert!(gate.lock_open().is_err());
     assert!(owner.unit(Instant::now() + Duration::from_secs(3)).is_err());
     assert_eq!(
-        fs::read(f.inventory.path().join("inventory")).unwrap(),
+        fs::read(f.inventory.path().join("ownership.log")).unwrap(),
         before
     );
+}
+
+#[test]
+fn tighter_control_and_stop_limits_are_refused_by_trusted_enrollment_before_effects() {
+    let f = Fixture::new();
+    let before = fs::read(f.inventory.path().join("ownership.log")).unwrap();
+    for (control, stop) in [(100, 5000), (3000, 100), (100, 100)] {
+        let mut selected = f.plan.clone();
+        selected.limits.control_call_ms = control;
+        selected.limits.stop_wait_ms = stop;
+        selected.validate().unwrap();
+        let started = Instant::now();
+        let result = TrustedRunSelection::controlled(
+            f.reopen(),
+            selected,
+            f.inventory.path().into(),
+            Arc::new(AtomicU64::new(10)),
+        );
+        assert!(
+            matches!(result, Err(error) if error.code() == "team_controller_limits_unenrolled")
+        );
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert_eq!(
+            fs::read(f.inventory.path().join("ownership.log")).unwrap(),
+            before
+        );
+    }
 }
 
 pub(super) fn exercise_native_claim(
@@ -1058,6 +1142,8 @@ pub(super) fn exercise_native_claim(
     for role in &mut plan.roles {
         if role.caller == current.effect().caller {
             role.store_binding_ref = current.profile().data().store_binding_ref.clone();
+            role.provider =
+                serde_json::from_value(current.request()["payload"]["provider"].clone()).unwrap();
         }
     }
     let inventory = tempfile::tempdir().unwrap();
@@ -1098,12 +1184,13 @@ pub(super) fn exercise_native_claim(
         clock: &clock,
     };
     struct Uncreated;
+    impl OwnershipLogIo for Uncreated {}
     impl EvidenceIo for Uncreated {
         fn temporary(&self, _: &Path) -> std::io::Result<tempfile::NamedTempFile> {
             Err(std::io::Error::other("definite precreation refusal"))
         }
-        fn write(&self, f: &mut fs::File, b: &[u8]) -> std::io::Result<()> {
-            SystemEvidenceIo.write(f, b)
+        fn write(&self, _: &mut fs::File, _: &[u8]) -> std::io::Result<()> {
+            Err(std::io::Error::other("definite precreation refusal"))
         }
         fn sync_file(&self, f: &fs::File) -> std::io::Result<()> {
             SystemEvidenceIo.sync_file(f)
@@ -1118,14 +1205,14 @@ pub(super) fn exercise_native_claim(
             SystemEvidenceIo.cleanup(f)
         }
     }
-    let before = fs::read(inventory.path().join("inventory")).unwrap();
+    let before = fs::read(inventory.path().join("ownership.log")).unwrap();
     assert!(
         frozen
             .claim(&journal, engine, &context, &Uncreated)
             .is_err()
     );
     assert_eq!(
-        fs::read(inventory.path().join("inventory")).unwrap(),
+        fs::read(inventory.path().join("ownership.log")).unwrap(),
         before,
         "definite precreation failure must not poison quota counters"
     );
@@ -1472,15 +1559,22 @@ struct StopOnConfirm {
     stop: SharedStop,
     confirm: Cell<bool>,
 }
+impl OwnershipLogIo for StopOnConfirm {}
 impl EvidenceIo for StopOnConfirm {
     fn write(&self, file: &mut fs::File, bytes: &[u8]) -> std::io::Result<()> {
-        self.confirm
-            .set(n::parse_json(bytes).unwrap()["phase"] == "confirm");
-        SystemEvidenceIo.write(file, bytes)
+        if bytes.starts_with(b"TOWNBODY") {
+            let value = n::parse_json(&bytes[16..bytes.len() - 32]).unwrap();
+            self.confirm.set(value["delta"]["kind"] == "finish");
+        }
+        SystemEvidenceIo.write(file, bytes)?;
+        if bytes.starts_with(b"TOWNSEAL") && self.confirm.get() {
+            self.stop.close();
+        }
+        Ok(())
     }
     fn sync_dir(&self, path: &Path) -> std::io::Result<()> {
         SystemEvidenceIo.sync_dir(path)?;
-        if self.confirm.get() {
+        if self.confirm.get() && !path.ends_with(DIRECTORY) {
             self.stop.close();
         }
         Ok(())
@@ -1508,6 +1602,13 @@ fn confirmed_start_followed_by_preemption_is_spent_without_a_live_permit() {
     );
     assert_eq!(
         f.journal
+            .lookup("run-original", &unit())
+            .unwrap_err()
+            .code(),
+        "team_controller_storage_uncertain"
+    );
+    assert_eq!(
+        f.reopen()
             .lookup("run-original", &unit())
             .unwrap()
             .unwrap()

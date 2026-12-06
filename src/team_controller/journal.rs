@@ -1,8 +1,11 @@
 //! T owns publication; an independently selected host inventory owns every inode
 //! and intended write. Reads never initialize, synchronize, or adopt journal files.
+use super::publication::OwnershipLogIo;
 use super::{budget::ControlUnit, types::*, *};
-use crate::storage::{self, EvidenceIo, WorkspaceGuard};
-use serde::{Deserialize, de::DeserializeOwned};
+#[cfg(test)]
+use crate::storage;
+use crate::storage::WorkspaceGuard;
+use serde::Deserialize;
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -16,6 +19,82 @@ const MAX_FRAMES: usize = 256;
 const MAX_BYTES: usize = 16 * MIB;
 const STOP_FRAMES: usize = 16;
 const STOP_BYTES: usize = 2 * MIB;
+
+#[path = "inventory.rs"]
+mod inventory;
+
+#[cfg(test)]
+mod timing {
+    use std::{cell::Cell, time::Instant};
+
+    thread_local! {
+        static CONTEXT: Cell<(u64, &'static str, &'static str)> = const { Cell::new((0, "none", "none")) };
+    }
+
+    pub(super) struct Scope((u64, &'static str, &'static str));
+    impl Scope {
+        pub(super) fn append(revision: u64, phase: &'static str) -> Self {
+            let enabled = super::super::publication::experiment().is_ok_and(|e| e.timing);
+            Self(CONTEXT.replace((if enabled { revision } else { 0 }, phase, "none")))
+        }
+        pub(super) fn inventory(label: &'static str) -> Self {
+            let (revision, phase, _) = CONTEXT.get();
+            Self(CONTEXT.replace((revision, phase, label)))
+        }
+    }
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            CONTEXT.set(self.0);
+        }
+    }
+
+    pub(super) struct Phases {
+        context: (u64, &'static str, &'static str),
+        kind: &'static str,
+        at: Instant,
+        costs: [u128; 6],
+        count: usize,
+    }
+    impl Phases {
+        pub(super) fn new(kind: &'static str) -> Self {
+            Self {
+                context: CONTEXT.get(),
+                kind,
+                at: Instant::now(),
+                costs: [0; 6],
+                count: 0,
+            }
+        }
+        pub(super) fn mark(&mut self) {
+            let now = Instant::now();
+            self.costs[self.count] = now.duration_since(self.at).as_micros();
+            self.at = now;
+            self.count += 1;
+        }
+    }
+    impl Drop for Phases {
+        fn drop(&mut self) {
+            let (revision, phase, label) = self.context;
+            if revision == 0 {
+                return;
+            }
+            // Fixed fields only. No paths, keys, hashes, bindings or payloads.
+            let thread = std::thread::current();
+            eprintln!(
+                "T_PHASE test={} revision={revision} phase={phase} label={label} kind={} completed={} costs_us={},{},{},{},{},{}",
+                thread.name().unwrap_or("unnamed"),
+                self.kind,
+                self.count,
+                self.costs[0],
+                self.costs[1],
+                self.costs[2],
+                self.costs[3],
+                self.costs[4],
+                self.costs[5]
+            );
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,9 +110,36 @@ pub(super) fn identity(path: &Path) -> Result<Identity> {
         inode: m.ino().to_string(),
     })
 }
+fn file_identity(file: &File) -> Result<Identity> {
+    let m = file.metadata()?;
+    Ok(Identity {
+        device: m.dev().to_string(),
+        inode: m.ino().to_string(),
+    })
+}
+fn frame_bytes(file: &File, path: &Path, selected: &Identity) -> Result<Vec<u8>> {
+    super::publication::private_file(file)?;
+    let m = file.metadata()?;
+    require(
+        m.nlink() == 1
+            && file_identity(file)? == *selected
+            && identity(path)? == *selected
+            && m.len() <= MIB as u64,
+        "team_controller_inventory",
+    )?;
+    let mut bytes = vec![0; m.len() as usize];
+    std::os::unix::fs::FileExt::read_exact_at(file, &mut bytes, 0)?;
+    Ok(bytes)
+}
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Catalog {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lineage_commitment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    format_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ownership_log_identity: Option<Identity>,
     root: PathBuf,
     root_identity: Identity,
     directory_identity: Identity,
@@ -69,6 +175,10 @@ struct NativeHold {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Inventory {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    format_version: Option<u64>,
+    #[serde(default)]
+    publication: Option<PublicationEntry>,
     catalog_sha256: String,
     tip: Option<ExactRef>,
     leaves: Vec<Leaf>,
@@ -81,28 +191,89 @@ struct Inventory {
     stop_frames: usize,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicationEntry {
+    revision: u64,
+    phase: FramePhase,
+    request_ref: ExactRef,
+    frame_ref: ExactRef,
+    previous_ref: Option<ExactRef>,
+    target: String,
+    bytes: usize,
+    sha256: String,
+    identity: Identity,
+    source: AnonymousSource,
+    state: PublicationState,
+    // Canonical re-encoding freezes the exact bounded bytes, including a lost
+    // anonymous inode's pending decision. This is data, never a recovered permit.
+    frame: Frame,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AnonymousSource {
+    Anonymous,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PublicationState {
+    Planned,
+    PublishedUncertain,
+}
+
 /// No Deserialize, wire factory, actor-name grant, or production enrollment.
 pub(super) struct TrustedControllerCaller {
+    lineages: Vec<super::selection::SelectedPlanLineage>,
+    history_source: Option<std::rc::Rc<dyn super::selection::LinkedHistorySource>>,
     root: PathBuf,
     plans: Vec<Plan>,
     inventory: PathBuf,
     catalog: Catalog,
 }
-fn disk<T: DeserializeOwned>(path: &Path, limit: usize) -> Result<T> {
-    let bytes = crate::read_fs::read_regular(path, limit)?;
-    Ok(serde_json::from_value(crate::strict_json::decode(&bytes)?)?)
+fn read_catalog(path: &Path) -> Result<Catalog> {
+    let bytes = crate::read_fs::read_regular(path, MIB)?;
+    let value = crate::strict_json::decode(&bytes)?;
+    match value.get("format_version") {
+        Some(version) => require(
+            version.as_u64() == Some(3)
+                && value
+                    .get("ownership_log_identity")
+                    .is_some_and(|v| v.is_object()),
+            "team_controller_inventory_version",
+        )?,
+        None => require(
+            value.get("ownership_log_identity").is_none(),
+            "team_controller_inventory_version",
+        )?,
+    }
+    Ok(serde_json::from_value(value)?)
 }
 fn save(path: &Path, value: &impl Serialize) -> Result<()> {
+    #[cfg(test)]
+    let mut timing = timing::Phases::new("inventory");
     let bytes = encode(value)?;
+    #[cfg(test)]
+    timing.mark(); // encode
     require(bytes.len() <= MIB, "team_controller_storage_limit")?;
     let parent = path
         .parent()
         .ok_or(crate::Error("team_controller_inventory"))?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(test)]
+    timing.mark(); // validation and temporary creation
     temp.write_all(&bytes)?;
+    #[cfg(test)]
+    timing.mark(); // write
     temp.as_file().sync_all()?;
+    #[cfg(test)]
+    timing.mark(); // file sync
     temp.persist(path).map_err(|e| e.error)?;
-    Ok(crate::platform::sync_directory(parent)?)
+    #[cfg(test)]
+    timing.mark(); // persist
+    let result = crate::platform::sync_directory(parent);
+    #[cfg(test)]
+    timing.mark(); // directory sync
+    Ok(result?)
 }
 impl TrustedControllerCaller {
     /// Test host selects the concrete fixture inventory, rather than accepting a
@@ -114,7 +285,19 @@ impl TrustedControllerCaller {
         plans: Vec<Plan>,
         create: bool,
     ) -> Result<Self> {
+        Self::controlled_linked(root, inventory, plans, vec![], None, create)
+    }
+    #[cfg(test)]
+    pub(super) fn controlled_linked(
+        root: &Path,
+        inventory: &Path,
+        plans: Vec<Plan>,
+        lineages: Vec<super::selection::SelectedPlanLineage>,
+        history_source: Option<std::rc::Rc<dyn super::selection::LinkedHistorySource>>,
+        create: bool,
+    ) -> Result<Self> {
         use std::os::unix::fs::OpenOptionsExt;
+        super::publication::experiment()?;
         let guard = WorkspaceGuard::existing(root, std::time::Duration::ZERO)?;
         require(
             !plans.is_empty() && plans.len() <= 16 && !inventory.starts_with(root),
@@ -147,7 +330,46 @@ impl TrustedControllerCaller {
             .iter()
             .map(|p| reference(Domain::Plan, p))
             .collect::<Result<Vec<_>>>()?;
+        require(
+            lineages.len() < 16
+                && lineages.iter().enumerate().all(|(i, edge)| {
+                    let (old, new) = edge.refs();
+                    plan_refs.contains(old)
+                        && plan_refs.contains(new)
+                        && (i == 0 || lineages[i - 1].refs().1 == old)
+                        && lineages[..i]
+                            .iter()
+                            .all(|prior| prior.refs().0 != new && prior.refs().1 != new)
+                }),
+            "team_controller_selection_binding",
+        )?;
+        let lineage_commitment = if lineages.is_empty() {
+            None
+        } else {
+            Some(n::raw_sha256(&encode(
+                &lineages.iter().map(|e| e.commitment()).collect::<Vec<_>>(),
+            )?))
+        };
+        let selected = if create {
+            None
+        } else {
+            Some(read_catalog(&inventory.join("catalog"))?)
+        };
+        let log_identity = if create {
+            Some(inventory::enroll(inventory)?)
+        } else {
+            selected
+                .as_ref()
+                .and_then(|c| c.ownership_log_identity.clone())
+        };
         let catalog = Catalog {
+            lineage_commitment,
+            format_version: if create {
+                Some(3)
+            } else {
+                selected.as_ref().and_then(|c| c.format_version)
+            },
+            ownership_log_identity: log_identity,
             root: guard.root().into(),
             root_identity: identity(root)?,
             directory_identity: identity(&dir)?,
@@ -163,28 +385,16 @@ impl TrustedControllerCaller {
                 "team_controller_inventory",
             )?;
             save(&inventory.join("catalog"), &catalog)?;
-            save(
-                &inventory.join("inventory"),
-                &Inventory {
-                    catalog_sha256: n::raw_sha256(&encode(&catalog)?),
-                    tip: None,
-                    leaves: vec![],
-                    temps: vec![],
-                    unpublished_holds: vec![],
-                    future_bytes: 0,
-                    future_frames: 0,
-                    native_holds: BTreeMap::new(),
-                    stop_bytes: STOP_BYTES,
-                    stop_frames: STOP_FRAMES,
-                },
-            )?;
+            inventory::initialize(inventory, &catalog)?;
         } else {
             require(
-                disk::<Catalog>(&inventory.join("catalog"), MIB)? == catalog,
+                selected.as_ref() == Some(&catalog),
                 "team_controller_inventory",
             )?;
         }
         Ok(Self {
+            lineages,
+            history_source,
             root: guard.root().into(),
             plans,
             inventory: inventory.into(),
@@ -205,8 +415,38 @@ pub(super) struct History {
     pub pending: Option<String>,
     inventory: Inventory,
 }
+impl History {
+    /// Charge retained T stage keys, not Claim hashes or current Role state.
+    pub(super) fn admissions_spent(&self) -> usize {
+        self.entries
+            .values()
+            .map(|e| &e.stage)
+            .chain(self.inventory.publication.as_ref().map(|p| &p.frame))
+            .filter(|f| f.phase == FramePhase::Stage)
+            .filter_map(|f| f.record.as_ref())
+            .filter(|r| r.claim.as_ref().is_some_and(|c| c.kind == ClaimKind::Admit))
+            .map(|r| &r.request.request_id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    }
+
+    pub(super) fn admission_gate(&self, record: &Record) -> Result<()> {
+        require(
+            !record
+                .claim
+                .as_ref()
+                .is_some_and(|c| c.kind == ClaimKind::Admit)
+                || self.entries.contains_key(&record.request.request_id)
+                || self.admissions_spent() < 4,
+            "team_controller_admission_limit",
+        )
+    }
+}
 pub(super) struct Journal {
     caller: TrustedControllerCaller,
+    log_poisoned: std::cell::Cell<bool>,
+    log_cursor: RefCell<Option<inventory::Cursor>>,
+    log_cache: RefCell<Option<inventory::Cached>>,
     // Parsed canonical data only, NEVER ownership or a saved-history shortcut.
     // Every load still rereads the full independent inventory and each selected
     // inode/byte hash. Complete causal validation precedes cache insertion.
@@ -236,14 +476,156 @@ impl Drop for StartPermit {
     }
 }
 impl Journal {
+    pub(super) fn selection_for_scope(
+        &self,
+        old: &ExactRef,
+        scope: &crate::coordination::native::LinkedSelectionScope,
+    ) -> Result<&super::selection::SelectedPlanLineage> {
+        let edge = self
+            .caller
+            .lineages
+            .iter()
+            .find(|edge| {
+                edge.refs().0 == old && edge.edge().plans().1.batch_ref == scope.new_batch_ref
+            })
+            .ok_or(crate::Error("team_controller_selection_unauthorized"))?;
+        edge.matches_scope(scope)?;
+        Ok(edge)
+    }
+    fn selection_edge(
+        &self,
+        prior: &Checkpoint,
+        next: &Checkpoint,
+    ) -> Result<&super::selection::SelectedPlanLineage> {
+        self.caller
+            .lineages
+            .iter()
+            .find(|e| e.refs() == (&prior.plan_ref, &next.plan_ref))
+            .ok_or(crate::Error("team_controller_selection_unauthorized"))
+    }
+    fn selection_record<'a>(
+        &'a self,
+        h: &History,
+        r: &Record,
+    ) -> Result<Option<&'a super::selection::SelectedPlanLineage>> {
+        if self.caller.lineages.is_empty() {
+            return Ok(None);
+        }
+        let JournalPayload::Checkpoint(payload) = &r.request.payload else {
+            return Ok(None);
+        };
+        if h.latest.as_ref().is_some_and(|prior| {
+            prior.plan_ref == r.checkpoint.plan_ref
+                && reference(Domain::Checkpoint, prior).as_ref()
+                    == Ok(&payload.previous_checkpoint_ref)
+        }) {
+            return Ok(None);
+        }
+        let prior = h
+            .entries
+            .values()
+            .filter_map(|e| e.stage.record.as_ref())
+            .find(|old| {
+                reference(Domain::Checkpoint, &old.checkpoint).as_ref()
+                    == Ok(&payload.previous_checkpoint_ref)
+            });
+        match prior {
+            Some(prior) if prior.checkpoint.plan_ref != r.checkpoint.plan_ref => self
+                .selection_edge(&prior.checkpoint, &r.checkpoint)
+                .map(Some),
+            _ => Ok(None),
+        }
+    }
+    fn history_selection(
+        &self,
+        edge: &super::selection::SelectedPlanLineage,
+        record: &Record,
+        guard: &WorkspaceGuard,
+        unit: &ControlUnit,
+    ) -> Result<()> {
+        let source = self.caller.history_source.as_ref().ok_or(crate::Error(
+            "team_controller_selection_history_unavailable",
+        ))?;
+        let proof = source.history(edge, guard, unit)?;
+        edge.matches_scope(proof.scope())?;
+        let (_, _, revision) = proof
+            .selection_records()
+            .ok_or(crate::Error("team_controller_selection_binding"))?;
+        require(
+            record.checkpoint.roles.iter().any(|r| {
+                r.caller == proof.scope().replacement && r.assignment_revision == revision
+            }),
+            "team_controller_selection_binding",
+        )
+    }
+    #[cfg(test)]
+    pub(super) fn test_inventory(&self) -> Result<serde_json::Value> {
+        serde_json::to_value(inventory::read(&self.caller.inventory, &self.caller.catalog)?.0)
+            .map_err(Into::into)
+    }
+    #[cfg(test)]
+    pub(super) fn test_log_open(&self, append: bool) -> Result<File> {
+        inventory::open(&self.caller.inventory, &self.caller.catalog, append)
+    }
+    #[cfg(test)]
+    pub(super) fn test_completed_defenses(&self, h: &History) -> Result<()> {
+        let prior = h.latest.as_ref().unwrap();
+        assert_eq!(
+            prior.phase,
+            Phase::Completed,
+            "actual confirmed completion is required"
+        );
+        let claim = h
+            .entries
+            .values()
+            .find_map(|e| e.stage.record.as_ref().and_then(|r| r.claim.clone()))
+            .unwrap();
+        for change in 0..8 {
+            let mut next = prior.clone();
+            match change {
+                0 => next.phase = Phase::Stopping,
+                1 => next.phase = Phase::Stopped,
+                2 => next.phase = Phase::Unknown,
+                3 => next.plan_ref.sha256 = "0".repeat(64),
+                4 => next.stop_requested = true,
+                5 => next.roles[0].evidence_refs.clear(),
+                6 => next.roles[2].verification_ref = None,
+                _ => {}
+            }
+            let record = super::effect::checkpoint_record(
+                prior,
+                next,
+                format!("completed-defense-{change}"),
+                h.time,
+                (change == 7).then(|| claim.clone()),
+                None,
+            )?;
+            assert_eq!(
+                self.transition(h, &record, true).unwrap_err().code(),
+                "team_controller_completed",
+                "sealed change={change}"
+            );
+        }
+        Ok(())
+    }
     pub(super) fn new(caller: TrustedControllerCaller) -> Self {
         Self {
             caller,
+            log_poisoned: std::cell::Cell::new(false),
+            log_cursor: RefCell::new(None),
+            log_cache: RefCell::new(None),
             validated: RefCell::new(BTreeMap::new()),
             gate: RefCell::new(None),
         }
     }
     pub(super) fn bind_gate(&self, gate: super::host::ExecutionGate) {
+        if let Some(original) = self.gate.borrow().as_ref() {
+            if !original.same(&gate) {
+                original.close();
+                gate.close();
+            }
+            return;
+        }
         *self.gate.borrow_mut() = Some(gate);
     }
     pub(super) fn root(&self) -> &Path {
@@ -259,6 +641,11 @@ impl Journal {
             .map(|(_, plan)| plan)
             .ok_or(crate::Error("team_controller_unauthorized"))
     }
+    /// Size bounds use every independently enrolled Plan, including replacement
+    /// Callers and keys. This is not authority to select any of them.
+    pub(super) fn selected_plan_bounds(&self) -> &[Plan] {
+        &self.caller.plans
+    }
     fn binding(&self, guard: &WorkspaceGuard) -> Result<()> {
         guard.validate_for(self.root())?;
         let c = &self.caller.catalog;
@@ -271,7 +658,7 @@ impl Journal {
                 && identity(&self.caller.inventory)? == c.inventory_identity
                 && w.workspace_id() == c.workspace.workspace_id
                 && w.epoch_id() == c.workspace.epoch_id
-                && disk::<Catalog>(&self.caller.inventory.join("catalog"), MIB)? == *c,
+                && read_catalog(&self.caller.inventory.join("catalog"))? == *c,
             "team_controller_inventory",
         )
     }
@@ -300,12 +687,85 @@ impl Journal {
         )?;
         Ok(file)
     }
-    fn save_inventory(&self, inventory: &Inventory) -> Result<()> {
-        save(&self.caller.inventory.join("inventory"), inventory)
+    fn publish_inventory(
+        &self,
+        inventory: &Inventory,
+        unit: &ControlUnit,
+        io: &impl OwnershipLogIo,
+    ) -> Result<()> {
+        require(
+            !self.log_poisoned.get(),
+            "team_controller_storage_uncertain",
+        )?;
+        inventory::publish(self, inventory, unit, io)
     }
     pub(super) fn load(&self, guard: &WorkspaceGuard) -> Result<History> {
+        let unit = ControlUnit::new(
+            std::time::Instant::now() + std::time::Duration::from_secs(3),
+            super::budget::SharedStop::new(),
+        )?;
+        self.load_with_unit(guard, &unit)
+    }
+    pub(super) fn load_with_unit(
+        &self,
+        guard: &WorkspaceGuard,
+        unit: &ControlUnit,
+    ) -> Result<History> {
+        unit.check()?;
+        require(
+            !self.log_poisoned.get(),
+            "team_controller_storage_uncertain",
+        )?;
         self.binding(guard)?;
-        let inventory: Inventory = disk(&self.caller.inventory.join("inventory"), MIB)?;
+        let inventory = if self.caller.catalog.format_version == Some(3) {
+            inventory::read_cached(self)?.0
+        } else {
+            require(
+                self.caller.catalog.format_version.is_none()
+                    && self.caller.catalog.ownership_log_identity.is_none(),
+                "team_controller_inventory_version",
+            )?;
+            let inventory_raw =
+                crate::read_fs::read_regular(&self.caller.inventory.join("inventory"), MIB)?;
+            let value = crate::strict_json::decode(&inventory_raw)?;
+            match value.get("format_version") {
+                None => require(
+                    value.get("publication").is_none(),
+                    "team_controller_inventory",
+                )?,
+                Some(v) => require(
+                    v.as_u64() == Some(2) && value.get("publication").is_some(),
+                    "team_controller_inventory_version",
+                )?,
+            }
+            serde_json::from_value::<Inventory>(value)?
+        };
+        let modern = matches!(inventory.format_version, Some(2 | 3));
+        if modern {
+            require(
+                inventory.temps.is_empty()
+                    && inventory.unpublished_holds.is_empty()
+                    && inventory.leaves.iter().all(|l| l.durable),
+                "team_controller_inventory",
+            )?;
+            let mut names = fs::read_dir(&self.caller.inventory)?
+                .take(4)
+                .map(|e| e.map(|e| e.file_name()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            names.sort();
+            require(
+                names
+                    == vec![
+                        std::ffi::OsString::from("catalog"),
+                        if inventory.format_version == Some(3) {
+                            "ownership.log".into()
+                        } else {
+                            "inventory".into()
+                        },
+                    ],
+                "team_controller_inventory",
+            )?;
+        }
         require(
             inventory.catalog_sha256 == n::raw_sha256(&encode(&self.caller.catalog)?)
                 && inventory.leaves.len() <= MAX_FRAMES
@@ -348,6 +808,56 @@ impl Journal {
             .chain(&inventory.temps)
             .map(|l| std::ffi::OsString::from(&l.name))
             .collect();
+        let mut leaves = inventory.leaves.clone();
+        let mut pending_raw = None;
+        if let Some(p) = &inventory.publication {
+            let raw = encode(&p.frame)?;
+            require(
+                modern
+                    && p.identity
+                        .device
+                        .parse::<u64>()
+                        .is_ok_and(|v| v.to_string() == p.identity.device)
+                    && p.identity
+                        .inode
+                        .parse::<u64>()
+                        .is_ok_and(|v| v > 0 && v.to_string() == p.identity.inode)
+                    && p.revision == leaves.len() as u64 + 1
+                    && p.revision <= MAX_FRAMES as u64
+                    && p.target == format!("{:06}.json", p.revision)
+                    && p.frame.revision == p.revision
+                    && p.frame.phase == p.phase
+                    && p.frame.request_ref == p.request_ref
+                    && p.frame.previous_ref == p.previous_ref
+                    && p.previous_ref == inventory.tip
+                    && raw.len() == p.bytes
+                    && p.bytes <= MIB
+                    && n::raw_sha256(&raw) == p.sha256
+                    && reference_bytes(Domain::Frame, &raw) == p.frame_ref,
+                "team_controller_inventory",
+            )?;
+            let path = self.root().join(DIRECTORY).join(&p.target);
+            match fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    let file = crate::platform::open_readonly(&path)?;
+                    require(
+                        frame_bytes(&file, &path, &p.identity)? == raw,
+                        "team_controller_inventory",
+                    )?;
+                    expected.push(p.target.clone().into());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            leaves.push(Leaf {
+                name: p.target.clone(),
+                identity: p.identity.clone(),
+                bytes: p.bytes,
+                sha256: p.sha256.clone(),
+                durable: false,
+            });
+            pending_raw = Some(raw);
+        }
         expected.push(".batch.lock".into());
         expected.sort();
         require(names == expected, "team_controller_inventory")?;
@@ -362,13 +872,20 @@ impl Journal {
         let mut tip = None;
         let mut bytes = 0usize;
         let mut validated = Vec::new();
-        for (index, leaf) in inventory.leaves.iter().enumerate() {
+        for (index, leaf) in leaves.iter().enumerate() {
             let path = self.root().join(DIRECTORY).join(&leaf.name);
-            require(
-                leaf.name == format!("{:06}.json", index + 1) && identity(&path)? == leaf.identity,
-                "team_controller_inventory",
-            )?;
-            let raw = crate::read_fs::read_regular(&path, MIB)?;
+            let raw = if index == inventory.leaves.len() {
+                pending_raw
+                    .clone()
+                    .ok_or(crate::Error("team_controller_inventory"))?
+            } else {
+                require(
+                    leaf.name == format!("{:06}.json", index + 1),
+                    "team_controller_inventory",
+                )?;
+                let file = crate::platform::open_readonly(&path)?;
+                frame_bytes(&file, &path, &leaf.identity)?
+            };
             require(
                 raw.len() == leaf.bytes && n::raw_sha256(&raw) == leaf.sha256,
                 "team_controller_inventory",
@@ -449,7 +966,19 @@ impl Journal {
                             && e.stage.revision + 1 == f.revision,
                         "team_controller_corrupt",
                     )?;
-                    e.confirmed = leaf.durable && inventory.leaves[index - 1].durable;
+                    e.confirmed = leaf.durable && leaves[index - 1].durable;
+                    let record = e.stage.record.as_ref().unwrap().clone();
+                    if let Some(prior) = &h.latest
+                        && prior.plan_ref != record.checkpoint.plan_ref
+                    {
+                        self.history_selection(
+                            self.selection_edge(prior, &record.checkpoint)?,
+                            &record,
+                            guard,
+                            unit,
+                        )?;
+                    }
+                    let e = h.entries.get_mut(&key).unwrap();
                     if e.confirmed {
                         h.latest = Some(e.stage.record.as_ref().unwrap().checkpoint.clone());
                     } else {
@@ -477,7 +1006,29 @@ impl Journal {
             bytes += temp.bytes;
         }
         require(
-            tip == inventory.tip && bytes <= MAX_BYTES,
+            tip == inventory
+                .publication
+                .as_ref()
+                .map(|p| p.frame_ref.clone())
+                .or_else(|| inventory.tip.clone())
+                && bytes <= MAX_BYTES
+                && (!modern
+                    || (bytes
+                        + inventory::storage_charge(&self.caller.inventory, &inventory)?
+                        + encode(&self.caller.catalog)?.len()
+                        + inventory.future_bytes
+                        + inventory.stop_bytes
+                        <= MAX_BYTES
+                        && leaves.len()
+                            + inventory.future_frames
+                            + inventory.stop_frames
+                            + usize::from(
+                                inventory
+                                    .publication
+                                    .as_ref()
+                                    .is_some_and(|p| p.phase == FramePhase::Stage),
+                            )
+                            <= MAX_FRAMES)),
             "team_controller_inventory",
         )?;
         self.validated.borrow_mut().extend(validated);
@@ -485,6 +1036,18 @@ impl Journal {
     }
     fn transition(&self, h: &History, r: &Record, sealed: bool) -> Result<()> {
         let c = &r.checkpoint;
+        if let Some(prior) = h.latest.as_ref().filter(|c| c.phase == Phase::Completed) {
+            let mut expected = prior.clone();
+            expected.revision = c.revision;
+            require(
+                *c == expected
+                    && r.claim.is_none()
+                    && r.cleanup_scope.is_none()
+                    && r.owner.is_none()
+                    && r.handle.is_none(),
+                "team_controller_completed",
+            )?;
+        }
         let plan = self.plan(&c.plan_ref)?;
         match (&r.request.operation, &r.request.payload) {
             (JournalOperation::Run, JournalPayload::Run(p)) => {
@@ -507,9 +1070,8 @@ impl Journal {
                 )?;
                 for e in h.entries.values() {
                     let old = e.stage.record.as_ref().unwrap();
-                    if old.request.operation != JournalOperation::Run {
-                        continue;
-                    }
+                    // Every retained selection participates, including an
+                    // unconfirmed linked checkpoint, not only public Run keys.
                     let prior = self.plan(&old.checkpoint.plan_ref)?;
                     require(
                         !(prior.workspace_binding == plan.workspace_binding
@@ -560,6 +1122,10 @@ impl Journal {
                         && p.cleanup_scope == r.cleanup_scope,
                     "team_controller_binding",
                 )?;
+                if prior.plan_ref != c.plan_ref {
+                    self.selection_transition(h, prior, r)?;
+                    return Ok(());
+                }
                 preserve(prior, c)?;
                 // The foundation has no native proof/decision mapper or live
                 // EffectPermit issuer. Refuse DTO-only progress/claims instead
@@ -583,13 +1149,8 @@ impl Journal {
                         "team_controller_binding",
                     )?;
                     require(
-                        c.report_intent_refs == prior.report_intent_refs
-                            && c.composition_vector_ref == prior.composition_vector_ref,
+                        c.report_intent_refs == prior.report_intent_refs,
                         "team_controller_binding",
-                    )?;
-                    require(
-                        c.phase != Phase::Completed,
-                        "team_controller_terminal_proof_required",
                     )?;
                 }
                 if let Some(owner) = &r.owner {
@@ -633,9 +1194,11 @@ impl Journal {
                 if r.request.operation == JournalOperation::Stop {
                     let mut expected = prior.clone();
                     expected.revision = c.revision;
-                    expected.phase = Phase::Stopping;
-                    expected.stop_requested = true;
-                    expected.next_gate = "owned-cleanup".into();
+                    if prior.phase != Phase::Completed {
+                        expected.phase = Phase::Stopping;
+                        expected.stop_requested = true;
+                        expected.next_gate = "owned-cleanup".into();
+                    }
                     require(*c == expected, "team_controller_binding")?;
                 } else {
                     let mut expected = prior.clone();
@@ -647,19 +1210,187 @@ impl Journal {
         }
         Ok(())
     }
+    fn selection_transition(&self, h: &History, prior: &Checkpoint, record: &Record) -> Result<()> {
+        let edge = self.selection_edge(prior, &record.checkpoint)?;
+        let (predecessor, replacement) = edge.edge().callers();
+        let old_role = prior
+            .roles
+            .iter()
+            .find(|r| &r.caller == predecessor)
+            .ok_or(crate::Error("team_controller_selection_binding"))?;
+        let mut expected = prior.clone();
+        expected.plan_ref = edge.refs().1.clone();
+        expected.revision = record.checkpoint.revision;
+        expected.next_gate = "linked-selection".into();
+        expected.roles.retain(|r| &r.caller != predecessor);
+        expected.roles.push(super::selection::pending_role(
+            replacement.clone(),
+            old_role
+                .assignment_revision
+                .checked_add(1)
+                .filter(|r| *r <= SAFE)
+                .ok_or(crate::Error("team_controller_overflow"))?,
+        ));
+        expected.roles.sort_by(|a, b| a.caller.cmp(&b.caller));
+        require(
+            record.checkpoint == expected
+                && !prior.stop_requested
+                && prior.owner_ref.is_some()
+                && !matches!(
+                    prior.phase,
+                    Phase::Completed | Phase::Stopped | Phase::Stopping
+                )
+                && record.handle.is_none()
+                && record.owner.is_none()
+                && record.claim.is_none()
+                && record.cleanup_scope.is_none(),
+            "team_controller_selection_binding",
+        )?;
+        // Original Handle and Owner remain tied to the actual confirmed Start;
+        // do not weaken schema::record's embedded Handle equality globally.
+        let start = h
+            .entries
+            .values()
+            .filter(|e| e.confirmed)
+            .filter_map(|e| e.stage.record.as_ref())
+            .find(|r| {
+                r.request.operation == JournalOperation::Run
+                    && r.handle.as_ref().is_some_and(|handle| {
+                        reference(Domain::Handle, handle).ok().as_ref() == prior.handle_ref.as_ref()
+                    })
+            })
+            .ok_or(crate::Error("team_controller_selection_binding"))?;
+        require(
+            h.entries
+                .values()
+                .filter(|e| e.confirmed)
+                .filter_map(|e| e.stage.record.as_ref().and_then(|r| r.owner.as_ref()))
+                .any(|o| {
+                    Some(&o.handle_ref) == prior.handle_ref.as_ref()
+                        && reference(Domain::Owner, o).ok().as_ref() == prior.owner_ref.as_ref()
+                        && start.claim.as_ref().is_some_and(|claim| {
+                            reference(Domain::Claim, claim).as_ref() == Ok(&o.start_claim_ref)
+                        })
+                }),
+            "team_controller_selection_binding",
+        )?;
+        let new = edge.edge().plans().1;
+        for entry in h.entries.values() {
+            let old = self.plan(&entry.stage.record.as_ref().unwrap().checkpoint.plan_ref)?;
+            require(
+                reference(Domain::Plan, old)? != *edge.refs().1
+                    && old.batch_ref != new.batch_ref
+                    && old.authorized_batch_vector_ref != new.authorized_batch_vector_ref,
+                "team_controller_selection_spent",
+            )?;
+        }
+        require(h.admissions_spent() < 4, "team_controller_admission_limit")
+    }
+    pub(super) fn stage_selection(
+        &self,
+        record: Record,
+        selection: &super::selection::SelectionStage<'_>,
+        unit: &ControlUnit,
+        io: &impl OwnershipLogIo,
+    ) -> Result<MutationResult> {
+        let (result, staged) = self.apply_inner(record, unit, io, None, None, Some(selection))?;
+        require(staged, "team_controller_storage_uncertain")?;
+        Ok(result)
+    }
+    pub(super) fn confirm_selection(
+        &self,
+        key: &str,
+        engine: &crate::coordination::native::NativeCoordination,
+        proof: &crate::coordination::native::LinkedSelectionProof,
+        now: u64,
+        unit: &ControlUnit,
+        io: &impl OwnershipLogIo,
+    ) -> Result<MutationResult> {
+        let guard = unit.guard(self.root())?;
+        let mut h = self.load_with_unit(&guard, unit)?;
+        let entry = h
+            .entries
+            .get(key)
+            .ok_or(crate::Error("team_controller_selection_binding"))?;
+        let stage = entry.stage.clone();
+        let edge = self
+            .selection_record(&h, stage.record.as_ref().unwrap())?
+            .ok_or(crate::Error("team_controller_selection_binding"))?;
+        edge.matches_scope(proof.scope())?;
+        let (_, _, revision) = proof
+            .selection_records()
+            .ok_or(crate::Error("team_controller_selection_binding"))?;
+        require(
+            stage
+                .record
+                .as_ref()
+                .unwrap()
+                .checkpoint
+                .roles
+                .iter()
+                .any(|r| {
+                    r.caller == proof.scope().replacement && r.assignment_revision == revision
+                }),
+            "team_controller_selection_binding",
+        )?;
+        self.history_selection(edge, stage.record.as_ref().unwrap(), &guard, unit)?;
+        proof
+            .validate_with_guard(
+                engine,
+                &guard,
+                now,
+                &crate::coordination::native::EffectBudget::new(
+                    unit.deadline(),
+                    unit.stop().flag(),
+                )?,
+            )
+            .map_err(|_| crate::Error("team_controller_native_unknown"))?;
+        require(
+            h.pending.as_ref().is_none_or(|pending| pending == key),
+            "team_controller_storage_uncertain",
+        )?;
+        self.confirm(&mut h, stage, &guard, unit, io)
+    }
+    /// Explicit exact confirmation returns DATA only, including after owner loss.
+    /// It still requires the independently selected lineage/K history source.
+    pub(super) fn confirm_selection_data(
+        &self,
+        key: &str,
+        unit: &ControlUnit,
+        io: &impl OwnershipLogIo,
+    ) -> Result<MutationResult> {
+        let guard = unit.guard(self.root())?;
+        let mut h = self.load_with_unit(&guard, unit)?;
+        let stage = h
+            .entries
+            .get(key)
+            .ok_or(crate::Error("team_controller_selection_binding"))?
+            .stage
+            .clone();
+        let edge = self
+            .selection_record(&h, stage.record.as_ref().unwrap())?
+            .ok_or(crate::Error("team_controller_selection_binding"))?;
+        self.history_selection(edge, stage.record.as_ref().unwrap(), &guard, unit)?;
+        require(
+            h.pending.as_ref().is_none_or(|pending| pending == key),
+            "team_controller_storage_uncertain",
+        )?;
+        self.confirm(&mut h, stage, &guard, unit, io)
+    }
     pub(super) fn apply(
         &self,
         record: Record,
         unit: &ControlUnit,
-        io: &impl EvidenceIo,
+        io: &impl OwnershipLogIo,
     ) -> Result<MutationResult> {
-        self.apply_inner(record, unit, io, None, None).map(|v| v.0)
+        self.apply_inner(record, unit, io, None, None, None)
+            .map(|v| v.0)
     }
     pub(super) fn native_checkpoint(
         &self,
         checkpoint: &super::effect::InternalOperationCheckpoint<'_>,
         unit: &ControlUnit,
-        io: &impl EvidenceIo,
+        io: &impl OwnershipLogIo,
     ) -> Result<(MutationResult, bool)> {
         let (bytes, frames) = checkpoint.reservation();
         self.apply_inner(
@@ -668,6 +1399,7 @@ impl Journal {
             io,
             Some((bytes, frames)),
             Some(checkpoint),
+            None,
         )
     }
     pub(super) fn start(
@@ -676,7 +1408,7 @@ impl Journal {
         secret: [u8; 32],
         owner_outcome: &Record,
         unit: &ControlUnit,
-        io: &impl EvidenceIo,
+        io: &impl OwnershipLogIo,
     ) -> Result<(MutationResult, Option<StartPermit>)> {
         let claim = record
             .claim
@@ -693,13 +1425,15 @@ impl Journal {
         )?;
         let future = size_pair(owner_outcome)?;
         let limits = &self.plan(&record.checkpoint.plan_ref)?.limits;
+        super::budget::enroll_limits(limits)?;
         let deadline = unit
             .deadline()
             .checked_sub(std::time::Duration::from_millis(limits.start_wait_ms))
             .and_then(|start| start.checked_add(std::time::Duration::from_millis(limits.batch_ms)))
             .ok_or(crate::Error("team_controller_deadline"))?;
-        let (result, fresh) = self.apply_inner(record, unit, io, Some((future, 2)), None)?;
+        let (result, fresh) = self.apply_inner(record, unit, io, Some((future, 2)), None, None)?;
         let permit = if fresh && result.durability == Durability::Committed {
+            unit.check()?;
             Some(StartPermit {
                 handle,
                 claim,
@@ -717,13 +1451,16 @@ impl Journal {
         &self,
         record: Record,
         unit: &ControlUnit,
-        io: &impl EvidenceIo,
+        io: &impl OwnershipLogIo,
         future: Option<(usize, usize)>,
         seal: Option<&super::effect::InternalOperationCheckpoint<'_>>,
+        selection: Option<&super::selection::SelectionStage<'_>>,
     ) -> Result<(MutationResult, bool)> {
-        let result = self.apply_checked(record, unit, io, future, seal);
+        let result = self.apply_checked(record, unit, io, future, seal, selection);
         let uncertain = match &result {
-            Ok((r, _)) => r.durability != Durability::Committed,
+            Ok((r, fresh)) => {
+                r.durability != Durability::Committed && !(selection.is_some() && *fresh)
+            }
             Err(e) => e.code() != "team_controller_uncreated",
         };
         if uncertain && let Some(gate) = self.gate.borrow().as_ref() {
@@ -735,9 +1472,10 @@ impl Journal {
         &self,
         record: Record,
         unit: &ControlUnit,
-        io: &impl EvidenceIo,
+        io: &impl OwnershipLogIo,
         future: Option<(usize, usize)>,
         seal: Option<&super::effect::InternalOperationCheckpoint<'_>>,
+        selection: Option<&super::selection::SelectionStage<'_>>,
     ) -> Result<(MutationResult, bool)> {
         let sealed = seal.is_some();
         schema::request(&record.request)?;
@@ -746,7 +1484,15 @@ impl Journal {
             "team_controller_unauthorized",
         )?;
         let guard = unit.guard(self.root())?;
-        let mut h = self.load(&guard)?;
+        let mut h = self.load_with_unit(&guard, unit)?;
+        require(
+            h.inventory.format_version == Some(3),
+            "team_controller_legacy_read_only",
+        )?;
+        require(
+            !self.log_poisoned.get(),
+            "team_controller_storage_uncertain",
+        )?;
         if let Some(e) = h.entries.get(&record.request.request_id) {
             require(
                 e.stage.record.as_ref().unwrap().request == record.request,
@@ -761,6 +1507,13 @@ impl Journal {
                 "team_controller_storage_uncertain",
             )?;
             let stage = e.stage.clone();
+            if self
+                .selection_record(&h, stage.record.as_ref().unwrap())?
+                .is_some()
+            {
+                require(e.confirmed, "team_controller_selection_proof_required")?;
+                return result(&h, &stage, Durability::Committed).map(|v| (v, false));
+            }
             return self
                 .confirm(&mut h, stage, &guard, unit, io)
                 .map(|v| (v, false));
@@ -782,10 +1535,31 @@ impl Journal {
             "team_controller_overflow",
         )?;
         schema::record(&record, self.plan(&record.checkpoint.plan_ref)?)?;
+        if self.selection_record(&h, &record)?.is_some() {
+            let selected =
+                selection.ok_or(crate::Error("team_controller_selection_proof_required"))?;
+            selected.validate(&guard, unit)?;
+            require(
+                selected.edge().refs().1 == &record.checkpoint.plan_ref,
+                "team_controller_selection_binding",
+            )?;
+            let predecessor = selected.edge().edge().callers().0;
+            require(
+                h.latest.as_ref().is_some_and(|c| {
+                    c.roles.iter().any(|r| {
+                        &r.caller == predecessor && r.assignment_revision == selected.revision()
+                    })
+                }),
+                "team_controller_selection_binding",
+            )?;
+        } else {
+            require(selection.is_none(), "team_controller_selection_binding")?;
+        }
         if let Some(seal) = seal {
             seal.validate(&guard, unit)?;
         }
         self.transition(&h, &record, sealed)?;
+        h.admission_gate(&record)?;
         let stage = Frame {
             contract: CONTRACT.into(),
             authority_id: record.request.authority_id.clone(),
@@ -801,6 +1575,48 @@ impl Journal {
         let confirm = confirmation(&stage)?;
         let pair_bytes = encode(&stage)?.len() + encode(&confirm)?.len();
         let inventory_before = h.inventory.clone();
+        if let Some(proof) = seal {
+            // validate() already checked this actual K projection under this
+            // same guard. Only unused future work is settled; retained bytes,
+            // unresolved publication and unknown native holds are untouched.
+            for role in &stage.record.as_ref().unwrap().checkpoint.roles {
+                if proof.settles(&role.caller) {
+                    let key = n::raw_sha256(&encode(&role.caller)?);
+                    if let Some(hold) = h.inventory.native_holds.remove(&key) {
+                        h.inventory.future_bytes = h
+                            .inventory
+                            .future_bytes
+                            .checked_sub(hold.bytes)
+                            .ok_or(crate::Error("team_controller_inventory"))?;
+                        h.inventory.future_frames = h
+                            .inventory
+                            .future_frames
+                            .checked_sub(hold.frames)
+                            .ok_or(crate::Error("team_controller_inventory"))?;
+                    }
+                }
+            }
+        }
+        if let Some(selected) = selection {
+            let key = n::raw_sha256(&encode(selected.edge().edge().callers().0)?);
+            if h.inventory.native_holds.contains_key(&key) {
+                require(
+                    selected.no_execution(),
+                    "team_controller_selection_hold_unsettled",
+                )?;
+                let hold = h.inventory.native_holds.remove(&key).unwrap();
+                h.inventory.future_bytes = h
+                    .inventory
+                    .future_bytes
+                    .checked_sub(hold.bytes)
+                    .ok_or(crate::Error("team_controller_inventory"))?;
+                h.inventory.future_frames = h
+                    .inventory
+                    .future_frames
+                    .checked_sub(hold.frames)
+                    .ok_or(crate::Error("team_controller_inventory"))?;
+            }
+        }
         if let Some((mut future, mut frames)) = future {
             if sealed {
                 let record = stage.record.as_ref().unwrap();
@@ -906,11 +1722,11 @@ impl Journal {
         }
         self.preflight(&h, &stage, &confirm)?;
         unit.check()?;
-        let durable = match self.append(&mut h, &stage, &guard, io) {
+        let durable = match self.append(&mut h, &stage, &guard, unit, io) {
             Err(e) if e.code() == "team_controller_uncreated" => {
                 // The append proved the selected directory is unchanged: no
                 // target or temp was created. Roll back only this run's charge.
-                self.save_inventory(&inventory_before)?;
+                h.inventory = inventory_before;
                 return Err(e);
             }
             other => other?,
@@ -918,6 +1734,9 @@ impl Journal {
         unit.check()?;
         if !durable {
             return Ok((result(&h, &stage, Durability::DurabilityUncertain)?, false));
+        }
+        if selection.is_some() {
+            return Ok((result(&h, &stage, Durability::DurabilityUncertain)?, true));
         }
         self.confirm(&mut h, stage, &guard, unit, io)
             .map(|v| (v, true))
@@ -927,7 +1746,11 @@ impl Journal {
         let b = encode(confirm)?.len();
         // Size-only immutable cache, not a journal/accounting snapshot. Include
         // worst-case ASCII escaping and a future non-null causal tip.
-        let metadata = 2 * inventory_bound()? + encode(&self.caller.catalog)?.len();
+        let metadata = inventory::storage_charge(&self.caller.inventory, &h.inventory)?
+            + encode(&self.caller.catalog)?.len()
+            + a
+            + b
+            + 3 * 4096;
         let retained: usize = h
             .inventory
             .leaves
@@ -941,12 +1764,7 @@ impl Journal {
                 && h.inventory.temps.len() < 16
                 && h.frames as usize + 2 + h.inventory.stop_frames + h.inventory.future_frames
                     <= MAX_FRAMES
-                && retained
-                    + a * 2
-                    + b
-                    + metadata
-                    + h.inventory.stop_bytes
-                    + h.inventory.future_bytes
+                && retained + a + b + metadata + h.inventory.stop_bytes + h.inventory.future_bytes
                     <= MAX_BYTES,
             "team_controller_storage_limit",
         )
@@ -956,113 +1774,140 @@ impl Journal {
         h: &mut History,
         frame: &Frame,
         guard: &WorkspaceGuard,
-        io: &impl EvidenceIo,
+        unit: &ControlUnit,
+        io: &impl OwnershipLogIo,
     ) -> Result<bool> {
+        #[cfg(test)]
+        let _timing_scope = timing::Scope::append(
+            frame.revision,
+            match frame.phase {
+                FramePhase::Stage => "stage",
+                FramePhase::Confirm => "confirm",
+            },
+        );
         guard.validate_for(self.root())?;
         require(
-            h.inventory.temps.len() < 16,
-            "team_controller_storage_limit",
+            h.inventory.format_version == Some(3)
+                && (h.inventory.publication.is_none()
+                    || (frame.phase == FramePhase::Confirm
+                        && h.inventory
+                            .publication
+                            .as_ref()
+                            .is_some_and(|p| p.phase == FramePhase::Stage)))
+                && h.inventory.temps.is_empty(),
+            "team_controller_storage_uncertain",
         )?;
         let bytes = encode(frame)?;
         let name = format!("{:06}.json", frame.revision);
         let dir = self.root().join(DIRECTORY);
-        if let Some(hold) = h
-            .inventory
-            .unpublished_holds
-            .iter()
-            .find(|h| h.name == name)
-        {
-            require(
-                hold.bytes == bytes.len() && hold.sha256 == n::raw_sha256(&bytes),
-                "team_controller_storage_uncertain",
-            )?;
-        } else {
-            require(
-                h.inventory.unpublished_holds.is_empty(),
-                "team_controller_storage_uncertain",
-            )?;
-            h.inventory.unpublished_holds.push(Hold {
-                name: name.clone(),
-                bytes: bytes.len(),
-                sha256: n::raw_sha256(&bytes),
-            });
-        }
-        self.save_inventory(&h.inventory)?;
-        let mut temp = match io.temporary(&dir) {
-            Ok(temp) => temp,
-            Err(error) => {
-                let mut actual: Vec<_> = fs::read_dir(&dir)?
-                    .take(MAX_FRAMES + 16 + 2)
-                    .map(|e| e.map(|e| e.file_name()))
-                    .collect::<std::io::Result<_>>()?;
-                let mut expected: Vec<_> = h
-                    .inventory
-                    .leaves
-                    .iter()
-                    .chain(&h.inventory.temps)
-                    .map(|l| std::ffi::OsString::from(&l.name))
-                    .collect();
-                expected.push(".batch.lock".into());
-                actual.sort();
-                expected.sort();
-                if actual == expected {
-                    return Err(crate::Error("team_controller_uncreated"));
-                }
-                return Err(error.into());
-            }
-        };
-        let temp_name = temp
-            .path()
-            .file_name()
-            .unwrap()
-            .to_str()
-            .ok_or(crate::Error("team_controller_inventory"))?
-            .to_owned();
-        let stamp = identity(temp.path())?;
-        h.inventory.temps.push(Leaf {
-            name: temp_name.clone(),
-            identity: stamp.clone(),
+        let log_path = self.caller.inventory.join("ownership.log");
+        let before = fs::metadata(&log_path)?.len();
+        let mut file = super::publication::anonymous(&dir)?;
+        let stamp = file_identity(&file)?;
+        h.inventory.publication = Some(PublicationEntry {
+            revision: frame.revision,
+            phase: frame.phase,
+            request_ref: frame.request_ref.clone(),
+            frame_ref: reference_bytes(Domain::Frame, &bytes),
+            previous_ref: frame.previous_ref.clone(),
+            target: name.clone(),
             bytes: bytes.len(),
             sha256: n::raw_sha256(&bytes),
-            durable: false,
+            identity: stamp.clone(),
+            source: AnonymousSource::Anonymous,
+            state: PublicationState::Planned,
+            frame: frame.clone(),
         });
-        self.save_inventory(&h.inventory)?;
-        let publication = (|| -> std::io::Result<()> {
-            io.write(temp.as_file_mut(), &bytes)?;
-            io.sync_file(temp.as_file())?;
-            io.link(temp.path(), &dir.join(&name))?;
-            io.sync_dir(&dir)
+        unit.check()?;
+        if let Err(error) = self.publish_inventory(&h.inventory, unit, io) {
+            // A failed replacement can leave either valid old/new data. Only an
+            // unchanged old snapshot and still-unlinked owned fd prove no intent
+            // was published. Never reclaim a lost persisted anonymous intent.
+            if frame.phase == FramePhase::Stage
+                && !self.log_poisoned.get()
+                && fs::metadata(&log_path)?.len() == before
+                && file.metadata()?.nlink() == 0
+                && !dir.join(&name).exists()
+            {
+                return Err(
+                    if matches!(
+                        error.code(),
+                        "team_controller_storage_limit"
+                            | "team_controller_deadline"
+                            | "team_controller_stopped"
+                    ) {
+                        error
+                    } else {
+                        crate::Error("team_controller_uncreated")
+                    },
+                );
+            }
+            return Err(error);
+        }
+        unit.check()?;
+        let publication = (|| -> Result<()> {
+            #[cfg(test)]
+            let mut timing = timing::Phases::new("frame");
+            io.write(&mut file, &bytes)?;
+            #[cfg(test)]
+            timing.mark(); // write
+            unit.check()?;
+            super::publication::barrier!(frame.revision, "frame_file", io.sync_file(&file))?;
+            #[cfg(test)]
+            timing.mark(); // file sync
+            unit.check()?;
+            require(
+                file_identity(&file)? == stamp && file.metadata()?.len() == bytes.len() as u64,
+                "team_controller_identity",
+            )?;
+            let mut actual = vec![0; bytes.len()];
+            std::os::unix::fs::FileExt::read_exact_at(&file, &mut actual, 0)?;
+            require(actual == bytes, "team_controller_corrupt")?;
+            super::publication::link(&file, &dir.join(&name))?;
+            #[cfg(test)]
+            timing.mark(); // link
+            unit.check()?;
+            let result =
+                super::publication::barrier!(frame.revision, "frame_dir", io.sync_dir(&dir));
+            #[cfg(test)]
+            timing.mark(); // directory sync
+            Ok(result?)
         })();
         let final_path = dir.join(&name);
         let created = final_path.exists();
         if created {
             require(
-                identity(&final_path)? == stamp
-                    && crate::read_fs::read_regular(&final_path, MIB)? == bytes,
+                frame_bytes(&file, &final_path, &stamp)? == bytes,
                 "team_controller_corrupt",
             )?;
         }
-        let cleaned = io.cleanup(temp).is_ok();
-        if cleaned {
-            h.inventory.temps.retain(|l| l.name != temp_name);
+        if let Err(error) = publication {
+            if error.code() == "team_controller_publication_unsupported" {
+                return Err(error);
+            }
+            // The original planned entry remains a conservative ownership fence
+            // even if this failure's outcome update itself becomes uncertain.
+            return Ok(false);
         }
-        if !created {
-            self.save_inventory(&h.inventory)?;
-            return Err(crate::Error("team_controller_storage_uncertain"));
-        }
-        let durable = publication.is_ok();
+        unit.check()?;
+        require(created, "team_controller_storage_uncertain")?;
         h.inventory.leaves.push(Leaf {
             name: name.clone(),
             identity: stamp,
             bytes: bytes.len(),
             sha256: n::raw_sha256(&bytes),
-            durable,
+            durable: true,
         });
-        h.inventory.unpublished_holds.retain(|v| v.name != name);
+        h.inventory.publication = None;
         h.inventory.tip = Some(reference(Domain::Frame, frame)?);
-        self.save_inventory(&h.inventory)?;
         h.frames += 1;
-        Ok(durable)
+        // A stage's durable outcome is combined with the confirm's ownership
+        // save. A confirm must durably publish its final external outcome now.
+        if frame.phase == FramePhase::Confirm {
+            self.publish_inventory(&h.inventory, unit, io)?;
+            unit.check()?;
+        }
+        Ok(true)
     }
     fn confirm(
         &self,
@@ -1070,33 +1915,51 @@ impl Journal {
         stage: Frame,
         guard: &WorkspaceGuard,
         unit: &ControlUnit,
-        io: &impl EvidenceIo,
+        io: &impl OwnershipLogIo,
     ) -> Result<MutationResult> {
-        // Replays use the exact retained decision, before CAS/time/readiness. They
-        // cannot reconstruct a live start/effect permit.
-        let end = (stage.revision as usize + 1).min(h.inventory.leaves.len());
-        for index in (stage.revision - 1) as usize..end {
+        // Only this exact pending key can explicitly resync a linked inode.
+        // Missing anonymous inodes are never recreated, even from frozen bytes.
+        if let Some(p) = h.inventory.publication.clone() {
             unit.check()?;
-            let leaf = &h.inventory.leaves[index];
-            // A selected durable witness already proves this exact immutable
-            // leaf. Only unresolved durability needs an explicit resync.
-            if leaf.durable {
-                continue;
+            let path = self.root().join(DIRECTORY).join(&p.target);
+            let file = io
+                .open_for_sync(&path)
+                .map_err(|_| crate::Error("team_controller_storage_uncertain"))?;
+            require(
+                frame_bytes(&file, &path, &p.identity)? == encode(&p.frame)?,
+                "team_controller_inventory",
+            )?;
+            unit.check()?;
+            super::publication::barrier!(p.revision, "recovery_file", io.sync_file(&file))?;
+            unit.check()?;
+            super::publication::barrier!(
+                p.revision,
+                "recovery_dir",
+                io.sync_dir(&self.root().join(DIRECTORY))
+            )?;
+            unit.check()?;
+            require(
+                frame_bytes(&file, &path, &p.identity)? == encode(&p.frame)?,
+                "team_controller_inventory",
+            )?;
+            h.inventory.leaves.push(Leaf {
+                name: p.target,
+                identity: p.identity,
+                bytes: p.bytes,
+                sha256: p.sha256,
+                durable: true,
+            });
+            h.inventory.tip = Some(p.frame_ref);
+            h.inventory.publication = None;
+            if p.phase == FramePhase::Confirm {
+                self.publish_inventory(&h.inventory, unit, io)?;
+                unit.check()?;
             }
-            let relative = Path::new(DIRECTORY).join(&leaf.name);
-            let bytes = crate::read_fs::read_regular(&self.root().join(&relative), MIB)?;
-            if storage::confirm_existing_with(guard, &relative, &bytes, io)?
-                != storage::Delivery::Committed
-            {
-                return result(h, &stage, Durability::DurabilityUncertain);
-            }
-            h.inventory.leaves[index].durable = true;
-            self.save_inventory(&h.inventory)?;
         }
         unit.check()?;
         if h.frames == stage.revision {
             let confirm = confirmation(&stage)?;
-            let durable = self.append(h, &confirm, guard, io)?;
+            let durable = self.append(h, &confirm, guard, unit, io)?;
             unit.check()?;
             return result(
                 h,
@@ -1113,7 +1976,7 @@ impl Journal {
     pub(super) fn lookup(&self, key: &str, unit: &ControlUnit) -> Result<Option<MutationResult>> {
         schema::id(key)?;
         let guard = unit.guard(self.root())?;
-        let h = self.load(&guard)?;
+        let h = self.load_with_unit(&guard, unit)?;
         unit.check()?;
         h.entries
             .get(key)
@@ -1137,7 +2000,7 @@ impl Journal {
         unit: &ControlUnit,
     ) -> Result<StatusView> {
         let guard = unit.guard(self.root())?;
-        let h = self.load(&guard)?;
+        let h = self.load_with_unit(&guard, unit)?;
         let c = h
             .latest
             .ok_or(crate::Error("team_controller_authority_unknown"))?;
@@ -1216,7 +2079,7 @@ impl Journal {
         )?;
         query.handle_ref.validate()?;
         let guard = unit.guard(self.root())?;
-        let h = self.load(&guard)?;
+        let h = self.load_with_unit(&guard, unit)?;
         let handle = h
             .entries
             .values()
@@ -1229,7 +2092,7 @@ impl Journal {
         self.status(&handle, owner, unit)
     }
 }
-fn preserve(prior: &Checkpoint, next: &Checkpoint) -> Result<()> {
+pub(super) fn preserve(prior: &Checkpoint, next: &Checkpoint) -> Result<()> {
     require(
         prior.plan_ref == next.plan_ref
             && prior.handle_ref == next.handle_ref
@@ -1335,6 +2198,8 @@ fn inventory_bound() -> Result<usize> {
                 durable: false,
             };
             let maximum = Inventory {
+                format_version: Some(2),
+                publication: None,
                 catalog_sha256: "f".repeat(64),
                 tip: Some(ExactRef {
                     id: "f".repeat(64),
@@ -1364,7 +2229,9 @@ fn inventory_bound() -> Result<usize> {
                 stop_bytes: MAX_BYTES,
                 stop_frames: MAX_FRAMES,
             };
-            Ok(encode(&maximum)?.len())
+            // A pending canonical frame plus its bounded identity/hash/target
+            // fields must fit both the current inventory and its replacement.
+            Ok(encode(&maximum)?.len() + MIB + 4096)
         })
         .clone()
 }

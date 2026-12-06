@@ -125,6 +125,14 @@ pub(super) fn cleanup_schedule() -> Vec<CleanupCall> {
 pub(super) fn cleanup_bound() -> Duration {
     cleanup_schedule().iter().map(|c| c.allowance()).sum()
 }
+/// This enrollment currently qualifies only the original control/wait schedule.
+/// A smaller serialized limit is not permission to run the maximum schedule.
+pub(super) fn enroll_limits(limits: &Limits) -> Result<()> {
+    require(
+        limits.control_call_ms == 3000 && limits.stop_wait_ms == 5000,
+        "team_controller_limits_unenrolled",
+    )
+}
 pub(super) fn admit_floor(limits: &Limits) -> Result<Duration> {
     let floor = Duration::from_millis(limits.admit_wait_ms)
         .checked_add(cleanup_bound())

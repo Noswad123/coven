@@ -1,6 +1,80 @@
 use super::*;
 use crate::handoff_reporting::native::tests::prepared;
 use std::cell::Cell;
+use std::io::Write;
+
+#[test]
+fn reconcile_snapshot_cas_race_and_expired_budget_publish_nothing() {
+    let f = Fixture::new();
+    f.prepare();
+    let guard = f.guard();
+    let mut request = f.request();
+    request.request_id = "reconcile".into();
+    request.expected_revision = 2;
+    request.operation = Operation::Reconcile(IntentSelector {
+        intent_ref: f.intent().reference().unwrap(),
+    });
+    let snapshot = f.journal.reconcile_snapshot(&request, &guard).unwrap();
+    let mut other = request.clone();
+    other.request_id = "intervening".into();
+    f.journal
+        .apply(
+            &other,
+            Some(f.intent()),
+            None,
+            &guard,
+            &storage::SystemEvidenceIo,
+        )
+        .unwrap();
+    let budget = super::super::transport::CallBudget::new(
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert_eq!(
+        f.journal
+            .reconcile_commit(
+                &request,
+                snapshot,
+                None,
+                &guard,
+                &storage::SystemEvidenceIo,
+                &budget
+            )
+            .unwrap_err()
+            .code(),
+        "revision_conflict"
+    );
+    assert_eq!(f.journal.head(&guard).unwrap().0, 4);
+    assert_eq!(
+        f.journal.lookup("reconcile", &guard).unwrap().outcome,
+        "not_found"
+    );
+    request.expected_revision = 4;
+    let snapshot = f.journal.reconcile_snapshot(&request, &guard).unwrap();
+    let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let budget = super::super::transport::CallBudget::new(
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+        stopped.clone(),
+    )
+    .unwrap();
+    stopped.store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(
+        f.journal
+            .reconcile_commit(
+                &request,
+                snapshot,
+                None,
+                &guard,
+                &storage::SystemEvidenceIo,
+                &budget
+            )
+            .unwrap_err()
+            .code(),
+        "native_reporting_cancelled"
+    );
+    assert_eq!(f.journal.head(&guard).unwrap().0, 4);
+}
 
 struct Fixture {
     root: tempfile::TempDir,
@@ -79,6 +153,7 @@ impl Fixture {
         self.journal = Journal::new(KnownOwnership {
             directory: self.owner.path().into(),
             catalog,
+            uncertain: Cell::new(false),
         });
     }
 }
@@ -541,11 +616,24 @@ fn settlement_preempted_after_exact_stage_retains_pending_fence_and_recovery_is_
         Arc,
         atomic::{AtomicBool, Ordering},
     };
-    struct StopAfterStage(Arc<AtomicBool>);
+    struct StopAfterStage(Arc<AtomicBool>, Cell<bool>);
     impl EvidenceIo for StopAfterStage {
+        fn write(&self, file: &mut fs::File, bytes: &[u8]) -> std::io::Result<()> {
+            let v: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+            self.1.set(
+                v["leaves"]
+                    .as_array()
+                    .is_some_and(|leaves| leaves.len() == 5)
+                    && v["holds"] == serde_json::json!([])
+                    && v["temps"] == serde_json::json!([]),
+            );
+            file.write_all(bytes)
+        }
         fn sync_dir(&self, path: &Path) -> std::io::Result<()> {
             crate::platform::sync_directory(path)?;
-            self.0.store(true, Ordering::Release);
+            if self.1.get() {
+                self.0.store(true, Ordering::Release);
+            }
             Ok(())
         }
     }
@@ -595,7 +683,7 @@ fn settlement_preempted_after_exact_stage_retains_pending_fence_and_recovery_is_
             Some(intent),
             None,
             &f.guard(),
-            &StopAfterStage(stopped),
+            &StopAfterStage(stopped, Cell::new(false)),
             Some(&budget),
         )
         .unwrap_err();

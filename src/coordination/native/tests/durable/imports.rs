@@ -239,6 +239,43 @@ fn runtime_profile_with_reader(
     selected_worker_build: Option<ExactRef>,
     wrap: impl FnOnce(Box<dyn SelectedRead>) -> Box<dyn SelectedRead>,
 ) -> NativeProfile {
+    try_runtime_profile_with_reader(
+        rootpath,
+        workspace,
+        name,
+        producer,
+        selected_worker_build,
+        wrap,
+    )
+    .unwrap()
+}
+fn try_runtime_profile_with_reader(
+    rootpath: &Path,
+    workspace: Workspace,
+    name: &str,
+    producer: ReceiptResponseProducer,
+    selected_worker_build: Option<ExactRef>,
+    wrap: impl FnOnce(Box<dyn SelectedRead>) -> Box<dyn SelectedRead>,
+) -> crate::Result<NativeProfile> {
+    try_runtime_profile_with_attempt(
+        rootpath,
+        workspace,
+        name,
+        producer,
+        selected_worker_build,
+        wrap,
+        None,
+    )
+}
+fn try_runtime_profile_with_attempt(
+    rootpath: &Path,
+    workspace: Workspace,
+    name: &str,
+    producer: ReceiptResponseProducer,
+    selected_worker_build: Option<ExactRef>,
+    wrap: impl FnOnce(Box<dyn SelectedRead>) -> Box<dyn SelectedRead>,
+    attempt: Option<AttemptSelection>,
+) -> crate::Result<NativeProfile> {
     let chain = read_owned(&rootpath.join(format!("runtime-{name}.json"))).unwrap();
     let root = File::open(rootpath.join(format!("store-{name}"))).unwrap();
     let store = StoreBinding {
@@ -286,7 +323,7 @@ fn runtime_profile_with_reader(
             name: name.into(),
             producer: producer.clone(),
         }))),
-        AttemptSelection {
+        attempt.unwrap_or_else(|| AttemptSelection {
             reserve: chain["reserve_request"].clone(),
             admit: (!chain["admit_request"].is_null()).then(|| chain["admit_request"].clone()),
             cancellations: if chain["cancel_request"].is_null() {
@@ -296,10 +333,9 @@ fn runtime_profile_with_reader(
             },
             source_manifest_ref: serde_json::from_value(chain["source_manifest_ref"].clone())
                 .unwrap(),
-        },
+        }),
         Box::new(Approval),
     )
-    .unwrap()
 }
 
 fn install(d: &mut DurableFixture, create: bool) {
@@ -501,9 +537,14 @@ fn import(
         active: RefCell::new(None),
     };
     let result = d.f.engine.import_with(h, e, &owned);
-    let mut checkpoint = d.disk.evidence().unwrap();
+    let mut checkpoint = d
+        .disk
+        .evidence()
+        .map_err(|_| Error::new(Reason::StorageUncertain))?;
     checkpoint["budget"] = counts(d.f.usage());
-    d.disk.save(&checkpoint);
+    d.disk
+        .save_checked(&checkpoint)
+        .map_err(|_| Error::new(Reason::StorageUncertain))?;
     result
 }
 fn prepare(d: &mut DurableFixture, name: &str, revision: u64) {

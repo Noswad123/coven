@@ -4,6 +4,9 @@ use super::*;
 use serde_json::Value;
 use std::{cell::RefCell, io::Write};
 mod imports;
+#[path = "witness_backend.rs"]
+mod witness_backend;
+pub(crate) use witness_backend::selected_name as controlled_witness_backend;
 
 #[path = "reporting_support.rs"]
 mod reporting_support;
@@ -35,6 +38,9 @@ fn write_owned(path: &Path, v: &Value) {
 fn read_owned(path: &Path) -> crate::Result<Value> {
     crate::native_delivery::parse_json(&crate::read_fs::read_regular(path, MIB)?)
 }
+fn witness_error(error: crate::Error) -> std::io::Error {
+    std::io::Error::other(error.code())
+}
 fn stamp(path: &Path) -> Value {
     json!(identity(&File::open(path).unwrap()).unwrap())
 }
@@ -59,7 +65,7 @@ fn leaf(root: &Path, path: &Path, bytes: &[u8]) -> Value {
     json!({"relative":path.strip_prefix(root).unwrap().to_str().unwrap(),"identity":stamp(path),
         "bytes":bytes.len(),"sha256":codec::bytes_hash(bytes)})
 }
-fn check_leaf(root: &Path, v: &Value) -> crate::Result<()> {
+fn check_leaf(root: &Path, v: &Value) -> crate::Result<Vec<u8>> {
     let rel = Path::new(v["relative"].as_str().ok_or(crate::Error("owner_path"))?);
     let path = crate::read_fs::managed(root, rel, false)?;
     require(
@@ -70,22 +76,37 @@ fn check_leaf(root: &Path, v: &Value) -> crate::Result<()> {
     require(
         bytes.len() as u64 == v["bytes"] && codec::bytes_hash(&bytes) == v["sha256"],
         "owner_bytes_changed",
-    )
+    )?;
+    Ok(bytes)
 }
 #[derive(Clone)]
 struct DiskInventory {
     root: PathBuf,
     directory: PathBuf,
+    backend: Rc<witness_backend::Backend>,
 }
 impl DiskInventory {
+    fn restore(root: &Path, directory: &Path) -> crate::Result<Self> {
+        let catalog = read_owned(&directory.join("catalog.json"))?;
+        Ok(Self {
+            root: root.into(),
+            directory: directory.into(),
+            backend: witness_backend::Backend::restore(root, directory, &catalog)?,
+        })
+    }
     fn catalog(&self) -> crate::Result<Value> {
         read_owned(&self.directory.join("catalog.json"))
     }
     fn evidence(&self) -> crate::Result<Value> {
-        read_owned(&self.directory.join("evidence.json"))
+        self.backend
+            .evidence(&self.root, &self.directory, &self.catalog()?)
     }
     fn save(&self, v: &Value) {
-        write_owned(&self.directory.join("evidence.json"), v)
+        self.save_checked(v).unwrap()
+    }
+    fn save_checked(&self, v: &Value) -> crate::Result<()> {
+        self.backend
+            .save(&self.root, &self.directory, &self.catalog()?, v)
     }
     fn verify(&self, r: &InventoryRequirement<'_>, a: BudgetInventory) -> crate::Result<Vec<u64>> {
         let catalog = self.catalog()?;
@@ -121,11 +142,7 @@ impl DiskInventory {
         let mut uncertain_bytes = 0;
         let mut unsettled = vec![];
         for (i, owned) in frames.iter().enumerate() {
-            check_leaf(&self.root, &owned["leaf"])?;
-            let raw = crate::read_fs::read_regular(
-                &self.root.join(owned["leaf"]["relative"].as_str().unwrap()),
-                LIMIT,
-            )?;
+            let raw = check_leaf(&self.root, &owned["leaf"])?;
             let f: Frame = decode(&raw)?;
             require(
                 f.revision == i as u64 + 1 && f.previous_ref == tip,
@@ -213,15 +230,15 @@ struct OwnedIo<'a, T> {
 impl<T: EvidenceIo> EvidenceIo for OwnedIo<'_, T> {
     fn temporary(&self, parent: &Path) -> std::io::Result<tempfile::NamedTempFile> {
         let t = self.inner.temporary(parent)?;
-        let mut e = self.disk.evidence().unwrap();
+        let mut e = self.disk.evidence().map_err(witness_error)?;
         e["temps"].as_array_mut().unwrap().push(json!({"relative":t.path().strip_prefix(&self.disk.root).unwrap().to_str().unwrap(),"identity":stamp(t.path()),"charge":0}));
-        self.disk.save(&e);
+        self.disk.save_checked(&e).map_err(witness_error)?;
         Ok(t)
     }
     fn write(&self, f: &mut File, bytes: &[u8]) -> std::io::Result<()> {
         let id = json!(identity(f).unwrap());
         let frame: Option<Frame> = decode(bytes).ok();
-        let mut e = self.disk.evidence().unwrap();
+        let mut e = self.disk.evidence().map_err(witness_error)?;
         e["temps"]
             .as_array_mut()
             .unwrap()
@@ -232,11 +249,11 @@ impl<T: EvidenceIo> EvidenceIo for OwnedIo<'_, T> {
             .as_array_mut()
             .unwrap()
             .push(json!({"frame":frame,"identity":id,"bytes":bytes.len(),"sha256":codec::bytes_hash(bytes)}));
-        self.disk.save(&e);
+        self.disk.save_checked(&e).map_err(witness_error)?;
         self.inner.write(f, bytes)
     }
     fn sync_file(&self, f: &File) -> std::io::Result<()> {
-        let result = self.inner.sync_file(f);
+        let result = self.disk.backend.k_sync(false, || self.inner.sync_file(f));
         *self.active.borrow_mut() = if result.is_ok() {
             Some(json!(identity(f).unwrap()))
         } else {
@@ -250,7 +267,7 @@ impl<T: EvidenceIo> EvidenceIo for OwnedIo<'_, T> {
         // An error-after-link is still our own publication only if this exact
         // previously selected temp inode was newly linked by the controlled I/O.
         if !existed && b.exists() && stamp(a) == stamp(b) {
-            let mut e = self.disk.evidence().unwrap();
+            let mut e = self.disk.evidence().map_err(witness_error)?;
             let id = stamp(a);
             let i = e["unpublished_holds"]
                 .as_array()
@@ -294,16 +311,16 @@ impl<T: EvidenceIo> EvidenceIo for OwnedIo<'_, T> {
                     .push(json!({"leaf":leaf(&self.disk.root,b,&bytes),"durable":false}));
                 e["tip"] = json!(reference(Domain::Frame, &frame).unwrap());
             }
-            self.disk.save(&e);
+            self.disk.save_checked(&e).map_err(witness_error)?;
         }
         result
     }
     fn sync_dir(&self, p: &Path) -> std::io::Result<()> {
-        let result = self.inner.sync_dir(p);
+        let result = self.disk.backend.k_sync(true, || self.inner.sync_dir(p));
         if result.is_ok()
             && let Some(id) = self.active.borrow().as_ref()
         {
-            let mut e = self.disk.evidence().unwrap();
+            let mut e = self.disk.evidence().map_err(witness_error)?;
             if let Some(frame) = e["frames"]
                 .as_array_mut()
                 .unwrap()
@@ -322,7 +339,7 @@ impl<T: EvidenceIo> EvidenceIo for OwnedIo<'_, T> {
                     }
                 }
             }
-            self.disk.save(&e);
+            self.disk.save_checked(&e).map_err(witness_error)?;
         }
         result
     }
@@ -330,12 +347,12 @@ impl<T: EvidenceIo> EvidenceIo for OwnedIo<'_, T> {
         let id = stamp(t.path());
         let result = self.inner.cleanup(t);
         if result.is_ok() {
-            let mut e = self.disk.evidence().unwrap();
+            let mut e = self.disk.evidence().map_err(witness_error)?;
             e["temps"]
                 .as_array_mut()
                 .unwrap()
                 .retain(|v| v["identity"] != id);
-            self.disk.save(&e);
+            self.disk.save_checked(&e).map_err(witness_error)?;
         }
         result
     }
@@ -347,13 +364,13 @@ struct DurableFixture {
 }
 impl DurableFixture {
     fn new(artifact: bool) -> Self {
+        let _ = controlled_witness_backend().unwrap();
+        Self::new_with_mode(artifact, None)
+    }
+    fn new_with_mode(artifact: bool, mode: Option<witness_backend::Mode>) -> Self {
         let mut f = Fixture::new();
         let directory = f.dir.path().join("owned-inventory-evidence");
         fs::create_dir(&directory).unwrap();
-        let disk = DiskInventory {
-            root: f.dir.path().into(),
-            directory,
-        };
         let guard = WorkspaceGuard::existing(f.dir.path(), Duration::ZERO).unwrap();
         let mut artifacts = vec![];
         if artifact {
@@ -382,7 +399,19 @@ impl DurableFixture {
         let caller = f.engine.caller();
         let batches:Vec<_>=caller.batches.iter().map(|b|json!({"batch":b.batch,"vector":b.vector,"batch_ref":b.batch_ref,
             "pins":b.pins.iter().map(|p|json!({"owner_ref":p.owner_ref,"ticket_revision":p.ticket_revision,"scope_ref":p.scope_ref,"profile_ref":p.profile_ref})).collect::<Vec<_>>()})).collect();
-        let catalog = json!({"root_identity":caller.root_identity,"workspace":caller.workspace,"authority_id":caller.authority,"batches":batches,"artifacts":artifacts});
+        let mut catalog = json!({"root_identity":caller.root_identity,"workspace":caller.workspace,"authority_id":caller.authority,"batches":batches,"artifacts":artifacts});
+        let backend = match mode {
+            Some(mode) => {
+                witness_backend::Backend::enroll_mode(f.dir.path(), &directory, &mut catalog, mode)
+            }
+            None => witness_backend::Backend::enroll(f.dir.path(), &directory, &mut catalog),
+        }
+        .unwrap();
+        let disk = DiskInventory {
+            root: f.dir.path().into(),
+            directory,
+            backend,
+        };
         write_owned(&disk.directory.join("catalog.json"), &catalog);
         disk.save(&json!({"catalog_sha256":codec::bytes_hash(&encode(&catalog).unwrap()),"tip":null,"frames":[],"temps":[],
             "artifacts":artifacts,"unpublished_holds":[],"budget":counts(f.budget.inventory(&guard).unwrap())}));
@@ -399,9 +428,14 @@ impl DurableFixture {
             active: RefCell::new(None),
         };
         let result = self.f.engine.apply_with(&encode(r).unwrap(), &owned);
-        let mut e = self.disk.evidence().unwrap();
+        let mut e = self
+            .disk
+            .evidence()
+            .map_err(|_| Error::new(Reason::StorageUncertain))?;
         e["budget"] = counts(self.f.usage());
-        self.disk.save(&e);
+        self.disk
+            .save_checked(&e)
+            .map_err(|_| Error::new(Reason::StorageUncertain))?;
         result
     }
     fn apply(&mut self, r: &Request) -> MutationReport {
@@ -424,6 +458,7 @@ impl DurableFixture {
         } = f;
         drop(engine);
         drop(budget);
+        let disk = DiskInventory::restore(&disk.root, &disk.directory).unwrap();
         let catalog = disk.catalog().unwrap();
         let evidence = disk.evidence().unwrap();
         let guard = WorkspaceGuard::existing(dir.path(), Duration::ZERO).unwrap();

@@ -30,6 +30,7 @@ mod durable;
 mod historical;
 mod review;
 
+pub(crate) use durable::controlled_witness_backend;
 pub(crate) use durable::{ReportingClock, with_reporting_fixture, with_reporting_temporal_fixture};
 
 fn controlled_producer() -> ReceiptResponseProducer {

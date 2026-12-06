@@ -12,7 +12,12 @@ mod effect;
 mod host;
 #[cfg(unix)]
 mod journal;
+#[cfg(unix)]
+mod publication;
+#[cfg(unix)]
+mod run;
 mod schema;
+mod selection;
 mod types;
 #[cfg(unix)]
 mod worker;
@@ -79,7 +84,9 @@ mod tests;
 #[cfg(all(test, target_os = "linux"))]
 mod worker_tests;
 #[cfg(all(test, unix))]
-pub(crate) use effect::{CoordinationPort, ReaderDeadline, controlled_reader};
+pub(crate) use effect::{
+    CoordinationPort, ReaderDeadline, controlled_reader, controlled_reader_with_deadline,
+};
 #[cfg(all(test, unix))]
 pub(crate) fn exercise_native_claim(
     root: &std::path::Path,
@@ -102,3 +109,23 @@ pub(crate) fn exercise_current_cancel(
 ) {
     tests::exercise_current_cancel(root, engine, query, prepared_key, prepared)
 }
+#[cfg(all(test, unix))]
+pub(crate) use budget::ControlUnit;
+#[cfg(all(test, unix))]
+pub(crate) fn controlled_cleanup_bound() -> std::time::Duration {
+    budget::cleanup_bound()
+}
+#[cfg(all(test, unix))]
+pub(crate) use cleanup::OwnedReportLane;
+#[cfg(all(test, unix))]
+pub(crate) use run::{
+    InputGate, Material, NativeInput, NormalInputs, NormalReporter, OperatorCommand, RunControl,
+};
+#[cfg(all(test, unix))]
+pub(crate) use selection::{LinkedHistorySource, LinkedSelectionRequest, SelectedPlanLineage};
+#[cfg(all(test, unix))]
+pub(crate) use tests::exercise_linked_transition;
+#[cfg(all(test, unix))]
+pub(crate) use tests::normal::{NormalSelection, exercise_owned_normal_selected};
+#[cfg(all(test, unix))]
+pub(crate) use tests::{controlled_native_entry, exercise_owned_normal};
