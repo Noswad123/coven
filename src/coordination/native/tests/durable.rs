@@ -4,6 +4,9 @@ use super::*;
 use serde_json::Value;
 use std::{cell::RefCell, io::Write};
 #[cfg(target_os = "linux")]
+#[path = "host_bootstrap_anchor.rs"]
+mod host_bootstrap_anchor;
+#[cfg(target_os = "linux")]
 #[path = "host_pair_protocol.rs"]
 mod host_pair_protocol;
 mod imports;
