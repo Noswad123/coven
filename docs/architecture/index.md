@@ -131,7 +131,8 @@ Current contracts take precedence over historical migration summaries.
 ### Browser observation, conversation sharing and attention
 
 - [Coven Web contract](COVEN_WEB_CONTRACT.md): browser/API schemas, authentication,
-  exact session binding and bounded resource/lifecycle rules.
+  exact session binding, state-ownership/script-client boundaries and bounded
+  resource/lifecycle rules.
 - [Directory inventory privacy](DIRECTORY_INVENTORY_PRIVACY.md): opt-in SSH source
   minimization, conservative directory evidence, output refusal and profiled eviction.
 - [Foreground events and metadata](COVEN_WEB_EVENTS.md): content-free SSE,

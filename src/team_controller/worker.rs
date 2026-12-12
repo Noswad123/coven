@@ -470,6 +470,13 @@ pub(super) struct WorkerId {
     nonce: String,
 }
 impl WorkerPool {
+    pub(super) fn consume_reaped(&mut self) -> Result<()> {
+        require(self.all_reaped(), "dispatcher_workers_not_reaped")?;
+        for child in &mut self.children {
+            child.take();
+        }
+        Ok(())
+    }
     pub(super) fn is_empty(&self) -> bool {
         self.children.iter().all(Option::is_none)
     }

@@ -2,6 +2,16 @@
 //! Provisioning is intentionally restricted to trusted in-crate host wiring.
 #![allow(dead_code)]
 mod controller;
+#[cfg(unix)]
+mod directory;
+#[cfg(all(test, unix))]
+pub(crate) use directory::DirectoryTransfer;
+#[cfg(all(test, unix))]
+pub(crate) use directory::EnrolledJournalDirectory;
+#[cfg(all(test, unix))]
+pub(crate) use directory::controlled_directory_fds;
+#[cfg(all(test, unix))]
+pub(crate) use directory::controlled_directory_profile;
 mod imports;
 mod projection;
 mod reducer;
@@ -14,9 +24,12 @@ pub mod types;
 #[allow(unused_imports)]
 pub(crate) use controller::{
     ConsentBinding, ConsentGeneration, ConsentIdentity, ConsentSnapshot, ControllerProjection,
-    ControllerSelectionGeneration, ControllerSelectionSnapshot, CurrentEffect, EffectBudget,
-    LinkedSelectionBinding, LinkedSelectionMode, LinkedSelectionProof, LinkedSelectionScope,
-    SelectionBinding, validate_selection_data,
+    ControllerSelectionGeneration, ControllerSelectionRevocation, ControllerSelectionSnapshot,
+    ControllerSemanticContext, CurrentEffect, EffectBudget, LinkedSelectionBinding,
+    LinkedSelectionMode, LinkedSelectionProof, LinkedSelectionScope, NativeSettlementProof,
+    SelectionBinding, SemanticApproval, SemanticClock, SemanticGeneration, SemanticIdentity,
+    SemanticRevocation, SemanticSelectionBinding, SemanticSnapshot, SettlementClaim,
+    validate_selection_data,
 };
 pub(crate) use store::reporting_snapshot_with_guard;
 pub use store::{NativeCoordination, lookup, progress, progress_with_guard};

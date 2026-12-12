@@ -9,7 +9,18 @@ impl NormalRun<'_> {
         pool: &mut WorkerPool,
         overlap: bool,
     ) -> Result<(Pending, Option<ControlledBarrier>)> {
+        #[cfg(test)]
+        let mut timing = super::super::measurement::Span::new(
+            super::super::measurement::Metric::ControlUnit,
+            16 + slot as u16 * 4 + u16::from(operation == kt::PilotOperation::Admit),
+        );
         let unit = self.unit()?;
+        #[cfg(test)]
+        phase_diagnostic(
+            unit.deadline(),
+            "launch_effect_start",
+            format_args!("slot={slot} operation={operation:?}"),
+        );
         self.inputs.current_plan(&self.plan, &unit)?;
         let input = self
             .inputs
@@ -17,6 +28,12 @@ impl NormalRun<'_> {
         #[cfg(test)]
         let mut input = input;
         input.reader.enroll(&unit)?;
+        #[cfg(test)]
+        phase_diagnostic(
+            unit.deadline(),
+            "launch_effect_end",
+            format_args!("slot={slot} operation={operation:?}"),
+        );
         let progress = self.progress(&unit)?;
         let role = &self.plan.roles[slot];
         let assignment = progress
@@ -67,6 +84,12 @@ impl NormalRun<'_> {
             .receipt
             .record_ref
             .ok_or(crate::Error("team_controller_native_unknown"))?;
+        #[cfg(test)]
+        phase_diagnostic(
+            unit.deadline(),
+            "launch_prepare_end",
+            format_args!("slot={slot} operation={operation:?}"),
+        );
         let selected = SelectedWorker::select(
             input.executable.try_clone()?,
             input.source.clone(),
@@ -104,6 +127,12 @@ impl NormalRun<'_> {
                 &crate::storage::SystemEvidenceIo,
             )?
             .ok_or(crate::Error("team_controller_effect_spent"))?;
+        #[cfg(test)]
+        phase_diagnostic(
+            unit.deadline(),
+            "launch_claim_end",
+            format_args!("slot={slot} operation={operation:?}"),
+        );
         let worker_input = freeze_input(&permit, self.journal.root())?;
         #[cfg(test)]
         let worker_input = if let Some((state, outcome)) = input.publication.take() {
@@ -120,7 +149,15 @@ impl NormalRun<'_> {
             Instant::now() + Duration::from_millis(self.plan.limits.admit_wait_ms)
         };
         let child = frozen.invoke(permit, self.engine, &selected, worker_input, &context)?;
+        #[cfg(test)]
+        phase_diagnostic(
+            unit.deadline(),
+            "launch_invoke_end",
+            format_args!("slot={slot} operation={operation:?}"),
+        );
         let id = pool.insert(child)?;
+        #[cfg(test)]
+        timing.finish(super::super::measurement::Status::Ok);
         Ok((
             Pending {
                 id,
@@ -173,6 +210,16 @@ impl NormalRun<'_> {
                 profile_ref: pending.input.profile.clone(),
             };
             #[cfg(test)]
+            let mut verifying = super::super::measurement::Span::new(
+                super::super::measurement::Metric::Verify,
+                pending.slot as u16 * 4
+                    + match kind {
+                        "receipt" => 0,
+                        "observation" => 1,
+                        _ => 2,
+                    },
+            );
+            #[cfg(test)]
             self.port
                 .select_native_read(self.engine, &header, &Self::budget(unit)?)
                 .map_err(|_| crate::Error("team_controller_native_unknown"))?;
@@ -185,7 +232,12 @@ impl NormalRun<'_> {
                 )
                 .map_err(|_| crate::Error("team_controller_native_unknown"))?;
             #[cfg(test)]
-            if pending.slot == 3 {
+            {
+                verifying.finish(super::super::measurement::Status::Ok);
+                drop(verifying);
+            }
+            #[cfg(test)]
+            if pending.slot == 3 && !super::super::measurement::enabled() {
                 eprintln!(
                     "T_NORMAL_VERIFIED kind={kind} remaining_ms={} outcome={}",
                     unit.deadline()
@@ -197,6 +249,16 @@ impl NormalRun<'_> {
             let rejected_reserve = pending.operation == kt::PilotOperation::Reserve
                 && kind == "receipt"
                 && proof.record()["receipt"]["outcome"] == "rejected";
+            #[cfg(test)]
+            let mut importing = super::super::measurement::Span::new(
+                super::super::measurement::Metric::Import,
+                pending.slot as u16 * 4
+                    + match kind {
+                        "receipt" => 0,
+                        "observation" => 1,
+                        _ => 2,
+                    },
+            );
             let result = self
                 .port
                 .import(self.engine, header, &proof, &Self::budget(unit)?)
@@ -227,6 +289,38 @@ impl NormalRun<'_> {
                 ),
             );
             Self::recorded(&result)?;
+            #[cfg(test)]
+            if pending.slot == 0
+                && operation == "admit"
+                && kind == "observation"
+                && matches!(self.inputs.controlled_selection_fault(), 150 | 151)
+            {
+                require(
+                    proof.record()["observation"]["state"] == "running",
+                    "controlled_dispatcher_running_required",
+                )?;
+                std::fs::write(
+                    self.journal
+                        .root()
+                        .join("dispatcher-native-running-imported"),
+                    b"actual committed K Admit and running observation before result import",
+                )?;
+                if self.inputs.controlled_selection_fault() == 151 {
+                    // Actual controller failure after verified native imports.
+                    // Unwinding reaps its OWN workers and joins its OWN monitor;
+                    // no finalization receipt or fence-release proof is emitted.
+                    panic!("controlled dispatcher crash after native running import");
+                }
+                loop {
+                    unit.check()?;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            #[cfg(test)]
+            {
+                importing.finish(super::super::measurement::Status::Ok);
+                drop(importing);
+            }
             if rejected_reserve {
                 rejected = true;
                 break;
@@ -237,6 +331,11 @@ impl NormalRun<'_> {
             unit.deadline(),
             "import_checkpoint_start",
             format_args!("slot={} operation={:?}", pending.slot, pending.operation),
+        );
+        #[cfg(test)]
+        let mut checkpoint_time = super::super::measurement::Span::new(
+            super::super::measurement::Metric::Checkpoint,
+            pending.slot as u16,
         );
         let checkpoint = import_checkpoint(
             self.journal,
@@ -274,6 +373,8 @@ impl NormalRun<'_> {
             ),
         }
         checkpoint?;
+        #[cfg(test)]
+        checkpoint_time.finish(super::super::measurement::Status::Ok);
         Ok(if rejected {
             NativeOutcome::RejectedReserve
         } else {
@@ -287,6 +388,9 @@ impl NormalRun<'_> {
         sibling_events: bool,
         barriers: &mut [ControlledBarrier],
     ) -> Result<NativeOutcome> {
+        #[cfg(test)]
+        let mut waiting =
+            super::super::measurement::Span::new(super::super::measurement::Metric::NativeWait, 0);
         let mut outcome = NativeOutcome::Imported;
         while !pending.is_empty() {
             if pending.iter().any(|child| Instant::now() >= child.deadline) {
@@ -308,9 +412,19 @@ impl NormalRun<'_> {
                     Instant::now() < completed.deadline,
                     "team_controller_deadline",
                 )?;
+                #[cfg(test)]
+                let mut bundle = super::super::measurement::Span::new(
+                    super::super::measurement::Metric::ImportBundle,
+                    completed.slot as u16,
+                );
                 let unit = self.unit()?;
                 if self.import(&completed, &unit)? == NativeOutcome::RejectedReserve {
                     outcome = NativeOutcome::RejectedReserve;
+                }
+                #[cfg(test)]
+                {
+                    bundle.finish(super::super::measurement::Status::Ok);
+                    drop(bundle);
                 }
                 #[cfg(test)]
                 let keep_reaped = outcome == NativeOutcome::RejectedReserve
@@ -333,6 +447,8 @@ impl NormalRun<'_> {
                 self.unit()?.pause()?;
             }
         }
+        #[cfg(test)]
+        waiting.finish(super::super::measurement::Status::Ok);
         Ok(outcome)
     }
     pub(super) fn single(

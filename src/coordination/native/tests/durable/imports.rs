@@ -1023,6 +1023,181 @@ fn result_raw_transfer_and_all_three_stable_kinds_restart_original_record() {
 }
 
 #[test]
+fn raw_materialization_k_directory_prepare_skips_two_saves_and_cold_restores_on_both_backends() {
+    check_raw_directory_prepare(false);
+}
+#[test]
+#[cfg(unix)]
+fn directory_enrolled_raw_materialization_keeps_witness_boundaries_without_prepare_dir_acks() {
+    check_raw_directory_prepare(true);
+}
+fn check_raw_directory_prepare(enrolled: bool) {
+    for mode in [
+        witness_backend::Mode::Replace,
+        witness_backend::Mode::Append,
+    ] {
+        for early_sync_failure in [false, true] {
+            // The legacy early-prepare failure remains exactly the existing case;
+            // enrolled stage/confirm faults have their own named regression.
+            if enrolled && early_sync_failure {
+                continue;
+            }
+            let mut d = DurableFixture::new_with_mode(false, Some(mode));
+            install(&mut d, true);
+            result_scenario(&mut d);
+            d.initialize();
+            let r = d.f.declare("c", 2, 10);
+            assert_eq!(d.apply(&r).receipt.outcome, Outcome::Recorded);
+            prepare(&mut d, "c", 4);
+            let h = header(&d, "composer-reserve", "c", 6);
+            let e = proof(&d, "receipt", "c", 10);
+            assert_eq!(
+                import(&mut d, h, &e, &storage::SystemEvidenceIo)
+                    .unwrap()
+                    .receipt
+                    .outcome,
+                Outcome::Recorded
+            );
+            drop(e);
+            let r = d.f.declare("a", 8, 10);
+            assert_eq!(d.apply(&r).receipt.outcome, Outcome::Recorded);
+            prepare(&mut d, "a", 10);
+            let h = header(&d, "contributor-reserve", "a", 12);
+            let e = proof(&d, "receipt", "a", 10);
+            assert_eq!(
+                import(&mut d, h, &e, &storage::SystemEvidenceIo)
+                    .unwrap()
+                    .receipt
+                    .outcome,
+                Outcome::Recorded
+            );
+            drop(e);
+            let runtime = read_owned(&d.f.dir.path().join("runtime-a.json")).unwrap();
+            let request = &runtime["admit_request"];
+            let sha = codec::structured_hash("admit", request).unwrap();
+            let r = req(
+                "prepare-admit",
+                14,
+                10,
+                Control::PrepareEffect(PrepareEffect {
+                    caller: who("a"),
+                    assignment_revision: 1,
+                    operation: PilotOperation::Admit,
+                    request_ref: ExactRef {
+                        id: "admit-a".into(),
+                        sha256: sha.clone(),
+                    },
+                    request_sha256: sha,
+                }),
+            );
+            assert_eq!(d.apply(&r).receipt.outcome, Outcome::Recorded);
+            let evidence = proof(&d, "result", "a", 10);
+            let h = header(&d, "raw-directory-prepare", "a", 16);
+            #[cfg(unix)]
+            if enrolled {
+                let budget = crate::coordination::native::EffectBudget::new(
+                    std::time::Instant::now() + Duration::from_secs(3),
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .unwrap();
+                let cap = d.f.engine.enroll_journal_directory(&budget).unwrap();
+                d.f.engine.attach_journal_directory(cap, &budget).unwrap();
+            }
+            let before = d.disk.backend.counts();
+            let usage = d.f.usage();
+            // The first directory sync commits raw; the second begins K prepare.
+            // Failure there must stop before any K stage publication.
+            let result = if early_sync_failure {
+                import(
+                    &mut d,
+                    h,
+                    &evidence,
+                    &SyncFault {
+                        at: 2,
+                        count: Cell::new(0),
+                    },
+                )
+            } else {
+                import(&mut d, h, &evidence, &storage::SystemEvidenceIo)
+            };
+            let after = d.disk.backend.counts();
+            let per_save = if mode == witness_backend::Mode::Replace {
+                2
+            } else {
+                1
+            };
+            assert_eq!(
+                after.redundant_matched_durable_saves_skipped
+                    - before.redundant_matched_durable_saves_skipped,
+                if early_sync_failure || enrolled { 0 } else { 2 },
+                "{mode:?}/{early_sync_failure}"
+            );
+            assert_eq!(
+                after.witness_syncs - before.witness_syncs,
+                per_save * if early_sync_failure { 6 } else { 16 },
+                "five raw, ten K, final budget; only two redundant K-prepare saves removed: {mode:?}/{early_sync_failure}"
+            );
+            assert_eq!(
+                after.k_file_syncs - before.k_file_syncs,
+                if early_sync_failure { 1 } else { 3 },
+                "{mode:?}/{early_sync_failure}"
+            );
+            assert_eq!(
+                after.k_dir_syncs - before.k_dir_syncs,
+                if early_sync_failure {
+                    2
+                } else if enrolled {
+                    3
+                } else {
+                    5
+                },
+                "actual K syncs are never skipped: {mode:?}/{early_sync_failure}"
+            );
+            let history = store::load(d.f.engine.caller()).unwrap();
+            if early_sync_failure {
+                assert_eq!(result.unwrap_err().reason, Reason::StorageUncertain);
+                assert!(!history.entries.contains_key("raw-directory-prepare"));
+                let current = d.f.usage();
+                let bytes = evidence.result_bytes().unwrap().len();
+                assert_eq!(current.retained, usage.retained + bytes);
+                assert_eq!(current.reserved, usage.reserved - bytes);
+                assert_eq!(current.frames, usage.frames);
+                assert_eq!(current.reserved_frames, usage.reserved_frames);
+                assert_eq!(current.temps, usage.temps);
+            } else {
+                let report = result.unwrap();
+                assert_eq!(report.durability, Durability::Committed);
+                assert_eq!(report.receipt.outcome, Outcome::Recorded);
+                assert!(history.entries["raw-directory-prepare"].confirmed);
+            }
+            let snapshot = d.disk.evidence().unwrap();
+            assert_eq!(snapshot["raw_publication"]["durable"], true);
+            assert_eq!(snapshot["budget"], counts(d.f.usage()));
+            let raw = d.disk.root.join(
+                snapshot["raw_publication"]["leaf"]["relative"]
+                    .as_str()
+                    .unwrap(),
+            );
+            assert_eq!(fs::read(raw).unwrap(), evidence.result_bytes().unwrap());
+            let retained = d.f.usage();
+            drop(evidence);
+            drop(history);
+            let mut cold = d.reopen();
+            install(&mut cold, false); // Independently validates K/raw ownership and accounting.
+            assert_eq!(cold.f.usage(), retained);
+            assert_eq!(cold.disk.evidence().unwrap(), snapshot);
+            assert_eq!(
+                cold.disk
+                    .backend
+                    .counts()
+                    .redundant_matched_durable_saves_skipped,
+                0
+            );
+        }
+    }
+}
+
+#[test]
 fn opaque_reservation_import_unlocks_fanout_and_restarts_original_receipt_and_observation() {
     for pending in [false, true] {
         let mut d = DurableFixture::new(false);

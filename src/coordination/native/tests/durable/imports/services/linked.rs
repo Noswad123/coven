@@ -637,6 +637,19 @@ struct AfterInventory {
     witnessed: Rc<Cell<bool>>,
 }
 impl InventoryHost for AfterInventory {
+    fn validate_settlement(
+        &self,
+        r: &InventoryRequirement<'_>,
+        a: BudgetInventory,
+    ) -> crate::Result<Vec<u64>> {
+        let unsettled = self.base.validate_settlement(r, a)?;
+        assert!(unsettled.is_empty());
+        if let Some(action) = self.action.borrow_mut().take() {
+            self.witnessed.set(true);
+            action();
+        }
+        Ok(unsettled)
+    }
     fn validate(
         &self,
         r: &InventoryRequirement<'_>,
@@ -665,6 +678,86 @@ fn after_inventory(d: &mut DurableFixture, action: impl FnOnce() + 'static) -> R
     });
     d.f.engine = NativeCoordination::provision(caller);
     witnessed
+}
+#[test]
+fn dispatcher_native_settlement_rejects_inventory_callback_drift_after_proof() {
+    let mut d = DurableFixture::new(false);
+    d.initialize();
+    let proof = {
+        let guard = WorkspaceGuard::existing(d.f.dir.path(), Duration::ZERO).unwrap();
+        d.f.engine
+            .closed_scope_settlement(&[], &[], &guard, &budget())
+            .unwrap()
+    };
+    let root = d.f.dir.path().to_path_buf();
+    let witnessed = after_inventory(&mut d, move || {
+        fs::write(
+            root.join("state/coordination-native-v1/.dispatcher-drift.tmp"),
+            b"changed after inventory validation",
+        )
+        .unwrap();
+    });
+    let guard = WorkspaceGuard::existing(d.f.dir.path(), Duration::ZERO).unwrap();
+    d.f.engine
+        .validate_closed_scope_settlement(&proof, &guard, &budget())
+        .unwrap();
+    assert!(
+        !witnessed.get(),
+        "final equality checks must not invoke inventory callbacks"
+    );
+    assert!(
+        d.f.engine
+            .closed_scope_settlement(&[], &[], &guard, &budget())
+            .is_err()
+    );
+    assert!(
+        witnessed.get(),
+        "must reach the actual independent inventory callback"
+    );
+}
+#[test]
+fn dispatcher_native_settlement_rejects_stale_history_and_uncovered_callers() {
+    let mut f = Flow::new();
+    f.d.initialize();
+    let proof = {
+        let guard = WorkspaceGuard::existing(f.d.f.dir.path(), Duration::ZERO).unwrap();
+        f.d.f
+            .engine
+            .closed_scope_settlement(&[who("a")], &[], &guard, &budget())
+            .unwrap()
+    };
+    f.declare("a");
+    let guard = WorkspaceGuard::existing(f.d.f.dir.path(), Duration::ZERO).unwrap();
+    assert!(
+        f.d.f
+            .engine
+            .validate_closed_scope_settlement(&proof, &guard, &budget())
+            .is_err()
+    );
+    assert!(
+        f.d.f
+            .engine
+            .closed_scope_settlement(&[], &[], &guard, &budget())
+            .is_err()
+    );
+    f.d.f
+        .engine
+        .closed_scope_settlement(&[who("a")], &[], &guard, &budget())
+        .unwrap();
+}
+#[test]
+fn dispatcher_native_settlement_rejects_read_authority_retired_by_inventory_callback() {
+    let mut d = DurableFixture::new(false);
+    d.initialize();
+    let authorized = d.f.authorized.clone();
+    let witnessed = after_inventory(&mut d, move || authorized.set(false));
+    let guard = WorkspaceGuard::existing(d.f.dir.path(), Duration::ZERO).unwrap();
+    assert!(
+        d.f.engine
+            .closed_scope_settlement(&[], &[], &guard, &budget())
+            .is_err()
+    );
+    assert!(witnessed.get());
 }
 struct HistoricalReadProbe(Rc<Cell<usize>>);
 impl CoordinationHost for HistoricalReadProbe {

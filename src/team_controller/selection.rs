@@ -11,6 +11,16 @@ use n::wire::Caller;
 /// Independently selected read authority. A catalog hash never supplies this
 /// source, and historical verification never reconstructs a live controller.
 pub(crate) trait LinkedHistorySource {
+    fn history_settlement(
+        &self,
+        _edge: &SelectedPlanLineage,
+        _guard: &WorkspaceGuard,
+        _unit: &super::budget::ControlUnit,
+    ) -> Result<k::LinkedSelectionProof> {
+        Err(crate::Error(
+            "team_controller_settlement_history_unqualified",
+        ))
+    }
     /// The supplied WS guard is already held: local K metadata only, no nested
     /// guard acquisition or profile/native reader I/O.
     fn history(

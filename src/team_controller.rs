@@ -7,17 +7,38 @@ mod cleanup;
 #[cfg(all(test, unix))]
 mod controlled_producer;
 #[cfg(unix)]
+mod dispatcher;
+#[cfg(all(test, unix))]
+pub(crate) use dispatcher::qa_root as controlled_dispatcher_qa_root;
+#[cfg(all(test, unix))]
+pub(crate) use dispatcher::{
+    CancelPort as QueuedCancelPort, Delegation as QueuedDelegation, Dispatcher,
+    OriginalQueuedEnrollment, PreparedTeam, SettlementSource, TicketState,
+};
+#[cfg(all(test, unix))]
+pub(crate) use fence_store::SelectedDomain;
+#[cfg(all(test, unix))]
+pub(crate) use host::TrustedRunSelection;
+#[cfg(unix)]
 mod effect;
+#[cfg(unix)]
+mod fence_store;
 #[cfg(unix)]
 mod host;
 #[cfg(unix)]
 mod journal;
+#[cfg(all(test, unix))]
+pub(crate) mod measurement;
 #[cfg(unix)]
 mod publication;
+#[cfg(unix)]
+mod resource_join;
 #[cfg(unix)]
 mod run;
 mod schema;
 mod selection;
+#[cfg(unix)]
+mod settlement;
 mod types;
 #[cfg(unix)]
 mod worker;
@@ -86,6 +107,7 @@ mod worker_tests;
 #[cfg(all(test, unix))]
 pub(crate) use effect::{
     CoordinationPort, ReaderDeadline, controlled_reader, controlled_reader_with_deadline,
+    controlled_unenrolled_readers,
 };
 #[cfg(all(test, unix))]
 pub(crate) fn exercise_native_claim(
@@ -118,6 +140,12 @@ pub(crate) fn controlled_cleanup_bound() -> std::time::Duration {
 #[cfg(all(test, unix))]
 pub(crate) use cleanup::OwnedReportLane;
 #[cfg(all(test, unix))]
+pub(crate) use host::{OwnedHostContext, protect_resource_fds};
+#[cfg(all(test, unix))]
+pub(crate) use resource_join::{
+    ClosedOwnedScope, OwnedReportThread, ReportLaneClosed, ReportLaneScope,
+};
+#[cfg(all(test, unix))]
 pub(crate) use run::{
     InputGate, Material, NativeInput, NormalInputs, NormalReporter, OperatorCommand, RunControl,
 };
@@ -125,6 +153,18 @@ pub(crate) use run::{
 pub(crate) use selection::{LinkedHistorySource, LinkedSelectionRequest, SelectedPlanLineage};
 #[cfg(all(test, unix))]
 pub(crate) use tests::exercise_linked_transition;
+#[cfg(all(test, unix))]
+pub(crate) use tests::normal::dispatcher_linked_history_snapshot;
+#[cfg(all(test, unix))]
+pub(crate) use tests::normal::exercise_dispatcher_final_callback;
+#[cfg(all(test, unix))]
+pub(crate) use tests::normal::exercise_owned_normal_measured;
+#[cfg(all(test, unix))]
+pub(crate) use tests::normal::exercise_owned_normal_selected_enrolled;
+#[cfg(all(test, unix))]
+pub(crate) use tests::normal::prepare_dispatcher_selection;
+#[cfg(all(test, unix))]
+pub(crate) use tests::normal::prepare_dispatcher_selection_with_linked;
 #[cfg(all(test, unix))]
 pub(crate) use tests::normal::{NormalSelection, exercise_owned_normal_selected};
 #[cfg(all(test, unix))]

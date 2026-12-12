@@ -22,6 +22,32 @@ const STOP_BYTES: usize = 2 * MIB;
 
 #[path = "inventory.rs"]
 mod inventory;
+#[cfg(test)]
+pub(super) mod settlement_test {
+    use std::cell::RefCell;
+    thread_local! {static LAST: RefCell<Option<Box<dyn FnOnce()>>> = const {RefCell::new(None)};}
+    pub struct Scope;
+    pub fn install(callback: impl FnOnce() + 'static) -> Scope {
+        LAST.with(|slot| {
+            assert!(slot.borrow().is_none());
+            *slot.borrow_mut() = Some(Box::new(callback));
+        });
+        Scope
+    }
+    pub(super) fn run() {
+        if crate::read_fs::observed::settlement_active() {
+            let callback = LAST.with(|slot| slot.borrow_mut().take());
+            if let Some(callback) = callback {
+                callback();
+            }
+        }
+    }
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            LAST.with(|slot| slot.borrow_mut().take());
+        }
+    }
+}
 
 #[cfg(test)]
 mod timing {
@@ -104,6 +130,7 @@ pub(super) struct Identity {
 }
 pub(super) fn identity(path: &Path) -> Result<Identity> {
     let m = fs::symlink_metadata(path)?;
+    crate::read_fs::observed::metadata(path, &m)?;
     require(!m.file_type().is_symlink(), "team_controller_identity")?;
     Ok(Identity {
         device: m.dev().to_string(),
@@ -129,6 +156,7 @@ fn frame_bytes(file: &File, path: &Path, selected: &Identity) -> Result<Vec<u8>>
     )?;
     let mut bytes = vec![0; m.len() as usize];
     std::os::unix::fs::FileExt::read_exact_at(file, &mut bytes, 0)?;
+    crate::read_fs::observed::file(path, file, &m, &bytes)?;
     Ok(bytes)
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -416,6 +444,20 @@ pub(super) struct History {
     inventory: Inventory,
 }
 impl History {
+    #[cfg(test)]
+    pub(super) fn controlled_tip(&self) -> &Option<ExactRef> {
+        &self.inventory.tip
+    }
+    pub(super) fn complete_for_settlement(&self) -> Result<()> {
+        require(
+            self.pending.is_none()
+                && self.inventory.publication.is_none()
+                && self.inventory.temps.is_empty()
+                && self.inventory.unpublished_holds.is_empty()
+                && self.inventory.leaves.iter().all(|leaf| leaf.durable),
+            "dispatcher_t_history_unsettled",
+        )
+    }
     /// Charge retained T stage keys, not Claim hashes or current Role state.
     pub(super) fn admissions_spent(&self) -> usize {
         self.entries
@@ -546,7 +588,11 @@ impl Journal {
         let source = self.caller.history_source.as_ref().ok_or(crate::Error(
             "team_controller_selection_history_unavailable",
         ))?;
-        let proof = source.history(edge, guard, unit)?;
+        let proof = if crate::read_fs::observed::settlement_active() {
+            source.history_settlement(edge, guard, unit)?
+        } else {
+            source.history(edge, guard, unit)?
+        };
         edge.matches_scope(proof.scope())?;
         let (_, _, revision) = proof
             .selection_records()
@@ -687,6 +733,36 @@ impl Journal {
         )?;
         Ok(file)
     }
+    pub(super) fn inherited_dispatcher_batch_lock(&self) -> Result<File> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let selected = super::host::DISPATCH_BATCH_FD;
+        let copy = unsafe { libc::fcntl(selected, libc::F_DUPFD_CLOEXEC, 240) };
+        require(copy >= 0, "dispatcher_batch_transport")?;
+        // A NEW owned duplicate, validated against the independently selected T
+        // catalog. This is lock custody only, never Start/latch/native authority.
+        let file = unsafe { File::from_raw_fd(copy) };
+        let m = file.metadata()?;
+        require(
+            m.is_file()
+                && m.nlink() == 1
+                && m.len() == 0
+                && Identity {
+                    device: m.dev().to_string(),
+                    inode: m.ino().to_string(),
+                } == self.caller.catalog.lock_identity,
+            "dispatcher_batch_binding",
+        )?;
+        require(
+            crate::platform::try_workspace_lock(&file)?,
+            "dispatcher_batch_not_owned",
+        )?;
+        let flags = unsafe { libc::fcntl(selected, libc::F_GETFD) };
+        require(
+            flags >= 0 && flags & libc::FD_CLOEXEC != 0 && file.as_raw_fd() != selected,
+            "dispatcher_batch_transport",
+        )?;
+        Ok(file)
+    }
     fn publish_inventory(
         &self,
         inventory: &Inventory,
@@ -717,6 +793,27 @@ impl Journal {
             "team_controller_storage_uncertain",
         )?;
         self.binding(guard)?;
+        if crate::read_fs::observed::settlement_active() {
+            let mut names = fs::read_dir(&self.caller.inventory)?
+                .take(4)
+                .map(|e| e.map(|e| e.file_name()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            names.sort();
+            let mut expected = vec![
+                std::ffi::OsString::from("catalog"),
+                std::ffi::OsString::from(if self.caller.catalog.format_version == Some(3) {
+                    "ownership.log"
+                } else {
+                    "inventory"
+                }),
+            ];
+            expected.sort();
+            require(
+                names == expected,
+                "team_controller_settlement_inventory_namespace",
+            )?;
+            crate::read_fs::observed::namespace(&self.caller.inventory, Some(&names))?;
+        }
         let inventory = if self.caller.catalog.format_version == Some(3) {
             inventory::read_cached(self)?.0
         } else {
@@ -753,6 +850,7 @@ impl Journal {
                 .map(|e| e.map(|e| e.file_name()))
                 .collect::<std::io::Result<Vec<_>>>()?;
             names.sort();
+            crate::read_fs::observed::namespace(&self.caller.inventory, Some(&names))?;
             require(
                 names
                     == vec![
@@ -802,6 +900,7 @@ impl Journal {
             .map(|e| e.map(|e| e.file_name()))
             .collect::<std::io::Result<_>>()?;
         names.sort();
+        crate::read_fs::observed::namespace(&self.root().join(DIRECTORY), Some(&names))?;
         let mut expected: Vec<_> = inventory
             .leaves
             .iter()
@@ -1032,6 +1131,8 @@ impl Journal {
             "team_controller_inventory",
         )?;
         self.validated.borrow_mut().extend(validated);
+        #[cfg(test)]
+        settlement_test::run();
         Ok(h)
     }
     fn transition(&self, h: &History, r: &Record, sealed: bool) -> Result<()> {

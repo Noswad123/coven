@@ -3,6 +3,9 @@
 use super::*;
 use serde_json::Value;
 use std::{cell::RefCell, io::Write};
+#[cfg(target_os = "linux")]
+#[path = "host_pair_protocol.rs"]
+mod host_pair_protocol;
 mod imports;
 #[path = "witness_backend.rs"]
 mod witness_backend;
@@ -42,6 +45,7 @@ fn witness_error(error: crate::Error) -> std::io::Error {
     std::io::Error::other(error.code())
 }
 fn stamp(path: &Path) -> Value {
+    crate::read_fs::observed::metadata(path, &fs::symlink_metadata(path).unwrap()).unwrap();
     json!(identity(&File::open(path).unwrap()).unwrap())
 }
 fn counts(a: BudgetInventory) -> Value {
@@ -111,6 +115,68 @@ impl DiskInventory {
     fn verify(&self, r: &InventoryRequirement<'_>, a: BudgetInventory) -> crate::Result<Vec<u64>> {
         let catalog = self.catalog()?;
         let evidence = self.evidence()?;
+        if crate::read_fs::observed::settlement_active() {
+            let mut directories: std::collections::BTreeMap<PathBuf, Vec<std::ffi::OsString>> =
+                std::collections::BTreeMap::new();
+            let selections = catalog["raw_selections"]
+                .as_array()
+                .map(|a| a.iter().collect::<Vec<_>>())
+                .unwrap_or_else(|| {
+                    if catalog["raw_selection"].is_null() {
+                        vec![]
+                    } else {
+                        vec![&catalog["raw_selection"]]
+                    }
+                });
+            for selection in selections {
+                let directory = self.root.join(
+                    selection["directory"]
+                        .as_str()
+                        .ok_or(crate::Error("owner_raw_directory"))?,
+                );
+                let names = directories.entry(directory).or_default();
+                let published = evidence["raw_publications"]
+                    .as_array()
+                    .is_some_and(|items| {
+                        items
+                            .iter()
+                            .any(|item| item["leaf"]["relative"] == selection["leaf"])
+                    })
+                    || evidence["raw_publication"]["leaf"]["relative"] == selection["leaf"];
+                if published {
+                    names.push(
+                        Path::new(selection["leaf"].as_str().unwrap())
+                            .file_name()
+                            .unwrap()
+                            .into(),
+                    );
+                }
+            }
+            for artifact in catalog["artifacts"]
+                .as_array()
+                .ok_or(crate::Error("owner_artifacts"))?
+            {
+                let leaf = self.root.join(
+                    artifact["relative"]
+                        .as_str()
+                        .ok_or(crate::Error("owner_path"))?,
+                );
+                directories
+                    .entry(leaf.parent().unwrap().into())
+                    .or_default()
+                    .push(leaf.file_name().unwrap().into());
+            }
+            for (directory, mut expected) in directories {
+                expected.sort();
+                let mut names = fs::read_dir(&directory)?
+                    .take(257)
+                    .map(|entry| entry.map(|entry| entry.file_name()))
+                    .collect::<std::io::Result<Vec<_>>>()?;
+                names.sort();
+                require(names == expected, "owner_settlement_raw_namespace")?;
+                crate::read_fs::observed::namespace(&directory, Some(&names))?;
+            }
+        }
         require(
             r.root == self.root
                 && catalog["root_identity"] == json!(r.root_identity)
@@ -210,6 +276,18 @@ impl DiskInventory {
     }
 }
 impl InventoryHost for DiskInventory {
+    fn validate_settlement(
+        &self,
+        r: &InventoryRequirement<'_>,
+        a: BudgetInventory,
+    ) -> crate::Result<Vec<u64>> {
+        require(
+            crate::read_fs::observed::active(),
+            "owner_settlement_capture_absent",
+        )?;
+        self.backend.settlement_namespace(&self.directory)?;
+        self.verify(r, a)
+    }
     fn validate(
         &self,
         r: &InventoryRequirement<'_>,
@@ -321,25 +399,41 @@ impl<T: EvidenceIo> EvidenceIo for OwnedIo<'_, T> {
             && let Some(id) = self.active.borrow().as_ref()
         {
             let mut e = self.disk.evidence().map_err(witness_error)?;
-            if let Some(frame) = e["frames"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .find(|v| v["leaf"]["identity"] == *id)
-            {
-                frame["durable"] = json!(true);
-            }
-            if e["raw_publication"]["leaf"]["identity"] == *id {
-                e["raw_publication"]["durable"] = json!(true);
-            }
-            if let Some(publications) = e["raw_publications"].as_array_mut() {
-                for publication in publications {
-                    if publication["leaf"]["identity"] == *id {
+            let mut matched = false;
+            let mut changed = false;
+            let mut mark_durable = |publication: &mut Value| {
+                if publication["leaf"]["identity"] == *id {
+                    matched = true;
+                    if publication["durable"].as_bool() != Some(true) {
                         publication["durable"] = json!(true);
+                        changed = true;
                     }
                 }
+            };
+            for frame in e["frames"].as_array_mut().unwrap() {
+                mark_durable(frame);
             }
-            self.disk.save_checked(&e).map_err(witness_error)?;
+            if let Some(publication) = e.get_mut("raw_publication") {
+                mark_durable(publication);
+            }
+            if let Some(publications) = e.get_mut("raw_publications").and_then(Value::as_array_mut)
+            {
+                for publication in publications {
+                    mark_durable(publication);
+                }
+            }
+            // Only this already-witnessed durable fact is redundant. Absence,
+            // unknown flags and every actual state transition still save.
+            if matched && !changed {
+                self.disk.backend.redundant_matched_durable_save_skipped();
+            } else {
+                // Retained boundaries keep the prior snapshot shape as well.
+                e.as_object_mut()
+                    .unwrap()
+                    .entry("raw_publications")
+                    .or_insert(Value::Null);
+                self.disk.save_checked(&e).map_err(witness_error)?;
+            }
         }
         result
     }

@@ -353,7 +353,8 @@ fn reduce(i: &mut Inventory, e: Envelope) -> Result<()> {
 }
 fn read_raw(dir: &Path, c: &Catalog) -> Result<(File, Vec<u8>)> {
     let mut file = open(dir, c, false)?;
-    let len = file.metadata()?.len();
+    let before = file.metadata()?;
+    let len = before.len();
     require(
         len > 0 && len <= MAX_BYTES as u64,
         "team_controller_storage_uncertain",
@@ -363,6 +364,7 @@ fn read_raw(dir: &Path, c: &Catalog) -> Result<(File, Vec<u8>)> {
         .take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut raw)?;
     require(raw.len() as u64 == len, "team_controller_storage_uncertain")?;
+    crate::read_fs::observed::file(&dir.join("ownership.log"), &file, &before, &raw)?;
     Ok((file, raw))
 }
 fn validate_read(file: &File, dir: &Path, c: &Catalog, len: usize) -> Result<()> {

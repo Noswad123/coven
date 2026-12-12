@@ -36,6 +36,21 @@ pub(super) fn phase_diagnostic(
 /// Selects the existing K publisher, not another mutator or authority policy.
 /// Controlled durable sources also maintain their independent ownership witness.
 pub(crate) trait CoordinationPort {
+    fn service_current(
+        &mut self,
+        _engine: &mut NativeCoordination,
+        _request: &k::Request,
+        _grant: k::SemanticAuthorization<'_>,
+        _clock: &dyn k::SemanticClock,
+        _budget: &EffectBudget,
+    ) -> k::types::NativeResult<k::types::MutationReport> {
+        Err(k::types::Error {
+            contract: k::CONTRACT.into(),
+            outcome: k::types::ErrorOutcome::Unknown,
+            reason: k::types::Reason::Unauthorized,
+            prior_receipt_ref: None,
+        })
+    }
     #[cfg(test)]
     fn select_native_read(
         &mut self,
@@ -88,6 +103,11 @@ impl CoordinationPort for ServiceCoordinationPort {
         engine.controller_import_native(header, evidence, budget)
     }
 }
+impl k::SemanticClock for Clock {
+    fn now_unix_ms(&self) -> Result<u64> {
+        self.now()
+    }
+}
 
 /// A selected controlled reader shares this absolute deadline in EVERY nested
 /// binding/read callback. Enrollment is private, never a wire assertion.
@@ -97,6 +117,24 @@ impl ReaderDeadline {
     #[cfg(test)]
     fn new() -> Self {
         Self(Arc::new(Mutex::new(None)))
+    }
+    #[cfg(test)]
+    pub(crate) fn controlled_is_unenrolled(&self) -> bool {
+        self.0.lock().unwrap().is_none()
+    }
+    #[cfg(test)]
+    pub(crate) fn controlled_check_budget(&self, budget: &EffectBudget) -> Result<()> {
+        self.check()?;
+        let window = self
+            .0
+            .lock()
+            .map_err(|_| crate::Error("team_reader_unqualified"))?;
+        require(
+            window
+                .as_ref()
+                .is_some_and(|(deadline, stop)| budget.same_unit(*deadline, stop)),
+            "team_reader_unqualified",
+        )
     }
     pub(super) fn check(&self) -> Result<()> {
         let d = self
@@ -134,6 +172,12 @@ impl ReaderDeadline {
     ) {
         *self.0.lock().unwrap() = Some((deadline, stop));
     }
+}
+
+/// Allocation only: no reader, profile, consent, stop flag or deadline is armed.
+#[cfg(test)]
+pub(crate) fn controlled_unenrolled_readers() -> Vec<Arc<ReaderDeadline>> {
+    (0..4).map(|_| Arc::new(ReaderDeadline::new())).collect()
 }
 
 #[cfg(test)]
@@ -265,9 +309,67 @@ pub(super) struct LiveOwner {
     deadline: Instant,
     wall_deadline: u64,
     last_wall: std::cell::Cell<u64>,
+    finalization: std::cell::RefCell<Option<super::resource_join::FinalizationSender>>,
+    start_claim: ExactRef,
+    report_selection: Option<ExactRef>,
+    report_issued: std::cell::Cell<bool>,
 }
 impl LiveOwner {
-    pub(super) fn from_bootstrap(context: super::host::OwnedHostContext) -> Self {
+    pub(super) fn claim_report_scope(&self) -> Result<()> {
+        require(
+            !self.report_issued.replace(true),
+            "dispatcher_reporter_scope_spent",
+        )
+    }
+    pub(super) fn owner_reference(&self) -> Result<ExactRef> {
+        self.owner_ref
+            .clone()
+            .ok_or(crate::Error("dispatcher_owner_missing"))
+    }
+    pub(super) fn report_selection(&self) -> Result<ExactRef> {
+        self.report_selection
+            .clone()
+            .ok_or(crate::Error("dispatcher_report_selection_missing"))
+    }
+    pub(super) fn report_scope(&self) -> Result<super::resource_join::ReportLaneScope> {
+        super::resource_join::ReportLaneScope::issued(self)
+    }
+    pub(super) fn finalization_requested(&self) -> bool {
+        self.finalization.borrow().is_some()
+    }
+    pub(super) fn finish_resources(
+        &self,
+        pool: super::worker::WorkerPool,
+        monitor: super::host::StopMonitor,
+        reporter: super::resource_join::ReportLaneClosed,
+        deadline: Instant,
+    ) -> Result<()> {
+        let sender = self
+            .finalization
+            .borrow_mut()
+            .take()
+            .ok_or(crate::Error("dispatcher_no_finalization_custody"))?;
+        let proof = super::resource_join::ResourceJoinProof::terminal(
+            pool,
+            monitor,
+            reporter,
+            super::resource_join::JoinBinding {
+                gate: &self.gate,
+                handle: &self.handle,
+                owner: self
+                    .owner_ref
+                    .clone()
+                    .ok_or(crate::Error("dispatcher_owner_missing"))?,
+                start: self.start_claim.clone(),
+                report_selection: self.report_selection()?,
+            },
+        )?;
+        sender.send(proof, deadline)
+    }
+    pub(super) fn from_bootstrap(mut context: super::host::OwnedHostContext) -> Self {
+        let finalization = context.take_finalization();
+        let start_claim = context.start_claim();
+        let report_selection = Some(context.report_selection());
         let (lock, handle, checkpoint, deadline, gate) = context.into_parts();
         Self {
             handle,
@@ -277,6 +379,10 @@ impl LiveOwner {
             deadline,
             wall_deadline: checkpoint.deadline_unix_ms,
             last_wall: std::cell::Cell::new(checkpoint.started_at_unix_ms),
+            finalization: std::cell::RefCell::new(finalization),
+            start_claim,
+            report_selection,
+            report_issued: std::cell::Cell::new(false),
         }
     }
     pub(super) fn gate(&self) -> &ExecutionGate {
@@ -317,10 +423,34 @@ impl LiveOwner {
             deadline: permit.deadline(),
             wall_deadline: c.deadline_unix_ms,
             last_wall: std::cell::Cell::new(c.started_at_unix_ms),
+            finalization: std::cell::RefCell::new(None),
+            report_selection: None,
+            report_issued: std::cell::Cell::new(false),
+            start_claim: reference(Domain::Claim, &permit.claim)?,
         })
     }
     pub(super) fn stop(&self) {
         self.gate.close();
+    }
+    /// Callback-free validation of the SUPPLIED unit, never a new allowance or
+    /// an admission-floor check. Used after an actual semantic call and witness.
+    pub(super) fn semantic_postcheck(&self, unit: &ControlUnit, now: u64) -> Result<()> {
+        let result = (|| {
+            unit.check()?;
+            self.clock_check(now)?;
+            require(
+                self.owner_ref.is_some()
+                    && self.deadline.saturating_duration_since(Instant::now()) > cleanup_bound()
+                    && self.wall_deadline.saturating_sub(now) > cleanup_bound().as_millis() as u64,
+                "team_controller_owner_unavailable",
+            )?;
+            drop(self.gate.lock_open()?);
+            unit.check()
+        })();
+        if result.is_err() {
+            self.stop();
+        }
+        result
     }
     pub(super) fn selection_check(
         &self,

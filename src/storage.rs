@@ -28,6 +28,13 @@ pub struct WorkspaceGuard {
 }
 
 impl WorkspaceGuard {
+    #[cfg(unix)]
+    pub(crate) fn observe_lock(&self) -> Result<()> {
+        read_fs::observed::metadata(
+            &self.root.join("state/.workspace.lock"),
+            &self.file.metadata()?,
+        )
+    }
     /// Explicit mutation-side acquisition may create state/lock, never reset it.
     pub fn acquire(workspace: &Path, timeout: Duration) -> Result<Self> {
         Self::open(workspace, timeout, true)

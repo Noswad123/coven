@@ -91,13 +91,32 @@ macro_rules! barrier {
         let result = $operation;
         #[cfg(test)]
         if $crate::team_controller::publication::experiment().is_ok_and(|e| e.timing) {
-            eprintln!(
-                "T_BARRIER test={} revision={} kind={} elapsed_us={}",
+            let elapsed_us = at.elapsed().as_micros();
+            let before = at.elapsed().as_nanos();
+            let mut clock = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            let valid = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) } == 0
+                && clock.tv_sec >= 0 && clock.tv_nsec >= 0;
+            let after = at.elapsed().as_nanos();
+            let monotonic_ns = if valid { clock.tv_sec as u128 * 1_000_000_000 + clock.tv_nsec as u128 } else { 0 };
+            #[cfg(target_os = "linux")]
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+            #[cfg(not(target_os = "linux"))]
+            let tid: libc::c_long = 0;
+            let record = format!(
+                "T_BARRIER test={} revision={} kind={} elapsed_us={} pid={} tid={} monotonic_ns={} clock_valid={} clock_lo_ns={} clock_hi_ns={}\n",
                 std::thread::current().name().unwrap_or("unnamed"),
                 $revision,
                 $label,
-                at.elapsed().as_micros()
+                elapsed_us,
+                std::process::id(),
+                tid,
+                monotonic_ns,
+                valid,
+                before,
+                after
             );
+            std::io::Write::write_all(&mut std::io::stderr().lock(), record.as_bytes())
+                .expect("barrier diagnostic output");
         }
         result
     }};

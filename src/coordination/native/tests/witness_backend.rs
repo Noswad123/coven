@@ -138,6 +138,8 @@ struct LoadStats {
 #[derive(Clone, Copy, Default)]
 pub(super) struct Counts {
     pub witness_syncs: u64,
+    pub redundant_matched_durable_saves_skipped: u64,
+    pub evidence_reads: u64,
     pub k_file_syncs: u64,
     pub k_dir_syncs: u64,
     pub witness_us: u128,
@@ -155,6 +157,62 @@ pub(super) struct Backend {
     loads: Cell<u64>,
     extra_load_logs: Cell<u8>,
     load_stats: Cell<LoadStats>,
+    after_save: RefCell<Option<(usize, Box<dyn FnOnce(&Value)>)>>,
+    initial_trace: RefCell<Option<InitialTrace>>,
+}
+
+#[derive(Serialize)]
+struct InitialEvent {
+    sequence: usize,
+    phase: &'static str,
+    start_us: u128,
+    duration_us: u128,
+    remaining_us: u128,
+    ok: bool,
+}
+struct InitialTrace {
+    request: String,
+    kind: &'static str,
+    started: std::time::Instant,
+    deadline: std::time::Instant,
+    tid: libc::c_long,
+    monotonic_ns: Option<u128>,
+    clock_bracket_ns: [u128; 2],
+    events: Vec<InitialEvent>,
+    dropped: usize,
+}
+pub(super) struct InitialCall<'a> {
+    backend: &'a Backend,
+    result: Option<bool>,
+    reason: Option<String>,
+}
+impl InitialCall<'_> {
+    pub(super) fn finish(&mut self, result: &NativeResult<MutationReport>) {
+        self.result = Some(result.is_ok());
+        self.reason = result
+            .as_ref()
+            .err()
+            .map(|error| format!("{:?}", error.reason));
+    }
+}
+impl Drop for InitialCall<'_> {
+    fn drop(&mut self) {
+        if let Some(trace) = self.backend.initial_trace.borrow_mut().take() {
+            let record = format!(
+                "K_INITIAL_DIAGNOSTIC={}\n",
+                json!({"pid":std::process::id(),"tid":trace.tid,"monotonic_ns":trace.monotonic_ns,"clock_bracket_ns":trace.clock_bracket_ns,"request":trace.request,"kind":trace.kind,"original_deadline":format!("{:?}", trace.deadline),"remaining_at_entry_us":trace.deadline.saturating_duration_since(trace.started).as_micros(),"elapsed_us":trace.started.elapsed().as_micros(),"result_ok":self.result,"reason":self.reason,"events":trace.events,"dropped":trace.dropped,"unwinding":std::thread::panicking()})
+            );
+            std::io::Write::write_all(&mut std::io::stderr().lock(), record.as_bytes())
+                .expect("initial diagnostic output");
+        }
+    }
+}
+
+pub(super) struct SaveAction(Rc<Backend>);
+impl Drop for SaveAction {
+    fn drop(&mut self) {
+        self.0.after_save.borrow_mut().take();
+    }
 }
 
 trait WitnessIo {
@@ -178,6 +236,24 @@ impl Drop for Diagnostic<'_> {
 }
 
 impl Backend {
+    pub(super) fn settlement_namespace(&self, directory: &Path) -> crate::Result<()> {
+        let mut names = fs::read_dir(directory)?
+            .take(4)
+            .map(|e| e.map(|e| e.file_name()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        names.sort();
+        let mut expected = vec![
+            std::ffi::OsString::from("catalog.json"),
+            std::ffi::OsString::from(if self.selection.mode == Mode::Append {
+                LOG
+            } else {
+                "evidence.json"
+            }),
+        ];
+        expected.sort();
+        require(names == expected, "owner_settlement_namespace")?;
+        crate::read_fs::observed::namespace(directory, Some(&names))
+    }
     pub(super) fn enroll(
         root: &Path,
         directory: &Path,
@@ -234,6 +310,8 @@ impl Backend {
             loads: Cell::new(0),
             extra_load_logs: Cell::new(0),
             load_stats: Cell::new(LoadStats::default()),
+            after_save: RefCell::new(None),
+            initial_trace: RefCell::new(None),
         }))
     }
     pub(super) fn restore(
@@ -289,7 +367,8 @@ impl Backend {
         let mut stats = LoadStats::default();
         let result = (|| {
             let mut file = self.open(directory, false)?;
-            let len = file.metadata()?.len();
+            let before = file.metadata()?;
+            let len = before.len();
             stats.bytes = len;
             require(
                 len <= MAX_BYTES as u64 && (len > 0 || !self.initialized.get()),
@@ -297,6 +376,7 @@ impl Backend {
             )?;
             let mut raw = vec![0; len as usize];
             file.read_exact(&mut raw)?;
+            crate::read_fs::observed::file(&directory.join(LOG), &file, &before, &raw)?;
             require(
                 raw.len() as u64 == len && file.metadata()?.len() == len,
                 "controlled_witness_length",
@@ -438,6 +518,9 @@ impl Backend {
         directory: &Path,
         catalog: &Value,
     ) -> crate::Result<Value> {
+        let mut c = self.counts.get();
+        c.evidence_reads += 1;
+        self.counts.set(c);
         let result = (|| {
             self.validate(root, directory, catalog)?;
             if self.selection.mode == Mode::Replace {
@@ -461,7 +544,31 @@ impl Backend {
         catalog: &Value,
         snapshot: &Value,
     ) -> crate::Result<()> {
-        tests::with_io(|io| self.save_with(root, directory, catalog, snapshot, io))
+        tests::with_io(|io| self.save_with(root, directory, catalog, snapshot, io))?;
+        // Instance-scoped fault boundary AFTER the real witness acknowledgement,
+        // still inside save, including the final controller budget checkpoint.
+        let action = {
+            let mut slot = self.after_save.borrow_mut();
+            if let Some((remaining, _)) = slot.as_mut() {
+                *remaining -= 1;
+                if *remaining == 0 { slot.take() } else { None }
+            } else {
+                None
+            }
+        };
+        if let Some((_, action)) = action {
+            action(snapshot);
+        }
+        Ok(())
+    }
+    pub(super) fn action_at_save(
+        self: &Rc<Self>,
+        at: usize,
+        action: impl FnOnce(&Value) + 'static,
+    ) -> SaveAction {
+        assert!(at > 0 && self.after_save.borrow().is_none());
+        *self.after_save.borrow_mut() = Some((at, Box::new(action)));
+        SaveAction(self.clone())
     }
     fn save_with(
         &self,
@@ -541,6 +648,7 @@ impl Backend {
         let mut c = self.counts.get();
         c.witness_us += started.elapsed().as_micros();
         self.counts.set(c);
+        self.initial_span("witness_save", started, result.is_ok());
         if result.is_err() && self.selection.mode == Mode::Append {
             self.poisoned.set(true);
         }
@@ -577,10 +685,90 @@ impl Backend {
         }
         c.k_us += at.elapsed().as_micros();
         self.counts.set(c);
+        self.initial_span(
+            if directory {
+                "k_dir_sync"
+            } else {
+                "k_file_sync"
+            },
+            at,
+            result.is_ok(),
+        );
         result
+    }
+    /// Test-only observation: fixed memory, no logging inside the measured call.
+    pub(super) fn initial_span(&self, phase: &'static str, at: std::time::Instant, ok: bool) {
+        if let Some(trace) = self.initial_trace.borrow_mut().as_mut() {
+            if trace.events.len() == 32 {
+                trace.dropped += 1;
+                return;
+            }
+            let now = std::time::Instant::now();
+            trace.events.push(InitialEvent {
+                sequence: trace.events.len(),
+                phase,
+                start_us: at.saturating_duration_since(trace.started).as_micros(),
+                duration_us: now.saturating_duration_since(at).as_micros(),
+                remaining_us: trace.deadline.saturating_duration_since(now).as_micros(),
+                ok,
+            });
+        }
+    }
+    pub(super) fn initial_diagnostic(
+        &self,
+        raw: &[u8],
+        budget: &super::super::EffectBudget,
+    ) -> Option<InitialCall<'_>> {
+        if !self.timing {
+            return None;
+        }
+        let request: Request = decode(raw).ok()?;
+        let kind = match &request.control {
+            Control::BindBatch(_) => "bind",
+            Control::DeclareSlot(_) => "declare",
+            _ => return None,
+        };
+        if !request.request_id.starts_with("normal-control-") {
+            return None;
+        }
+        let started = std::time::Instant::now();
+        let before = started.elapsed().as_nanos();
+        let mut clock = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let valid = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) } == 0;
+        let after = started.elapsed().as_nanos();
+        let monotonic_ns = (valid && clock.tv_sec >= 0 && clock.tv_nsec >= 0)
+            .then(|| clock.tv_sec as u128 * 1_000_000_000 + clock.tv_nsec as u128);
+        #[cfg(target_os = "linux")]
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+        #[cfg(not(target_os = "linux"))]
+        let tid: libc::c_long = 0;
+        *self.initial_trace.borrow_mut() = Some(InitialTrace {
+            request: request.request_id,
+            kind,
+            started,
+            deadline: budget.absolute_deadline(),
+            tid,
+            monotonic_ns,
+            clock_bracket_ns: [before, after],
+            events: Vec::with_capacity(32),
+            dropped: 0,
+        });
+        Some(InitialCall {
+            backend: self,
+            result: None,
+            reason: None,
+        })
     }
     pub(super) fn counts(&self) -> Counts {
         self.counts.get()
+    }
+    pub(super) fn redundant_matched_durable_save_skipped(&self) {
+        let mut c = self.counts.get();
+        c.redundant_matched_durable_saves_skipped += 1;
+        self.counts.set(c);
     }
     pub(super) fn load_diagnostic_context(&self) -> Option<u64> {
         self.timing.then_some(self.diagnostic_id)
@@ -592,9 +780,12 @@ impl Backend {
         if self.timing {
             let c = self.counts.get();
             eprintln!(
-                "K_WITNESS_COUNTS pid={} witness_syncs={} k_file_syncs={} k_dir_syncs={} witness_callback_us={} k_sync_us={}",
+                "K_WITNESS_COUNTS pid={} witness_syncs={} redundant_matched_durable_saves_skipped={} witness_evidence_reads={} k_file_syncs={} k_dir_syncs={} witness_callback_us={} k_sync_us={}",
                 std::process::id(),
                 c.witness_syncs - before.witness_syncs,
+                c.redundant_matched_durable_saves_skipped
+                    - before.redundant_matched_durable_saves_skipped,
+                c.evidence_reads - before.evidence_reads,
                 c.k_file_syncs - before.k_file_syncs,
                 c.k_dir_syncs - before.k_dir_syncs,
                 c.witness_us - before.witness_us,
@@ -1280,6 +1471,300 @@ mod tests {
         let d = d.reopen(); // Drops the original engine AND budget before restore.
         assert_eq!(d.f.usage(), usage);
         assert_eq!(d.disk.evidence().unwrap(), values[13]["snapshot"]);
+    }
+
+    #[test]
+    fn matched_durable_sync_skips_only_exact_true_and_persists_changed_flags_on_both_backends() {
+        for mode in [Mode::Replace, Mode::Append] {
+            let mut d = DurableFixture::new_with_mode(false, Some(mode));
+            d.initialize();
+            let initial = d.disk.evidence().unwrap();
+            let publication = initial["frames"].as_array().unwrap().last().unwrap();
+            let path = d
+                .disk
+                .root
+                .join(publication["leaf"]["relative"].as_str().unwrap());
+            let io = OwnedIo {
+                disk: &d.disk,
+                inner: &storage::SystemEvidenceIo,
+                active: RefCell::new(None),
+            };
+            io.sync_file(&File::open(&path).unwrap()).unwrap();
+            let before = d.disk.backend.counts();
+            io.sync_dir(path.parent().unwrap()).unwrap();
+            let after = d.disk.backend.counts();
+            assert_eq!(after.k_dir_syncs - before.k_dir_syncs, 1, "{mode:?}");
+            assert_eq!(
+                after.evidence_reads - before.evidence_reads,
+                1,
+                "must freshly read even on skip: {mode:?}"
+            );
+            assert_eq!(after.witness_syncs - before.witness_syncs, 0, "{mode:?}");
+            assert_eq!(
+                after.redundant_matched_durable_saves_skipped
+                    - before.redundant_matched_durable_saves_skipped,
+                1,
+                "{mode:?}"
+            );
+            assert_eq!(d.disk.evidence().unwrap(), initial);
+
+            // Fault DATA: false, missing/unknown and string-true are NOT exact true.
+            for flag in [
+                Some(json!(false)),
+                None,
+                Some(Value::Null),
+                Some(json!("true")),
+            ] {
+                let mut snapshot = d.disk.evidence().unwrap();
+                let publication = snapshot["frames"]
+                    .as_array_mut()
+                    .unwrap()
+                    .last_mut()
+                    .unwrap();
+                if let Some(flag) = &flag {
+                    publication["durable"] = flag.clone();
+                } else {
+                    publication.as_object_mut().unwrap().remove("durable");
+                }
+                d.disk.save_checked(&snapshot).unwrap();
+                let before = d.disk.backend.counts();
+                io.sync_dir(path.parent().unwrap()).unwrap();
+                let after = d.disk.backend.counts();
+                assert_eq!(
+                    after.k_dir_syncs - before.k_dir_syncs,
+                    1,
+                    "{mode:?} {flag:?}"
+                );
+                assert_eq!(
+                    after.evidence_reads - before.evidence_reads,
+                    1,
+                    "{mode:?} {flag:?}"
+                );
+                assert_eq!(
+                    after.witness_syncs - before.witness_syncs,
+                    if mode == Mode::Replace { 2 } else { 1 },
+                    "must persist changed flag: {mode:?} {flag:?}"
+                );
+                assert_eq!(
+                    after.redundant_matched_durable_saves_skipped,
+                    before.redundant_matched_durable_saves_skipped
+                );
+                assert_eq!(
+                    d.disk.evidence().unwrap()["frames"]
+                        .as_array()
+                        .unwrap()
+                        .last()
+                        .unwrap()["durable"],
+                    true
+                );
+            }
+            // Fault DATA with more than one matching publication: an earlier
+            // exact-true match must not hide another matched stale flag.
+            let mut snapshot = d.disk.evidence().unwrap();
+            let mut duplicate = snapshot["frames"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()
+                .clone();
+            duplicate["durable"] = json!(false);
+            snapshot["frames"].as_array_mut().unwrap().push(duplicate);
+            d.disk.save_checked(&snapshot).unwrap();
+            let before = d.disk.backend.counts();
+            io.sync_dir(path.parent().unwrap()).unwrap();
+            let after = d.disk.backend.counts();
+            assert_eq!(
+                after.witness_syncs - before.witness_syncs,
+                if mode == Mode::Replace { 2 } else { 1 }
+            );
+            assert_eq!(
+                after.redundant_matched_durable_saves_skipped,
+                before.redundant_matched_durable_saves_skipped
+            );
+            assert!(
+                d.disk.evidence().unwrap()["frames"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|p| p["durable"] == true)
+            );
+        }
+    }
+
+    #[test]
+    fn matched_durable_optimization_keeps_equal_direct_and_unmatched_active_saves_on_both_backends()
+    {
+        for mode in [Mode::Replace, Mode::Append] {
+            let mut d = DurableFixture::new_with_mode(false, Some(mode));
+            d.initialize();
+            let snapshot = d.disk.evidence().unwrap();
+            let per_save = if mode == Mode::Replace { 2 } else { 1 };
+            let before = d.disk.backend.counts();
+            d.disk.save_checked(&snapshot).unwrap();
+            let after = d.disk.backend.counts();
+            assert_eq!(
+                after.witness_syncs - before.witness_syncs,
+                per_save,
+                "generic equal save still persists: {mode:?}"
+            );
+            assert_eq!(
+                after.redundant_matched_durable_saves_skipped,
+                before.redundant_matched_durable_saves_skipped
+            );
+
+            let io = OwnedIo {
+                disk: &d.disk,
+                inner: &storage::SystemEvidenceIo,
+                active: RefCell::new(None),
+            };
+            // A real selected catalog inode is active, but is NOT a publication.
+            io.sync_file(&File::open(d.disk.directory.join("catalog.json")).unwrap())
+                .unwrap();
+            let before = d.disk.backend.counts();
+            io.sync_dir(&d.disk.directory).unwrap();
+            let after = d.disk.backend.counts();
+            assert_eq!(after.k_dir_syncs - before.k_dir_syncs, 1, "{mode:?}");
+            assert_eq!(after.evidence_reads - before.evidence_reads, 1, "{mode:?}");
+            assert_eq!(
+                after.witness_syncs - before.witness_syncs,
+                per_save,
+                "absence is not proof of no obligation: {mode:?}"
+            );
+            assert_eq!(
+                after.redundant_matched_durable_saves_skipped,
+                before.redundant_matched_durable_saves_skipped
+            );
+        }
+    }
+
+    struct AfterDirectorySync {
+        fail: bool,
+        action: RefCell<Option<Box<dyn FnOnce()>>>,
+    }
+    impl EvidenceIo for AfterDirectorySync {
+        fn sync_dir(&self, path: &Path) -> std::io::Result<()> {
+            storage::SystemEvidenceIo.sync_dir(path)?;
+            if let Some(action) = self.action.borrow_mut().take() {
+                action();
+            }
+            if self.fail {
+                Err(std::io::Error::other(
+                    "controlled directory acknowledgement failure",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn matched_durable_sync_still_refuses_io_poison_corruption_tail_privacy_and_identity_faults() {
+        use std::os::unix::fs::PermissionsExt;
+        for mode in [Mode::Replace, Mode::Append] {
+            for fault in [
+                "directory_error",
+                "poison",
+                "corrupt",
+                "selected_directory",
+                "unsealed_tail",
+                "privacy",
+                "selected_log_inode",
+            ] {
+                if mode == Mode::Replace
+                    && matches!(fault, "unsealed_tail" | "privacy" | "selected_log_inode")
+                {
+                    continue;
+                }
+                let mut d = DurableFixture::new_with_mode(false, Some(mode));
+                d.initialize();
+                let snapshot = d.disk.evidence().unwrap(); // Prime live cache before the fault.
+                let publication = snapshot["frames"].as_array().unwrap().last().unwrap();
+                let path = d
+                    .disk
+                    .root
+                    .join(publication["leaf"]["relative"].as_str().unwrap());
+                let backend = d.disk.backend.clone();
+                let directory = d.disk.directory.clone();
+                let underlying = AfterDirectorySync {
+                    fail: fault == "directory_error",
+                    action: RefCell::new(Some(Box::new(move || {
+                        let witness = directory.join(if mode == Mode::Append {
+                            LOG
+                        } else {
+                            "evidence.json"
+                        });
+                        match fault {
+                            "directory_error" => {}
+                            "poison" => backend.poisoned.set(true),
+                            "corrupt" => {
+                                let mut bytes = fs::read(&witness).unwrap();
+                                bytes[0] ^= 1;
+                                fs::write(&witness, bytes).unwrap();
+                            }
+                            "selected_directory" => {
+                                let old = directory.with_extension("original");
+                                fs::rename(&directory, &old).unwrap();
+                                fs::create_dir(&directory).unwrap();
+                                fs::copy(old.join("catalog.json"), directory.join("catalog.json"))
+                                    .unwrap();
+                                fs::copy(old.join(witness.file_name().unwrap()), &witness).unwrap();
+                            }
+                            "unsealed_tail" => {
+                                fs::OpenOptions::new()
+                                    .append(true)
+                                    .open(&witness)
+                                    .unwrap()
+                                    .write_all(BODY)
+                                    .unwrap();
+                            }
+                            "privacy" => {
+                                fs::set_permissions(&witness, fs::Permissions::from_mode(0o640))
+                                    .unwrap()
+                            }
+                            "selected_log_inode" => {
+                                let bytes = fs::read(&witness).unwrap();
+                                fs::rename(&witness, witness.with_extension("original")).unwrap();
+                                fs::write(&witness, bytes).unwrap();
+                                fs::set_permissions(&witness, fs::Permissions::from_mode(0o600))
+                                    .unwrap();
+                            }
+                            _ => unreachable!(),
+                        }
+                    }))),
+                };
+                let io = OwnedIo {
+                    disk: &d.disk,
+                    inner: &underlying,
+                    active: RefCell::new(None),
+                };
+                io.sync_file(&File::open(&path).unwrap()).unwrap();
+                let before = d.disk.backend.counts();
+                assert!(
+                    io.sync_dir(path.parent().unwrap()).is_err(),
+                    "must not become a no-op success: {mode:?}/{fault}"
+                );
+                let after = d.disk.backend.counts();
+                assert_eq!(
+                    after.k_dir_syncs - before.k_dir_syncs,
+                    1,
+                    "{mode:?}/{fault}"
+                );
+                assert_eq!(
+                    after.evidence_reads - before.evidence_reads,
+                    u64::from(fault != "directory_error"),
+                    "fresh read follows successful K sync: {mode:?}/{fault}"
+                );
+                assert_eq!(
+                    after.witness_syncs, before.witness_syncs,
+                    "{mode:?}/{fault}"
+                );
+                assert_eq!(
+                    after.redundant_matched_durable_saves_skipped,
+                    before.redundant_matched_durable_saves_skipped,
+                    "{mode:?}/{fault}"
+                );
+            }
+        }
     }
     #[test]
     fn append_cold_reopen_keeps_pending_uncertain_orphan_and_reserved_accounting() {

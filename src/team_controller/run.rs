@@ -55,9 +55,49 @@ pub(crate) enum OperatorCommand {
     Review(k::Request, k::TrustedIndependentReview),
     Human(k::Request, k::TrustedHumanDecision),
 }
+impl OperatorCommand {
+    fn selected(&self, gate: InputGate) -> Result<(&k::Request, k::SemanticAuthorization<'_>)> {
+        match self {
+            Self::Consume(r, g)
+                if gate == InputGate::Contributions
+                    && matches!(r.control, kt::Control::Consume(_)) =>
+            {
+                Ok((r, k::SemanticAuthorization::Consume(g)))
+            }
+            Self::Exclude(r, g)
+                if gate == InputGate::Contributions
+                    && matches!(r.control, kt::Control::Exclude(_)) =>
+            {
+                Ok((r, k::SemanticAuthorization::Exclude(g)))
+            }
+            Self::Review(r, g)
+                if gate == InputGate::IndependentReview
+                    && matches!(r.control, kt::Control::Verify(_)) =>
+            {
+                Ok((r, k::SemanticAuthorization::Verify(g)))
+            }
+            Self::Human(r, g)
+                if gate == InputGate::HumanDecision
+                    && matches!(r.control, kt::Control::HumanDecision(_)) =>
+            {
+                Ok((r, k::SemanticAuthorization::Human(g)))
+            }
+            _ => Err(crate::Error("team_controller_binding")),
+        }
+    }
+}
 /// Implementations select actual profiles/sources and typed semantic authorities.
 /// They do not implement apply, import, worker invocation or proof verification.
 pub(crate) trait NormalInputs {
+    fn queued_delegate(
+        &mut self,
+        _plan: &Plan,
+        _delegation: &super::dispatcher::Delegation,
+        _engine: &mut k::NativeCoordination,
+        _unit: &ControlUnit,
+    ) -> Result<()> {
+        Err(crate::Error("dispatcher_queued_factory_unsupported"))
+    }
     #[cfg(test)]
     fn controlled_selection(&self) -> Option<super::tests::normal::NormalSelection> {
         None
@@ -107,6 +147,12 @@ pub(crate) trait NormalInputs {
     }
 }
 pub(crate) trait NormalReporter: cleanup::OwnedReportLane {
+    fn bind_owned_scope(&mut self, _scope: super::resource_join::ReportLaneScope) -> Result<()> {
+        Err(crate::Error("dispatcher_reporter_unqualified"))
+    }
+    fn close_joined_scope(&mut self) -> Result<super::resource_join::ReportLaneClosed> {
+        Err(crate::Error("dispatcher_reporter_unqualified"))
+    }
     fn start(
         &mut self,
         wall: u64,
@@ -223,6 +269,8 @@ impl NormalRun<'_> {
             })
     }
     fn apply(&mut self, request: &k::Request, unit: &ControlUnit) -> Result<kt::MutationReport> {
+        #[cfg(test)]
+        let mut timing = super::measurement::Span::new(super::measurement::Metric::Apply, 0);
         unit.check()?;
         let result = self
             .port
@@ -247,6 +295,8 @@ impl NormalRun<'_> {
             );
         }
         Self::recorded(&result)?;
+        #[cfg(test)]
+        timing.finish(super::measurement::Status::Ok);
         Ok(result)
     }
     fn recorded(result: &kt::MutationReport) -> Result<()> {
@@ -257,6 +307,15 @@ impl NormalRun<'_> {
         )
     }
     fn control(&mut self, step: RunControl) -> Result<()> {
+        #[cfg(test)]
+        let mut timing = super::measurement::Span::new(
+            super::measurement::Metric::ControlUnit,
+            match step {
+                RunControl::Bind => 0,
+                RunControl::Declare(slot) => 1 + slot as u16,
+                RunControl::Finalize(slot) => 5 + slot as u16,
+            },
+        );
         let unit = self.unit()?;
         self.inputs.current_plan(&self.plan, &unit)?;
         let revision = if step == RunControl::Bind {
@@ -282,10 +341,20 @@ impl NormalRun<'_> {
             "team_controller_binding",
         )?;
         self.apply(&request, &unit)?;
+        #[cfg(test)]
+        timing.finish(super::measurement::Status::Ok);
         Ok(())
     }
-    fn operator(&mut self, gate: InputGate) -> Result<()> {
-        let unit = self.unit()?;
+    pub(super) fn operator(&mut self, gate: InputGate) -> Result<()> {
+        #[cfg(test)]
+        let mut unit_timing = Some(super::measurement::Span::new(
+            super::measurement::Metric::ControlUnit,
+            64 + (gate as u16) * 4,
+        ));
+        #[cfg(test)]
+        let mut setup =
+            super::measurement::Span::new(super::measurement::Metric::SemanticSetup, gate as u16);
+        let mut unit = self.unit()?;
         #[cfg(test)]
         phase_diagnostic(
             unit.deadline(),
@@ -309,15 +378,10 @@ impl NormalRun<'_> {
             "operator_preprogress",
             format_args!("gate={gate:?}"),
         );
+        let revision = self.progress(&unit)?.revision;
         let commands = self
             .inputs
-            .operator(
-                gate,
-                self.engine,
-                self.progress(&unit)?.revision,
-                self.clock.now()?,
-                &unit,
-            )
+            .operator(gate, self.engine, revision, self.clock.now()?, &unit)
             .inspect_err(|error| {
                 #[cfg(test)]
                 phase_diagnostic(
@@ -343,26 +407,96 @@ impl NormalRun<'_> {
                     },
             "team_controller_review_required",
         )?;
-        for command in commands {
+        // Validate the ENTIRE frozen list before any semantic publication. Gate
+        // setup and the first request remain on this original absolute unit.
+        let mut keys = std::collections::BTreeSet::new();
+        let mut identities = std::collections::BTreeSet::new();
+        for (index, command) in commands.iter().enumerate() {
             unit.check()?;
-            let (request, grant) = match &command {
-                OperatorCommand::Consume(r, g) if gate == InputGate::Contributions => {
-                    (r, k::SemanticAuthorization::Consume(g))
+            let (request, grant) = command.selected(gate)?;
+            k::Request::decode(&encode(request)?)?;
+            require(
+                request.contract == k::CONTRACT
+                    && request.authority_id == self.plan.coordination_authority_id
+                    && grant.batch() == &self.plan.batch_ref
+                    && request.expected_revision
+                        == revision
+                            .checked_add(2 * index as u64)
+                            .ok_or(crate::Error("team_controller_overflow"))?
+                    && (index == 0
+                        || request.at_unix_ms == commands[0].selected(gate)?.0.at_unix_ms)
+                    && keys.insert(request.request_id.clone()),
+                "team_controller_binding",
+            )?;
+            if gate == InputGate::Contributions {
+                let assignment = match &request.control {
+                    kt::Control::Consume(p) => {
+                        require(
+                            self.plan.roles.iter().any(|role| {
+                                role.purpose == Purpose::Contribute && role.caller == p.caller
+                            }),
+                            "team_controller_binding",
+                        )?;
+                        &p.caller.assignment_id
+                    }
+                    kt::Control::Exclude(p) => &p.assignment_id,
+                    _ => return Err(crate::Error("team_controller_binding")),
+                };
+                require(
+                    self.plan.roles.iter().any(|role| {
+                        role.purpose == Purpose::Contribute
+                            && &role.caller.assignment_id == assignment
+                    }) && identities.insert(assignment.clone()),
+                    "team_controller_binding",
+                )?;
+            }
+        }
+        for command in &commands {
+            unit.check()?;
+            let (request, grant) = command.selected(gate)?;
+            // Default-deny capability/selection preview is still SETUP, on the
+            // first unit. It cannot publish, refresh approval or alter r.at/CAS.
+            self.engine
+                .controller_semantic_context(request, grant, self.clock, &Self::budget(&unit)?)
+                .map_err(|_| crate::Error("team_controller_review_required"))?;
+        }
+        self.owner.semantic_postcheck(&unit, self.clock.now()?)?;
+        #[cfg(test)]
+        {
+            setup.finish(super::measurement::Status::Ok);
+            drop(setup);
+        }
+        for (index, command) in commands.iter().enumerate() {
+            if index != 0 {
+                self.owner.semantic_postcheck(&unit, self.clock.now()?)?;
+                #[cfg(test)]
+                {
+                    unit_timing = Some(super::measurement::Span::new(
+                        super::measurement::Metric::ControlUnit,
+                        64 + (gate as u16) * 4 + index as u16,
+                    ));
                 }
-                OperatorCommand::Exclude(r, g) if gate == InputGate::Contributions => {
-                    (r, k::SemanticAuthorization::Exclude(g))
-                }
-                OperatorCommand::Review(r, g) if gate == InputGate::IndependentReview => {
-                    (r, k::SemanticAuthorization::Verify(g))
-                }
-                OperatorCommand::Human(r, g) if gate == InputGate::HumanDecision => {
-                    (r, k::SemanticAuthorization::Human(g))
-                }
-                _ => return Err(crate::Error("team_controller_binding")),
-            };
+                let next = self.unit()?;
+                self.owner.semantic_postcheck(&unit, self.clock.now()?)?;
+                unit = next;
+            }
+            let (request, grant) = command.selected(gate)?;
+            #[cfg(test)]
+            let mut timing = super::measurement::Span::new(
+                super::measurement::Metric::SemanticRequest,
+                (gate as u16) * 4 + index as u16,
+            );
+            self.inputs.current_plan(&self.plan, &unit)?;
+            self.owner.semantic_postcheck(&unit, self.clock.now()?)?;
             let result = self
                 .port
-                .service(self.engine, request, grant, &Self::budget(&unit)?)
+                .service_current(
+                    self.engine,
+                    request,
+                    grant,
+                    self.clock,
+                    &Self::budget(&unit)?,
+                )
                 .map_err(|error| {
                     #[cfg(test)]
                     phase_diagnostic(
@@ -383,18 +517,31 @@ impl NormalRun<'_> {
                 ),
             );
             Self::recorded(&result)?;
+            self.owner.semantic_postcheck(&unit, self.clock.now()?)?;
+            #[cfg(test)]
+            timing.finish(super::measurement::Status::Ok);
+            #[cfg(test)]
+            if let Some(mut measured) = unit_timing.take() {
+                measured.finish(super::measurement::Status::Ok);
+            }
         }
         Ok(())
     }
-    pub(super) fn execute(&mut self, ipc: UnixStream) -> Result<()> {
+    pub(super) fn execute(mut self, ipc: UnixStream, monitor: Option<StopMonitor>) -> Result<()> {
         enroll_limits(&self.plan.limits)?;
         let mut pool = WorkerPool::new();
-        let mut monitor =
-            StopMonitor::start(ipc, self.owner.gate().clone(), self.owner.deadline())?;
+        let mut monitor = match monitor {
+            Some(monitor) => monitor,
+            None => StopMonitor::start(ipc, self.owner.gate().clone(), self.owner.deadline())?,
+        };
         let mut completed = false;
         #[cfg(test)]
         let mut diagnostic_state = "start";
         let result: Result<()> = (|| {
+            if self.owner.finalization_requested() {
+                self.reporting
+                    .bind_owned_scope(self.owner.report_scope()?)?;
+            }
             self.reporting.start(
                 self.owner.last_wall(),
                 self.owner
@@ -553,6 +700,11 @@ impl NormalRun<'_> {
             // No later report/IPC error may authorize native stop cleanup.
             completed = true;
             #[cfg(test)]
+            super::measurement::event(
+                super::measurement::Metric::SemanticCompleted,
+                super::measurement::Status::Ok,
+            );
+            #[cfg(test)]
             std::fs::write(
                 self.journal.root().join("normal-confirmed-completion.json"),
                 encode(&checkpoint)?,
@@ -561,7 +713,12 @@ impl NormalRun<'_> {
             {
                 diagnostic_state = "terminal_report";
             }
+            #[cfg(test)]
+            let mut terminal =
+                super::measurement::Span::new(super::measurement::Metric::TerminalReport, 0);
             self.report(Material::Terminal, &mut pool)?;
+            #[cfg(test)]
+            terminal.finish(super::measurement::Status::Ok);
             Ok(())
         })();
         #[cfg(test)]
@@ -607,11 +764,23 @@ impl NormalRun<'_> {
                 || Instant::now() + Duration::from_secs(2),
                 |r| r.join_deadline,
             );
+        #[cfg(test)]
+        let mut joining =
+            super::measurement::Span::new(super::measurement::Metric::ResourceJoin, 0);
         let joined = cleanup::join_owned(
             &mut pool,
             &mut (&mut *self.reporting, &mut monitor),
             join_deadline,
         );
+        #[cfg(test)]
+        {
+            joining.finish(if joined {
+                super::measurement::Status::Ok
+            } else {
+                super::measurement::Status::Unknown
+            });
+            drop(joining);
+        }
         #[cfg(test)]
         if !self.journal.root().join("normal-cleanup.json").exists() {
             std::fs::write(
@@ -622,6 +791,11 @@ impl NormalRun<'_> {
             )?;
         }
         require(joined, "team_controller_stop_unconfirmed")?;
+        if self.owner.finalization_requested() {
+            let reporter = self.reporting.close_joined_scope()?;
+            self.owner
+                .finish_resources(pool, monitor, reporter, join_deadline)?;
+        }
         result.and(cleanup_result.and_then(|native| {
             require(
                 native.is_none_or(|r| r.joined && !r.unknown),
@@ -634,6 +808,9 @@ impl NormalRun<'_> {
         pool: &mut WorkerPool,
         monitor: &mut StopMonitor,
     ) -> Result<cleanup::CleanupResult> {
+        #[cfg(test)]
+        let mut timing =
+            super::measurement::Span::new(super::measurement::Metric::NativeCleanup, 0);
         let started = Instant::now();
         let driver_deadline = self.owner.deadline().min(started + cleanup_bound());
         require(
@@ -698,6 +875,12 @@ impl NormalRun<'_> {
             &mut lanes,
             driver_deadline,
         );
+        #[cfg(test)]
+        timing.finish(if result.unknown {
+            super::measurement::Status::Unknown
+        } else {
+            super::measurement::Status::Ok
+        });
         #[cfg(test)]
         std::fs::write(
             self.journal.root().join("normal-cleanup.json"),

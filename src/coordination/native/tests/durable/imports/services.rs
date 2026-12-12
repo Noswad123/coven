@@ -4,8 +4,11 @@ use crate::coordination::native::semantics as service;
 use std::collections::BTreeMap;
 #[path = "../../../../../team_controller/tests/native_run.rs"]
 mod controller_run;
+#[cfg(unix)]
+mod directory;
 mod linked;
 mod review;
+mod semantic_current;
 
 #[test]
 fn guarded_projection_sorts_once_and_latest_import_wins_for_each_row() {
@@ -114,25 +117,58 @@ impl ControllerJournal<'_> {
             active: RefCell::new(None),
         };
         let _diagnostic = self.0.backend.diagnostic_scope();
+        let started = std::time::Instant::now();
         let result = call(engine, &io);
-        let guard = budget
-            .guard(&self.0.root)
-            .map_err(|_| Error::new(Reason::StorageUncertain))?;
-        let mut owned = self
-            .0
-            .evidence()
-            .map_err(|_| Error::new(Reason::StorageUncertain))?;
-        owned["budget"] = counts(engine.caller().budget.inventory(&guard).unwrap());
         self.0
-            .save_checked(&owned)
-            .map_err(|_| Error::new(Reason::StorageUncertain))?;
-        budget
-            .check()
-            .map_err(|_| Error::new(Reason::StorageUncertain))?;
+            .backend
+            .initial_span("native_call", started, result.is_ok());
+        let started = std::time::Instant::now();
+        let guard = budget.guard(&self.0.root);
+        self.0
+            .backend
+            .initial_span("accounting_guard", started, guard.is_ok());
+        let guard = guard.map_err(|_| Error::new(Reason::StorageUncertain))?;
+        let started = std::time::Instant::now();
+        let owned = self.0.evidence();
+        self.0
+            .backend
+            .initial_span("accounting_read", started, owned.is_ok());
+        let mut owned = owned.map_err(|_| Error::new(Reason::StorageUncertain))?;
+        owned["budget"] = counts(engine.caller().budget.inventory(&guard).unwrap());
+        let started = std::time::Instant::now();
+        let saved = self.0.save_checked(&owned);
+        self.0
+            .backend
+            .initial_span("accounting_save", started, saved.is_ok());
+        saved.map_err(|_| Error::new(Reason::StorageUncertain))?;
+        let started = std::time::Instant::now();
+        let checked = budget.check();
+        self.0
+            .backend
+            .initial_span("accounting_postcheck", started, checked.is_ok());
+        checked.map_err(|_| Error::new(Reason::StorageUncertain))?;
         result
     }
 }
 impl crate::team_controller::CoordinationPort for ControllerJournal<'_> {
+    fn service_current(
+        &mut self,
+        engine: &mut NativeCoordination,
+        request: &Request,
+        grant: SemanticAuthorization<'_>,
+        clock: &dyn crate::coordination::native::SemanticClock,
+        budget: &crate::coordination::native::EffectBudget,
+    ) -> NativeResult<MutationReport> {
+        let context = engine.controller_semantic_context(request, grant, clock, budget)?;
+        let result = self.mutate(engine, budget, |engine, io| {
+            engine.controller_service_current_with(request, grant, &context, budget, io)
+        })?;
+        // mutate() includes the REAL independent witness budget checkpoint.
+        context
+            .postcheck(budget)
+            .map_err(|_| Error::new(Reason::ReviewBlocked))?;
+        Ok(result)
+    }
     fn service(
         &mut self,
         engine: &mut NativeCoordination,
@@ -150,9 +186,14 @@ impl crate::team_controller::CoordinationPort for ControllerJournal<'_> {
         raw: &[u8],
         budget: &crate::coordination::native::EffectBudget,
     ) -> NativeResult<MutationReport> {
-        self.mutate(engine, budget, |engine, io| {
+        let mut diagnostic = self.0.backend.initial_diagnostic(raw, budget);
+        let result = self.mutate(engine, budget, |engine, io| {
             engine.controller_apply_with(raw, budget, io)
-        })
+        });
+        if let Some(diagnostic) = diagnostic.as_mut() {
+            diagnostic.finish(&result);
+        }
+        result
     }
     fn import(
         &mut self,
@@ -245,6 +286,19 @@ struct ControllerHost {
     source_b: Sources,
 }
 impl CoordinationHost for ControllerHost {
+    fn settlement_read_authority(&self) -> crate::Result<Rc<Cell<bool>>> {
+        self.base.settlement_read_authority()
+    }
+    fn controller_retire_semantic_selection(&self) {
+        self.epoch.invalidate();
+        self.base.controller_retire_semantic_selection();
+    }
+    fn controller_semantic_selection_snapshot(
+        &self,
+        b: crate::coordination::native::SemanticSelectionBinding<'_>,
+    ) -> crate::Result<crate::coordination::native::ControllerSelectionSnapshot> {
+        self.epoch.capture_semantic(b)
+    }
     fn controller_linked_selection_snapshot(
         &self,
         binding: crate::coordination::native::LinkedSelectionBinding<'_>,
@@ -329,6 +383,12 @@ impl Flow {
         switch: Rc<Cell<bool>>,
         readers: Option<&mut Vec<Arc<crate::team_controller::ReaderDeadline>>>,
     ) -> (Rc<Cell<u64>>, Rc<Cell<Option<u64>>>, Rc<Cell<bool>>) {
+        self.d
+            .f
+            .engine
+            .caller()
+            .host
+            .controller_retire_semantic_selection();
         let vectors: Value =
             serde_json::from_str(include_str!("../../../../pilot-contract-v1-vectors.json"))
                 .unwrap();
@@ -894,6 +954,18 @@ struct FlowHost {
     authorized: Rc<Cell<bool>>,
 }
 impl CoordinationHost for FlowHost {
+    fn settlement_read_authority(&self) -> crate::Result<Rc<Cell<bool>>> {
+        Ok(self.authorized.clone())
+    }
+    fn controller_retire_semantic_selection(&self) {
+        self.epoch.invalidate();
+    }
+    fn controller_semantic_selection_snapshot(
+        &self,
+        b: crate::coordination::native::SemanticSelectionBinding<'_>,
+    ) -> crate::Result<crate::coordination::native::ControllerSelectionSnapshot> {
+        self.epoch.capture_semantic(b)
+    }
     fn controller_linked_selection_snapshot(
         &self,
         binding: crate::coordination::native::LinkedSelectionBinding<'_>,
@@ -1230,6 +1302,12 @@ impl Flow {
         after_producers: bool,
         mut before_bind: impl FnMut(&mut Self, &SelectedBatchAuthority, &Value),
     ) {
+        self.d
+            .f
+            .engine
+            .caller()
+            .host
+            .controller_retire_semantic_selection();
         let final_batch = self.d.f.batch.clone();
         let final_pins = self.d.f.pins.clone();
         let mut prior_pins = final_pins.clone();
@@ -1368,6 +1446,12 @@ impl Flow {
         );
         drop(proof);
         before_bind(self, &final_batch, &original);
+        self.d
+            .f
+            .engine
+            .caller()
+            .host
+            .controller_retire_semantic_selection();
         self.d.f.batch = final_batch.clone();
         self.d.f.pins = final_pins;
         if self
@@ -1668,6 +1752,12 @@ impl Flow {
         &mut self,
         mut readers: Option<&mut Vec<Arc<crate::team_controller::ReaderDeadline>>>,
     ) {
+        self.d
+            .f
+            .engine
+            .caller()
+            .host
+            .controller_retire_semantic_selection();
         let plans = read_owned(&self.d.f.dir.path().join("flow-plans.json")).unwrap();
         let mut sources = vec![];
         for name in ["a", "b", "c", "d"] {
@@ -1862,6 +1952,12 @@ impl Flow {
         assert_eq!(self.d.apply(&r).receipt.outcome, Outcome::Recorded);
     }
     fn admit(&mut self, name: &str) {
+        self.d
+            .f
+            .engine
+            .caller()
+            .host
+            .controller_retire_semantic_selection();
         let vectors: Value =
             serde_json::from_str(include_str!("../../../../pilot-contract-v1-vectors.json"))
                 .unwrap();
@@ -2057,6 +2153,12 @@ impl Flow {
         name: &str,
         override_question: Option<String>,
     ) -> MutationReport {
+        self.d
+            .f
+            .engine
+            .caller()
+            .host
+            .controller_retire_semantic_selection();
         let revision = self.state().slot(&who(name)).unwrap().revision;
         let target = revision + 1;
         let mut plans = read_owned(&self.d.f.dir.path().join("flow-plans.json")).unwrap();

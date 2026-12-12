@@ -1,7 +1,7 @@
 use super::*;
 use crate::coordination::native::{self as k, EffectBudget};
 use crate::team_controller::selection::{PlanEdge, SelectedPlanLineage, TrustedSelectionHost};
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, sync::atomic::AtomicBool};
 
 struct FixtureSelectionSource(Vec<Plan>);
 impl TrustedSelectionHost for FixtureSelectionSource {
@@ -43,6 +43,14 @@ struct FixtureHistorySource {
     trace: Rc<FixtureHistoryTrace>,
 }
 impl super::super::selection::LinkedHistorySource for FixtureHistorySource {
+    fn history_settlement(
+        &self,
+        edge: &SelectedPlanLineage,
+        guard: &WorkspaceGuard,
+        unit: &ControlUnit,
+    ) -> Result<k::LinkedSelectionProof> {
+        self.history(edge, guard, unit)
+    }
     fn history(
         &self,
         edge: &SelectedPlanLineage,
@@ -211,6 +219,21 @@ pub(crate) fn exercise_linked_transition(
         )
     };
     let journal = open(true, true);
+    let directory = {
+        let selected = engine.borrow();
+        crate::coordination::native::controlled_directory_profile(&selected)
+    };
+    if let Some(cap) = directory {
+        let budget = crate::coordination::native::EffectBudget::new(
+            Instant::now() + Duration::from_secs(3),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        engine
+            .borrow_mut()
+            .attach_journal_directory(cap, &budget)
+            .unwrap();
+    }
     let clock = Arc::new(AtomicU64::new(10));
     let selection = TrustedRunSelection::controlled(
         open(false, true),

@@ -382,6 +382,47 @@ fn positive(c: &Control) -> bool {
         _ => false,
     }
 }
+/// Original retained record windows only; no new approval from fresh sampling.
+pub(super) fn controller_window(
+    r: &Request,
+    record: &StoredRecord,
+    freshness: u64,
+) -> Result<Option<(u64, u64)>, Reason> {
+    validate_record(r, record).map_err(|_| Reason::BindingMismatch)?;
+    if !positive(&r.control) {
+        return Ok(None);
+    } // Explicit authority interval still required.
+    let (at, observed, mut through) = if matches!(r.control, Control::Consume(_)) {
+        let v: ConsumptionRecord =
+            serde_json::from_value(record.payload.clone()).map_err(|_| Reason::SchemaInvalid)?;
+        (
+            v.at_unix_ms,
+            v.evidence_observed_at_unix_ms,
+            v.valid_until_unix_ms,
+        )
+    } else {
+        let v: DecisionRecord =
+            serde_json::from_value(record.payload.clone()).map_err(|_| Reason::SchemaInvalid)?;
+        (
+            v.at_unix_ms,
+            v.evidence_observed_at_unix_ms
+                .ok_or(Reason::ReviewBlocked)?,
+            v.valid_until_unix_ms.ok_or(Reason::ReviewBlocked)?,
+        )
+    };
+    let mut from = at.max(observed);
+    through = through.min(observed.saturating_add(freshness).min(SAFE));
+    for check in &record.source_checks {
+        from = from.max(check.checked_at_unix_ms);
+        through = through
+            .min(check.valid_until_unix_ms.ok_or(Reason::SourceBlocked)?)
+            .min(check.checked_at_unix_ms.saturating_add(freshness).min(SAFE));
+    }
+    if from > through {
+        return Err(Reason::ReviewBlocked);
+    }
+    Ok(Some((from, through)))
+}
 
 fn derive(
     state: &State,

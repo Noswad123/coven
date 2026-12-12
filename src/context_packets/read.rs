@@ -57,13 +57,27 @@ pub(crate) fn selected(root: &str, relative: &str, limit: usize) -> Result<Selec
         ]
     }
     let mut dir = File::open("/")?;
+    let observing = crate::read_fs::observed::active();
+    let mut traversed = observing.then(|| std::path::PathBuf::from("/"));
+    if let Some(path) = &traversed {
+        crate::read_fs::observed::directory(path, &dir)?;
+    }
     for component in root[1..].split('/') {
         dir = open(&dir, component, true)?;
+        if let Some(path) = &mut traversed {
+            path.push(component);
+            crate::read_fs::observed::directory(path, &dir)?;
+        }
     }
-    let root_identity = identity(&dir.metadata()?);
+    let root_metadata = dir.metadata()?;
+    let root_identity = identity(&root_metadata);
     let parts: Vec<_> = relative.split('/').collect();
     for component in &parts[..parts.len() - 1] {
         dir = open(&dir, component, true)?;
+        if let Some(path) = &mut traversed {
+            path.push(component);
+            crate::read_fs::observed::directory(path, &dir)?;
+        }
     }
     let mut file = open(&dir, parts[parts.len() - 1], false)?;
     let before = file.metadata()?;
@@ -80,6 +94,12 @@ pub(crate) fn selected(root: &str, relative: &str, limit: usize) -> Result<Selec
             && bytes.len() as u64 == before.len()
             && stamp(&before) == stamp(&after),
         "context_packets_read_changed_or_limit",
+    )?;
+    crate::read_fs::observed::selected_file(
+        &std::path::Path::new(root).join(relative),
+        &file,
+        &before,
+        &bytes,
     )?;
     Ok(SelectedFile {
         bytes,

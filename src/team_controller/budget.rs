@@ -30,6 +30,18 @@ pub(crate) struct ControlUnit {
     stop: SharedStop,
 }
 impl ControlUnit {
+    pub(crate) fn checked<T, E: Into<crate::Error>>(
+        &self,
+        action: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> Result<T> {
+        self.check()?;
+        let value = action().map_err(Into::into)?;
+        self.check()?;
+        Ok(value)
+    }
+    pub(crate) fn metadata() -> Result<Self> {
+        Self::new(Instant::now() + Duration::from_secs(3), SharedStop::new())
+    }
     pub(crate) fn new(deadline: Instant, stop: SharedStop) -> Result<Self> {
         let unit = Self { deadline, stop };
         unit.check()?;

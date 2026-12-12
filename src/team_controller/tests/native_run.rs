@@ -3,6 +3,64 @@ use super::*;
 use crate::coordination::native::EffectBudget;
 use crate::team_controller as t;
 use std::{io::Write, os::unix::fs::OpenOptionsExt, sync::mpsc, time::Instant};
+#[path = "native_approvals.rs"]
+mod approvals;
+#[path = "dispatcher_cases.rs"]
+mod dispatcher_cases;
+#[path = "load_case.rs"]
+mod load_case;
+#[path = "operator_trials.rs"]
+mod operator_trials;
+
+#[test]
+fn load_entry() {
+    use crate::team_controller::measurement as m;
+    let Some(_session) = m::session() else {
+        return;
+    };
+    assert_eq!(
+        std::env::var("COVEN_T_QUALIFICATION_PROFILE").unwrap(),
+        "append-live-directory-enrolled"
+    );
+    if m::kind() == Some(m::Kind::Metadata) {
+        load_case::metadata_stream();
+        return;
+    }
+    let result = normal_case(
+        true,
+        if m::kind() == Some(m::Kind::IpcStop) {
+            5
+        } else {
+            0
+        },
+    );
+    let status = if result["measurement_censored"] == true {
+        m::Status::Censored
+    } else if m::kind() == Some(m::Kind::IpcStop) {
+        m::classify_stop(&result)
+    } else if !result["measurement_parent_error"].is_null() || result["local_reaped"] != true {
+        m::Status::Error
+    } else if !result["error"].is_null() {
+        m::Status::Error
+    } else {
+        m::Status::Ok
+    };
+    m::event(m::Metric::SampleOutcome, status);
+    if m::kind() == Some(m::Kind::IpcStop) {
+        m::stop_evidence(&result);
+    }
+    m::event(m::Metric::NativeTermination, m::Status::Unknown);
+    // Only fixed outcome fields leave the fixture; never print result payloads.
+}
+
+fn qualified_directory(
+    engine: &NativeCoordination,
+) -> Option<crate::coordination::native::EnrolledJournalDirectory> {
+    let mut timing = t::measurement::Span::new(t::measurement::Metric::Provision, 1);
+    let result = crate::coordination::native::controlled_directory_profile(engine);
+    timing.finish(t::measurement::Status::Ok);
+    result
+}
 
 fn witness(root: &Path, name: &str) -> crate::Result<()> {
     let path = root.join("normal-boundaries.json");
@@ -36,6 +94,18 @@ struct ReadHost {
     reads: Rc<ReadProfiles>,
 }
 impl CoordinationHost for ReadHost {
+    fn settlement_read_authority(&self) -> crate::Result<Rc<Cell<bool>>> {
+        self.base.settlement_read_authority()
+    }
+    fn controller_retire_semantic_selection(&self) {
+        self.base.controller_retire_semantic_selection();
+    }
+    fn controller_semantic_selection_snapshot(
+        &self,
+        b: crate::coordination::native::SemanticSelectionBinding<'_>,
+    ) -> crate::Result<crate::coordination::native::ControllerSelectionSnapshot> {
+        self.base.controller_semantic_selection_snapshot(b)
+    }
     fn controller_linked_selection_snapshot(
         &self,
         binding: crate::coordination::native::LinkedSelectionBinding<'_>,
@@ -101,8 +171,172 @@ struct Publisher {
     readers: Vec<Arc<t::ReaderDeadline>>,
     builds: BTreeMap<String, ExactRef>,
     fault: u64,
+    semantic_origin: Instant,
+    semantic_trace: Vec<Value>,
+    semantic_entries: Vec<String>,
+    semantic_owner: Option<Rc<crate::coordination::native::ControllerSelectionRevocation>>,
+}
+fn positive_semantic_floor_remaining(elapsed: Duration) -> Duration {
+    Duration::from_millis(1800).saturating_sub(elapsed)
+}
+#[test]
+fn positive_semantic_floor_is_total_duration_not_additive_wait() {
+    for (elapsed_ms, remaining_ms) in [(0, 1800), (100, 1700), (1800, 0), (2400, 0)] {
+        let elapsed = Duration::from_millis(elapsed_ms);
+        let remaining = positive_semantic_floor_remaining(elapsed);
+        assert_eq!(remaining, Duration::from_millis(remaining_ms));
+        assert_eq!(
+            elapsed + remaining,
+            elapsed.max(Duration::from_millis(1800))
+        );
+    }
 }
 impl t::CoordinationPort for Publisher {
+    fn service_current(
+        &mut self,
+        engine: &mut NativeCoordination,
+        request: &Request,
+        grant: SemanticAuthorization<'_>,
+        clock: &dyn crate::coordination::native::SemanticClock,
+        budget: &EffectBudget,
+    ) -> NativeResult<MutationReport> {
+        let entered = Instant::now();
+        self.semantic_entries.push(request.request_id.clone());
+        let started_ms = entered
+            .saturating_duration_since(self.semantic_origin)
+            .as_millis();
+        let context = engine.controller_semantic_context(request, grant, clock, budget)?;
+        let deadline = budget.absolute_deadline();
+        if self.fault == 115 && self.semantic_trace.is_empty() {
+            let interloper = req(
+                "operator-explicit-interloper",
+                request.expected_revision,
+                request.at_unix_ms,
+                Control::MarkUnknown(MarkUnknown {
+                    caller: who("c"),
+                    assignment_revision: 1,
+                    reason: UnknownReason::NativeUnknown,
+                }),
+            );
+            let report = ControllerJournal(&self.disk).mutate(engine, budget, |engine, io| {
+                engine.controller_apply_with(&encode(&interloper).unwrap(), budget, io)
+            })?;
+            if report.durability != Durability::Committed
+                || report.receipt.outcome != Outcome::Recorded
+            {
+                return Err(Error::new(Reason::StorageUncertain));
+            }
+        }
+        let witness_cut = Rc::new(Cell::new(false));
+        let _witness_action = if matches!(self.fault, 117 | 118) && self.semantic_trace.is_empty() {
+            let cut = witness_cut.clone();
+            let owner = self.semantic_owner.clone().unwrap();
+            let fault = self.fault;
+            let before = self.disk.evidence().unwrap();
+            let frames = before["frames"].as_array().unwrap().len();
+            Some(self.disk.backend.action_at_save(11, move |snapshot| {
+                assert_eq!(snapshot["frames"].as_array().unwrap().len(), frames + 2);
+                assert_ne!(
+                    snapshot["budget"], before["budget"],
+                    "final budget, not confirm cleanup"
+                );
+                assert!(snapshot["temps"].as_array().unwrap().is_empty());
+                assert!(snapshot["unpublished_holds"].as_array().unwrap().is_empty());
+                cut.set(true);
+                if fault == 117 {
+                    std::thread::sleep(
+                        deadline.saturating_duration_since(Instant::now())
+                            + Duration::from_millis(25),
+                    );
+                } else {
+                    owner.invalidate();
+                }
+            }))
+        } else {
+            None
+        };
+        let result = ControllerJournal(&self.disk).mutate(engine, budget, |engine, io| {
+            if self.fault == 114 && self.semantic_trace.is_empty() {
+                let fault = Fault {
+                    stage: 2,
+                    cleanup_fail: false,
+                    create_count: Cell::new(0),
+                };
+                let owned = OwnedIo {
+                    disk: &self.disk,
+                    inner: &fault,
+                    active: RefCell::new(None),
+                };
+                engine.controller_service_current_with(request, grant, &context, budget, &owned)
+            } else {
+                engine.controller_service_current_with(request, grant, &context, budget, io)
+            }
+        });
+        let actual_service_ms = entered.elapsed().as_millis();
+        if matches!(self.fault, 116 | 119) && result.is_ok() && self.semantic_trace.is_empty() {
+            fs::write(
+                self.disk.root.join("operator-plan-recheck"),
+                b"first actual service committed",
+            )
+            .unwrap();
+        }
+        let mut positive_floor_wait_ms = 0;
+        let mut floor_reached = false;
+        // Fill only the remainder of a TOTAL duration floor after real service
+        // and witness success. Never renew or truncate the original unit to pass.
+        let floor_check = if matches!(self.fault, 16 | 100)
+            && matches!(request.control, Control::Consume(_))
+            && result.is_ok()
+        {
+            let waiting = Instant::now();
+            let checked = (|| -> crate::Result<()> {
+                loop {
+                    context.postcheck(budget)?;
+                    let remaining = positive_semantic_floor_remaining(entered.elapsed());
+                    if remaining.is_zero() {
+                        return Ok(());
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                }
+            })();
+            positive_floor_wait_ms = waiting.elapsed().as_millis();
+            floor_reached = checked.is_ok();
+            checked
+        } else {
+            Ok(())
+        };
+        if result.is_ok()
+            && ((self.fault == 101 && self.semantic_trace.is_empty())
+                || (self.fault == 102 && self.semantic_trace.len() == 1))
+        {
+            std::thread::sleep(Duration::from_millis(3100));
+        }
+        if self.fault == 111 && result.is_ok() && self.semantic_trace.is_empty() {
+            budget.stop_for_controlled_test();
+        }
+        if self.fault == 112 && result.is_ok() && self.semantic_trace.is_empty() {
+            fs::write(
+                self.disk.root.join("operator-first-committed"),
+                b"actual first semantic service and witness committed",
+            )
+            .unwrap();
+            while budget.check().is_ok() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        if self.fault == 113 && result.is_ok() && self.semantic_trace.is_empty() {
+            std::thread::sleep(
+                deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(25),
+            );
+        }
+        let post = context.postcheck(budget).and(floor_check);
+        self.semantic_trace.push(json!({"key":request.request_id,"at":request.at_unix_ms,"cas":request.expected_revision,"started_ms":started_ms,
+            "deadline_ms":deadline.saturating_duration_since(self.semantic_origin).as_millis(),"finished_ms":self.semantic_origin.elapsed().as_millis(),"post_ok":post.is_ok(),"witness_budget_cut":witness_cut.get(),
+            "actual_service_ms":actual_service_ms,"positive_floor_wait_ms":positive_floor_wait_ms,"floor_reached":floor_reached && post.is_ok()}));
+        let result = result?;
+        post.map_err(|_| Error::new(Reason::ReviewBlocked))?;
+        Ok(result)
+    }
     fn select_native_read(
         &mut self,
         engine: &NativeCoordination,
@@ -111,6 +345,15 @@ impl t::CoordinationPort for Publisher {
     ) -> NativeResult<()> {
         let select = || -> crate::Result<()> {
             budget.check()?;
+            require(
+                self.readers.len() == 4
+                    && self.readers.iter().enumerate().all(|(i, cell)| {
+                        self.readers[..i]
+                            .iter()
+                            .all(|prior| !Arc::ptr_eq(prior, cell))
+                    }),
+                "controlled_read_binding",
+            )?;
             let index = ["a", "b", "c", "d"]
                 .iter()
                 .position(|name| header.caller.assignment_id == *name)
@@ -120,6 +363,17 @@ impl t::CoordinationPort for Publisher {
                 "controlled_read_revision",
             )?;
             let name = ["a", "b", "c", "d"][index];
+            let reader = self
+                .readers
+                .get(index)
+                .cloned()
+                .ok_or(crate::Error("controlled_read_binding"))?;
+            reader.controlled_check_budget(budget)?;
+            let build = self
+                .builds
+                .get(name)
+                .cloned()
+                .ok_or(crate::Error("controlled_read_binding"))?;
             let runtime = read_owned(&self.disk.root.join(format!("runtime-{name}.json")))?;
             // Read scopes enroll only physically available native receipts.
             // Future execution/cancel request selection remains in the separate
@@ -147,8 +401,8 @@ impl t::CoordinationPort for Publisher {
                     engine.caller().workspace.clone(),
                     name,
                     controlled_producer(),
-                    Some(self.builds[name].clone()),
-                    |inner| t::controlled_reader_with_deadline(inner, self.readers[index].clone()),
+                    Some(build),
+                    |inner| t::controlled_reader_with_deadline(inner, reader.clone()),
                     Some(attempt),
                 )?;
                 require(
@@ -162,7 +416,11 @@ impl t::CoordinationPort for Publisher {
         };
         select().map_err(|error| {
             eprintln!("CONTROLLED_READ_SELECTION error={}", error.code());
-            Error::new(Reason::NativeUnknown)
+            Error::new(match error.code() {
+                "controlled_read_binding" => Reason::BindingMismatch,
+                "team_reader_deadline" | "team_reader_unqualified" => Reason::ProfileUnqualified,
+                _ => Reason::NativeUnknown,
+            })
         })
     }
     fn apply(
@@ -256,6 +514,19 @@ impl t::CoordinationPort for Publisher {
     }
 }
 impl Publisher {
+    fn selected(selected: &Selected) -> Self {
+        Self {
+            disk: selected.disk.clone(),
+            reads: selected.reads.clone(),
+            readers: selected.readers.clone(),
+            builds: selected.builds.clone(),
+            fault: selected.fault,
+            semantic_origin: Instant::now(),
+            semantic_trace: vec![],
+            semantic_entries: vec![],
+            semantic_owner: selected.selection_owner.clone(),
+        }
+    }
     fn stop_boundary(&self, budget: &EffectBudget) -> NativeResult<()> {
         fs::write(
             self.disk.root.join("normal-selection-stop"),
@@ -285,6 +556,14 @@ struct Selected {
     reads: Rc<ReadProfiles>,
     rework: Option<t::NormalSelection>,
     historical: BTreeMap<String, HistoricalInput>,
+    selection_owner: Option<Rc<crate::coordination::native::ControllerSelectionRevocation>>,
+    install_probe: Option<Box<dyn FnMut(&str) -> crate::Result<()>>>,
+    approvals: approvals::Record,
+    used_approvals: std::collections::BTreeSet<String>,
+    queued_delegate: Option<t::QueuedDelegation>,
+    queue_revoker: Option<Arc<t::QueuedCancelPort>>,
+    queued_reads: Option<crate::read_fs::observed::Observation>,
+    queued_plans: Option<Value>,
 }
 struct HistoricalInput {
     runtime: Value,
@@ -387,6 +666,14 @@ fn normal_rework_selection(root: &Path, plan: &t::Plan) -> crate::Result<t::Norm
     })
 }
 impl t::LinkedHistorySource for LinkedHistory {
+    fn history_settlement(
+        &self,
+        edge: &t::SelectedPlanLineage,
+        guard: &WorkspaceGuard,
+        unit: &t::ControlUnit,
+    ) -> crate::Result<crate::coordination::native::LinkedSelectionProof> {
+        self.history(edge, guard, unit)
+    }
     fn history(
         &self,
         edge: &t::SelectedPlanLineage,
@@ -488,6 +775,14 @@ impl Selected {
         root: &Path,
         reporting: Option<&EffectBudget>,
     ) -> crate::Result<(Self, NativeCoordination)> {
+        let deferred = reporting.is_some() || std::env::var_os("COVEN_T_FINALIZATION_FD").is_some();
+        Self::restore_deferred(root, reporting, deferred)
+    }
+    fn restore_deferred(
+        root: &Path,
+        reporting: Option<&EffectBudget>,
+        deferred: bool,
+    ) -> crate::Result<(Self, NativeCoordination)> {
         if let Some(budget) = reporting {
             budget.check()?;
         }
@@ -497,6 +792,7 @@ impl Selected {
         };
         let disk = DiskInventory::restore(root, &root.join("owned-inventory-evidence"))?;
         let catalog = disk.catalog().unwrap();
+        let approvals = approvals::Record::restore(root, &catalog)?;
         let evidence = disk.evidence().unwrap();
         let budget =
             ArtifactBudget::provision_inventory(&guard, read_counts(&evidence["budget"])).unwrap();
@@ -555,7 +851,7 @@ impl Selected {
             batch: selected_batch,
             budget,
             stores: BTreeMap::new(),
-            readers: vec![],
+            readers: t::controlled_unenrolled_readers(),
             builds,
             script,
             fault: operator["fault"].as_u64().unwrap_or(0),
@@ -564,9 +860,17 @@ impl Selected {
             reads: Rc::new(ReadProfiles::new()),
             rework: None,
             historical: BTreeMap::new(),
+            selection_owner: None,
+            install_probe: None,
+            approvals,
+            used_approvals: std::collections::BTreeSet::new(),
+            queued_delegate: None,
+            queue_revoker: None,
+            queued_reads: None,
+            queued_plans: None,
         };
         let mut engine = NativeCoordination::provision(caller);
-        if reporting.is_none() {
+        if !deferred {
             selected.install(
                 &mut engine,
                 None,
@@ -593,7 +897,34 @@ impl Selected {
         unit: Option<&t::ControlUnit>,
         historical: bool,
     ) -> crate::Result<()> {
+        if let Some(revoker) = &self.queue_revoker {
+            revoker.cancel();
+        }
+        if let Some(owner) = &self.selection_owner {
+            owner.invalidate();
+        }
+        engine.caller().host.controller_retire_semantic_selection();
+        if let Some(probe) = &mut self.install_probe {
+            probe("construction")?;
+        }
         let root = &self.disk.root;
+        let initial_delegate = self
+            .queued_delegate
+            .clone()
+            .filter(|_| self.selection_owner.is_none());
+        let initial_capture = if initial_delegate.is_some() {
+            let unit = unit.ok_or(crate::Error("dispatcher_original_install_unit"))?;
+            let capture =
+                crate::read_fs::observed::Capture::begin(unit.deadline(), unit.stop().flag())?;
+            t::OriginalQueuedEnrollment::observe_original_inputs(
+                root,
+                &initial_delegate.as_ref().unwrap().inventory,
+                unit,
+            )?;
+            Some(capture)
+        } else {
+            None
+        };
         let plans = read_owned(&root.join("flow-plans.json")).unwrap();
         let sources: Vec<_> = ["a", "b", "c", "d"]
             .into_iter()
@@ -606,6 +937,9 @@ impl Selected {
             let changed = runtime["source_manifest_ref"] != json!(source.resolved.manifest_ref());
             runtime["source_manifest_ref"] = json!(source.resolved.manifest_ref());
             if publish_selection && changed {
+                if let Some(probe) = &mut self.install_probe {
+                    probe("manifest")?;
+                }
                 write_owned(&path, &runtime);
             }
         }
@@ -685,6 +1019,11 @@ impl Selected {
             }
             profiles.push((self.caller(name), profile));
         }
+        let source_b = if historical {
+            None
+        } else {
+            Some(try_selected_for(root, "a", &plans["a"], &self.caller("a"))?)
+        };
         let base = FlowHost {
             epoch: crate::coordination::native::ControllerSelectionGeneration::new(),
             profiles,
@@ -693,14 +1032,17 @@ impl Selected {
             consent: EffectConsent(vec![]),
             authorized: Rc::new(Cell::new(true)),
         };
+        let owner;
         let host: Box<dyn CoordinationHost> = if historical {
             // Historical cancel/read selection uses the exact runtime requests
             // frozen before drift, never a newly resolved execution context.
+            owner = base.epoch.revocation();
             Box::new(base)
         } else {
-            let source_b = try_selected_for(root, "a", &plans["a"], &self.caller("a"))?;
+            let epoch = crate::coordination::native::ControllerSelectionGeneration::new();
+            owner = epoch.revocation();
             Box::new(ControllerHost {
-                epoch: crate::coordination::native::ControllerSelectionGeneration::new(),
+                epoch,
                 base: Box::new(base),
                 consent: ControllerConsent {
                     request: consent.unwrap_or(Value::Null),
@@ -713,7 +1055,7 @@ impl Selected {
                 revoke: self.revoke.clone(),
                 switch: self.switch.clone(),
                 use_b: Cell::new(false),
-                source_b,
+                source_b: source_b.unwrap(),
             })
         };
         // This test-only registry replacement invalidates the prior generation.
@@ -741,13 +1083,22 @@ impl Selected {
             )
             .unwrap(),
         );
-        drop(guard);
+        if let Some(capture) = initial_capture {
+            let consumed = capture.finish()?;
+            initial_delegate
+                .as_ref()
+                .unwrap()
+                .validate_consumed(&consumed, unit.unwrap())?;
+        }
         let mut caller = std::mem::replace(engine, placeholder).into_caller();
         caller.host = Box::new(ReadHost {
             base: host,
             reads: self.reads.clone(),
         });
+        caller.qualify_directory_host();
         *engine = NativeCoordination::provision(caller);
+        self.selection_owner = Some(Rc::new(owner));
+        drop(guard);
         Ok(())
     }
     fn caller(&self, name: &str) -> Caller {
@@ -798,6 +1149,37 @@ impl Selected {
 }
 
 impl t::NormalInputs for Selected {
+    fn queued_delegate(
+        &mut self,
+        plan: &t::Plan,
+        delegation: &t::QueuedDelegation,
+        engine: &mut NativeCoordination,
+        unit: &t::ControlUnit,
+    ) -> crate::Result<()> {
+        require(
+            self.queued_delegate.is_none(),
+            "dispatcher_delegate_already_selected",
+        )?;
+        let consumed = self
+            .queued_reads
+            .take()
+            .ok_or(crate::Error("dispatcher_restore_observation_absent"))?;
+        delegation.validate_consumed(&consumed, unit)?;
+        self.approvals.validate_queued_policy(delegation)?;
+        require(
+            delegation.root == self.disk.root
+                && delegation.workspace == plan.workspace_binding
+                && delegation.authority == plan.coordination_authority_id,
+            "dispatcher_delegate_scope",
+        )?;
+        self.queued_plans = Some(crate::native_delivery::parse_json(
+            consumed.file_bytes(&self.disk.root.join("flow-plans.json"))?,
+        )?);
+        self.queued_delegate = Some(delegation.clone());
+        self.install(engine, None, unit.deadline(), false, Some(unit), false)?;
+        unit.check()?;
+        Ok(())
+    }
     fn controlled_selection_fault(&self) -> u64 {
         self.fault
     }
@@ -806,7 +1188,26 @@ impl t::NormalInputs for Selected {
     }
     fn current_plan(&mut self, plan: &t::Plan, unit: &t::ControlUnit) -> crate::Result<()> {
         unit.check()?;
+        if let Some(expected) = &self.queued_plans {
+            require(
+                read_owned(&self.disk.root.join("flow-plans.json"))? == *expected,
+                "dispatcher_unapproved_planned_inputs",
+            )?;
+        }
+        if self.disk.root.join("operator-plan-recheck").exists() {
+            if self.fault == 116 {
+                return Err(crate::Error("controlled_current_plan_unavailable"));
+            }
+            if self.fault == 119 {
+                self.selection_owner.as_ref().unwrap().invalidate();
+            }
+        }
         if plan.batch_ref != self.batch.batch_ref {
+            // The selected registry is retired by its actual owner before any
+            // applicability/batch/manifest construction or publication changes.
+            if let Some(owner) = &self.selection_owner {
+                owner.invalidate();
+            }
             let selection = self
                 .rework
                 .as_ref()
@@ -912,6 +1313,7 @@ impl t::NormalInputs for Selected {
                 }))
             }
             t::RunControl::Finalize(index) => {
+                engine.caller().host.controller_retire_semantic_selection();
                 let name = ["a", "b", "c", "d"][index];
                 let state = self.state(engine);
                 let caller = self.caller(name);
@@ -940,6 +1342,13 @@ impl t::NormalInputs for Selected {
                 };
                 let mut plans = read_owned(&self.disk.root.join("flow-plans.json"))?;
                 plans[name] = json!({"revision":old+1,"checked":now,"question":question});
+                if let Some(expected) = &mut self.queued_plans {
+                    require(
+                        read_owned(&self.disk.root.join("flow-plans.json"))? == *expected,
+                        "dispatcher_unapproved_planned_inputs",
+                    )?;
+                    expected[name] = plans[name].clone();
+                }
                 write_owned(&self.disk.root.join("flow-plans.json"), &plans);
                 self.install(engine, None, unit.deadline(), true, Some(unit), false)?;
                 let source = selected_for(&self.disk.root, name, &plans[name], &caller);
@@ -974,6 +1383,9 @@ impl t::NormalInputs for Selected {
         }
         let name = ["a", "b", "c", "d"][index];
         let caller = self.caller(name);
+        if operation != PilotOperation::Reserve {
+            engine.caller().host.controller_retire_semantic_selection();
+        }
         if self.fault == 43
             && index == 3
             && operation == PilotOperation::Reserve
@@ -1039,6 +1451,15 @@ impl t::NormalInputs for Selected {
         if operation == PilotOperation::Admit {
             complete_runtime(name, &mut outcome)?;
             self.result_store(name, engine, outcome["body"].as_str().unwrap(), unit)?;
+            if name == "a" && matches!(self.fault, 150 | 151) {
+                outcome["result_seal"] = Value::Null;
+                outcome["observation"]["state"] = json!("running");
+                outcome["observation"]["authority_revision"] = json!(3);
+                outcome["observation"]["local_termination"] = json!("not_observed");
+                outcome["observation"]["result_ref"] = Value::Null;
+                outcome["observation"]["terminal_cause"] = Value::Null;
+                validate_runtime_publication(&outcome)?;
+            }
         }
         if operation == PilotOperation::Cancel && runtime["observation"]["execution_id"].is_null() {
             let receipt = json!({"contract":codec::CONTRACT,"operation":"cancel","caller":caller,"request_id":request["request_id"],
@@ -1117,6 +1538,14 @@ impl t::NormalInputs for Selected {
         now: u64,
         unit: &t::ControlUnit,
     ) -> crate::Result<Vec<t::OperatorCommand>> {
+        if let Some(delegation) = &self.queued_delegate {
+            delegation.validate_running_files(unit)?;
+            self.approvals.validate_queued_policy(delegation)?;
+            require(
+                now >= delegation.from && now <= delegation.through,
+                "dispatcher_original_policy_expired",
+            )?;
+        }
         let expected: &[&str] = match gate {
             t::InputGate::Contributions => &["input-review:consume:a", "input-review:consume:b"],
             t::InputGate::IndependentReview => &["independent-review:pass"],
@@ -1149,11 +1578,10 @@ impl t::NormalInputs for Selected {
         let guard = unit.guard(&self.disk.root)?;
         let state = self.state(engine);
         let batch = self.batch.batch_ref.clone();
-        let commands = match gate {
-            t::InputGate::Contributions => ["a", "b"]
-                .iter()
-                .enumerate()
-                .map(|(i, name)| {
+        let mut commands = match gate {
+            t::InputGate::Contributions => {
+                let mut commands = vec![];
+                for (i, name) in ["a", "b"].iter().enumerate() {
                     let b = service::binding(&state, &who(name)).unwrap();
                     let request = req(
                         &format!("operator-consume-{name}"),
@@ -1167,17 +1595,28 @@ impl t::NormalInputs for Selected {
                             source_manifest_ref: b.source_manifest_ref,
                         }),
                     );
+                    let operator = rf("explicit-scripted-contribution-review");
+                    let authority = self.approvals.freeze(
+                        gate,
+                        &request,
+                        &state,
+                        engine,
+                        &batch,
+                        &operator,
+                        &mut self.used_approvals,
+                        unit,
+                    )?;
                     let grant = TrustedContributionReview::provision(
                         &guard,
                         engine.caller(),
                         batch.clone(),
-                        rf("explicit-scripted-contribution-review"),
-                        Box::new(ScriptAuthority(request.clone())),
-                    )
-                    .unwrap();
-                    t::OperatorCommand::Consume(request, grant)
-                })
-                .collect(),
+                        operator,
+                        authority,
+                    )?;
+                    commands.push(t::OperatorCommand::Consume(request, grant));
+                }
+                commands
+            }
             t::InputGate::IndependentReview => {
                 let vector = state
                     .slot(&who("c"))
@@ -1200,12 +1639,23 @@ impl t::NormalInputs for Selected {
                         evidence_refs: vec![],
                     })),
                 );
+                let operator = rf("explicit-scripted-independent-review");
+                let authority = self.approvals.freeze(
+                    gate,
+                    &request,
+                    &state,
+                    engine,
+                    &batch,
+                    &operator,
+                    &mut self.used_approvals,
+                    unit,
+                )?;
                 let grant = TrustedIndependentReview::provision(
                     &guard,
                     engine.caller(),
                     batch,
-                    rf("explicit-scripted-independent-review"),
-                    Box::new(ScriptAuthority(request.clone())),
+                    operator,
+                    authority,
                 )?;
                 vec![t::OperatorCommand::Review(request, grant)]
             }
@@ -1239,16 +1689,36 @@ impl t::NormalInputs for Selected {
                         evidence_refs: vec![],
                     })),
                 );
+                let operator = rf("explicit-scripted-human");
+                let authority = self.approvals.freeze(
+                    gate,
+                    &request,
+                    &state,
+                    engine,
+                    &batch,
+                    &operator,
+                    &mut self.used_approvals,
+                    unit,
+                )?;
                 let grant = TrustedHumanDecision::provision(
                     &guard,
                     engine.caller(),
                     batch,
-                    rf("explicit-scripted-human"),
-                    Box::new(ScriptAuthority(request.clone())),
+                    operator,
+                    authority,
                 )?;
                 vec![t::OperatorCommand::Human(request, grant)]
             }
         };
+        if (100..=123).contains(&self.fault) {
+            operator_trials::alter(
+                self.fault,
+                &mut commands,
+                &guard,
+                engine,
+                &self.batch.batch_ref,
+            )?;
+        }
         Ok(commands)
     }
     fn cancellation_scope(
@@ -1257,6 +1727,9 @@ impl t::NormalInputs for Selected {
         unit: &t::ControlUnit,
     ) -> crate::Result<(ExactRef, u64)> {
         unit.check()?;
+        if self.fault == 150 {
+            return Err(crate::Error("controlled_dispatcher_native_unknown"));
+        }
         if self.fault == 9 {
             return Err(crate::Error("controlled_cleanup_scope_unavailable"));
         }
@@ -1284,10 +1757,28 @@ impl t::NormalInputs for Selected {
         Ok(())
     }
 }
-struct ScriptAuthority(Request);
+struct ScriptAuthority {
+    request: Request,
+    identity: crate::coordination::native::SemanticIdentity,
+    _generation: crate::coordination::native::SemanticGeneration,
+    approval: crate::coordination::native::SemanticApproval,
+}
 impl SemanticAuthority for ScriptAuthority {
     fn authorize(&self, request: &Request) -> crate::Result<()> {
-        require(request == &self.0, "explicit_operator_request_mismatch")
+        require(
+            request == &self.request,
+            "explicit_operator_request_mismatch",
+        )
+    }
+    fn controller_identity(&self) -> crate::Result<&crate::coordination::native::SemanticIdentity> {
+        Ok(&self.identity)
+    }
+    fn controller_snapshot(
+        &self,
+        request: &Request,
+    ) -> crate::Result<crate::coordination::native::SemanticSnapshot> {
+        self.authorize(request)?;
+        self.approval.snapshot(request)
     }
 }
 fn selection_for(
@@ -1376,10 +1867,11 @@ struct ActualLane {
     terminal_wait: bool,
     sender: Option<mpsc::SyncSender<ReportCommand>>,
     stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Option<t::OwnedReportThread>,
     execution: Option<Arc<AtomicBool>>,
     completed: mpsc::Receiver<()>,
     pending: usize,
+    joined_scope: Option<t::ReportLaneClosed>,
 }
 enum ReportCommand {
     Start(u64, Instant, String, Arc<AtomicBool>),
@@ -1395,7 +1887,7 @@ impl ActualLane {
         let (complete, completed) = mpsc::sync_channel(16);
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
-        let thread = std::thread::spawn(move || {
+        let thread = t::OwnedReportThread::spawn(move || {
             let mut reports = vec![];
             let mut anchor = None;
             let mut delivery = None;
@@ -1424,6 +1916,7 @@ impl ActualLane {
                     break;
                 }
                 let (wall, origin, generation, execution) = anchor.as_ref().unwrap();
+                let reporting_started = t::measurement::now();
                 let budget = crate::coordination::native::EffectBudget::new(
                     deadline.min(Instant::now() + Duration::from_secs(3)),
                     execution.clone(),
@@ -1471,6 +1964,27 @@ impl ActualLane {
                         .unwrap()
                         .deliver(engine.caller(), query, report, deadline)
                 });
+                if t::measurement::enabled() {
+                    let status = match &result {
+                        Err(e) => t::measurement::classify(e.code()),
+                        Ok(report) if report["error"] == "storage_limit" => {
+                            t::measurement::Status::StorageLimit
+                        }
+                        Ok(report) if report["delivery"] == "received" => {
+                            t::measurement::Status::Received
+                        }
+                        Ok(report) if report["delivery"] == "same-basis-no-retry" => {
+                            t::measurement::Status::Suppressed
+                        }
+                        Ok(_) => t::measurement::Status::Refused,
+                    };
+                    t::measurement::record(
+                        t::measurement::Metric::Reporting,
+                        event as u16,
+                        reporting_started,
+                        status,
+                    );
+                }
                 reports.push(match result {
                     Ok(mut report) => {
                         report["event"] = json!(format!("{event:?}"));
@@ -1503,6 +2017,7 @@ impl ActualLane {
             execution: None,
             completed,
             pending: 0,
+            joined_scope: None,
         }
     }
 }
@@ -1516,12 +2031,28 @@ impl t::OwnedReportLane for ActualLane {
     }
     fn poll_joined(&mut self) -> bool {
         if self.thread.as_ref().is_some_and(|t| t.is_finished()) {
-            self.thread.take().unwrap().join().unwrap();
+            let thread = self.thread.take().unwrap();
+            self.joined_scope = thread.join().unwrap();
         }
         self.thread.is_none()
     }
 }
 impl t::NormalReporter for ActualLane {
+    fn bind_owned_scope(&mut self, scope: t::ReportLaneScope) -> crate::Result<()> {
+        require(
+            self.execution.is_none(),
+            "dispatcher_reporter_already_started",
+        )?;
+        self.thread
+            .as_mut()
+            .ok_or(crate::Error("dispatcher_reporter_not_owned"))?
+            .bind(scope)
+    }
+    fn close_joined_scope(&mut self) -> crate::Result<t::ReportLaneClosed> {
+        self.joined_scope
+            .take()
+            .ok_or(crate::Error("dispatcher_reporter_not_joined"))
+    }
     fn start(
         &mut self,
         wall: u64,
@@ -1530,6 +2061,12 @@ impl t::NormalReporter for ActualLane {
         execution: Arc<AtomicBool>,
     ) -> crate::Result<()> {
         self.execution = Some(execution.clone());
+        require(
+            self.thread
+                .as_ref()
+                .is_some_and(|thread| thread.matches_generation(&generation)),
+            "dispatcher_reporter_generation",
+        )?;
         self.sender
             .as_ref()
             .ok_or(crate::Error("team_report_stopped"))?
@@ -1592,27 +2129,182 @@ impl Drop for ActualLane {
 }
 
 #[test]
+fn deferred_selected_reader_cells_deny_until_install_and_remain_shared_with_publisher() {
+    // Metadata-only fixture: no compiler subprocess, Run, native invocation or
+    // environment mutation is needed to exercise the real deferred install.
+    let fixture = Flow::new();
+    let root = fixture.d.f.dir.path();
+    let builds = ["a", "b", "c", "d"]
+        .map(|name| (name, rf("djinn")))
+        .into_iter()
+        .collect::<BTreeMap<_, _>>();
+    write_owned(&root.join("normal-builds.json"), &json!(builds));
+    write_owned(
+        &root.join("normal-operator.json"),
+        &json!({"commands":[],"fault":0}),
+    );
+    approvals::Record::enroll(root, &fixture.d.disk.catalog().unwrap()).unwrap();
+    let (mut selected, mut engine) = Selected::restore_deferred(root, None, true).unwrap();
+    let original = selected.readers.clone();
+    let mut publisher = Publisher::selected(&selected);
+    let unit = t::ControlUnit::metadata().unwrap();
+    let budget = EffectBudget::new(unit.deadline(), unit.stop().flag()).unwrap();
+    let header = ImportHeader {
+        contract: CONTRACT.into(),
+        authority_id: "authority".into(),
+        request_id: "deferred-reader-smoke".into(),
+        expected_revision: 0,
+        at_unix_ms: 10,
+        caller: selected.batch.pins[2].role.caller.clone(),
+        assignment_revision: 1,
+        source_manifest_ref: None,
+        profile_ref: selected.batch.pins[2].profile_ref.clone(),
+    };
+    assert_eq!(original.len(), 4);
+    assert!(selected.selection_owner.is_none());
+    assert!(selected.historical.is_empty());
+    assert!(Rc::ptr_eq(&selected.reads, &publisher.reads));
+    for (index, cell) in original.iter().enumerate() {
+        assert!(cell.controlled_is_unenrolled());
+        assert!(cell.controlled_check_budget(&budget).is_err());
+        assert!(Arc::ptr_eq(cell, &publisher.readers[index]));
+        assert!(
+            engine
+                .caller()
+                .host
+                .profile(&selected.batch.pins[index].profile_ref)
+                .is_err()
+        );
+        assert!(
+            engine
+                .caller()
+                .host
+                .admission_consent(&selected.batch.pins[index].role.caller, 1)
+                .is_err()
+        );
+    }
+    assert_eq!(
+        t::CoordinationPort::select_native_read(&mut publisher, &engine, &header, &budget)
+            .unwrap_err()
+            .reason,
+        Reason::ProfileUnqualified
+    );
+    assert!(
+        publisher
+            .reads
+            .profiles
+            .iter()
+            .all(|entry| entry.get().is_none())
+    );
+    selected
+        .install(
+            &mut engine,
+            None,
+            unit.deadline(),
+            false,
+            Some(&unit),
+            false,
+        )
+        .unwrap();
+    for (index, name) in ["a", "b", "c", "d"].iter().enumerate() {
+        assert!(Arc::ptr_eq(&original[index], &selected.readers[index]));
+        assert!(Arc::ptr_eq(&original[index], &publisher.readers[index]));
+        original[index].controlled_check_budget(&budget).unwrap();
+        assert!(
+            engine
+                .caller()
+                .host
+                .profile(&selected.batch.pins[index].profile_ref)
+                .is_ok()
+        );
+        let input = t::NormalInputs::effect(
+            &mut selected,
+            index,
+            PilotOperation::Reserve,
+            &mut engine,
+            10,
+            &unit,
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&input.reader, &original[index]));
+        let runtime = read_owned(&root.join(format!("runtime-{name}.json"))).unwrap();
+        let mut selected_header = header.clone();
+        selected_header.caller = selected.batch.pins[index].role.caller.clone();
+        selected_header.profile_ref = input.profile.clone();
+        selected_header.source_manifest_ref =
+            serde_json::from_value(runtime["source_manifest_ref"].clone()).unwrap();
+        t::CoordinationPort::select_native_read(&mut publisher, &engine, &selected_header, &budget)
+            .unwrap();
+        assert!(
+            publisher.reads.profiles[publisher.reads.active[index].get()]
+                .get()
+                .is_some()
+        );
+    }
+    publisher.readers.pop();
+    assert_eq!(
+        t::CoordinationPort::select_native_read(&mut publisher, &engine, &header, &budget)
+            .unwrap_err()
+            .reason,
+        Reason::BindingMismatch
+    );
+    publisher.readers = selected.readers.clone();
+    publisher.readers[2] = publisher.readers[1].clone();
+    assert_eq!(
+        t::CoordinationPort::select_native_read(&mut publisher, &engine, &header, &budget)
+            .unwrap_err()
+            .reason,
+        Reason::BindingMismatch
+    );
+    unit.stop().close();
+    assert!(
+        original
+            .iter()
+            .all(|cell| cell.controlled_check_budget(&budget).is_err())
+    );
+    assert_eq!(
+        fixture.revision(),
+        0,
+        "reader allocation/install must not create K work"
+    );
+}
+
+#[test]
 fn owned_native_child_entry() {
     if std::env::var_os("COVEN_T_CONTROLLED_CHILD").as_deref() != Some(std::ffi::OsStr::new("1")) {
         return;
     }
+    t::protect_resource_fds().unwrap(); // Before readers, reporting, or any worker spawn.
+    let _load_session = t::measurement::session();
     let root = PathBuf::from(std::env::var_os("COVEN_T_CONTROLLED_ROOT").unwrap());
     let inventory = PathBuf::from(std::env::var_os("COVEN_T_CONTROLLED_INVENTORY").unwrap());
+    let restore_unit = t::ControlUnit::metadata().unwrap();
+    let capture = std::env::var_os("COVEN_T_FINALIZATION_FD")
+        .is_some()
+        .then(|| {
+            crate::read_fs::observed::Capture::begin(
+                restore_unit.deadline(),
+                restore_unit.stop().flag(),
+            )
+            .unwrap()
+        });
+    if capture.is_some() {
+        t::OriginalQueuedEnrollment::observe_original_inputs(&root, &inventory, &restore_unit)
+            .unwrap();
+    }
     let plan: t::Plan =
         serde_json::from_value(read_owned(&root.join("selected-normal-plan.json")).unwrap())
             .unwrap();
     let (mut selected, mut engine) = Selected::restore(&root, None).unwrap();
+    selected.queued_reads = capture.map(|capture| capture.finish().unwrap());
     if engine.caller().batches.len() == 2 {
         selected.rework = Some(normal_rework_selection(&root, &plan).unwrap());
     }
-    let mut publisher = Publisher {
-        disk: selected.disk.clone(),
-        reads: selected.reads.clone(),
-        readers: selected.readers.clone(),
-        builds: selected.builds.clone(),
-        fault: selected.fault,
-    };
+    let mut publisher = Publisher::selected(&selected);
     let mut reporting = ActualLane::new(root.clone(), inventory.parent().unwrap().into());
+    let handoff_frames_before = (126..=132)
+        .contains(&selected.fault)
+        .then(|| store::load(engine.caller()).unwrap().frames);
     let result = t::controlled_native_entry(
         &root,
         &inventory,
@@ -1622,6 +2314,12 @@ fn owned_native_child_entry() {
         &mut selected,
         &mut reporting,
     );
+    let handoff_fds_closed = (126..=132).contains(&selected.fault).then(|| {
+        [190, 191].iter().all(|fd| {
+            let flags = unsafe { libc::fcntl(*fd, libc::F_GETFD) };
+            flags < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EBADF)
+        })
+    });
     let state = selected.state(&engine);
     let history = store::load(engine.caller()).unwrap();
     let accepted = state
@@ -1632,9 +2330,24 @@ fn owned_native_child_entry() {
     let material_summary=material.as_ref().and_then(Value::as_array).map(|events|events.iter().map(|event|json!({
         "event":event["event"],"delivery":event["delivery"],"error":event["error"],"rows":event["rows"],"receives":event["receives"],"verification_refs":event["verification_refs"],"human_refs":event["human_refs"],"before":event["before"],"after":event["after"]
     })).collect::<Vec<_>>());
+    let directory_fds_cloexec = engine
+        .caller()
+        .journal_directory
+        .as_ref()
+        .is_some_and(|cap| {
+            use std::os::fd::AsRawFd;
+            let (parent, journal, _) = cap.transfer();
+            [parent, journal].iter().all(|file| {
+                let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
+                flags >= 0 && flags & libc::FD_CLOEXEC != 0
+            })
+        });
     write_owned(
         &root.join("normal-result.json"),
         &json!({"error":result.err().map(|e|e.code()),"contributions":state.contributions.len(),"candidate":state.candidate.is_some(),"decisions":state.decisions.len(),"accepted":accepted,
+            "directory_enrolled":engine.caller().journal_directory.is_some(),"directory_fds_cloexec":directory_fds_cloexec,"directory_exec_probe":root.join("directory-exec-probe").exists(),
+            "measurement_child_gate_close_us":t::measurement::first_point(t::measurement::Metric::GateClose),"measurement_resource_joined":t::measurement::last_status(t::measurement::Metric::ResourceJoin)==Some(t::measurement::Status::Ok),
+            "directory_handoff":read_owned(&root.join("directory-handoff-probe.json")).ok(),"directory_handoff_frames_before":handoff_frames_before,"directory_handoff_frames_after":if handoff_frames_before.is_some() {Some(history.frames)} else {None},"directory_handoff_fds_closed":handoff_fds_closed,
             "k_consumptions":state.contributions.iter().map(|c|json!({"caller":c.caller,"reference":c.consumption_ref})).collect::<Vec<_>>(),
             "k_decisions":state.decisions.iter().map(|(r,d,_)|json!({"reference":r,"operation":d.operation})).collect::<Vec<_>>(),
             "k_evidence":history.entries.values().filter(|e| e.confirmed && e.stage.request.as_ref().is_some_and(|r|matches!(r.control,Control::ImportNative(_)))).filter_map(|e| e.stage.receipt.as_ref().and_then(|r|r.record_ref.clone())).collect::<Vec<_>>(),
@@ -1648,11 +2361,11 @@ fn owned_native_child_entry() {
             "claimed_callback":root.join("normal-claimed-a-admit").exists(),
             "materials":material_summary,
             "slots":state.slots.values().map(|s| json!({"revision":s.revision,"reserved":s.facts.reservation.is_some(),"admitted":s.facts.admission.is_some(),"terminal":s.terminal()})).collect::<Vec<_>>(),
-            "cleanup":read_owned(&root.join("normal-cleanup.json")).ok()}),
+            "cleanup":read_owned(&root.join("normal-cleanup.json")).ok(),"semantic_trace":publisher.semantic_trace,"semantic_entries":publisher.semantic_entries}),
     );
 }
 
-fn normal_case(approved: bool, fault: u64) -> Value {
+fn prepare_normal_case(approved: bool, fault: u64) -> (Flow, PathBuf, t::Plan) {
     let mut f = Flow::new();
     let root = f.d.f.dir.path().to_path_buf();
     let source = root.join("controlled-producer.c");
@@ -1801,52 +2514,74 @@ fn normal_case(approved: bool, fault: u64) -> Value {
         8 => plan.roles[0].provider.credential_ref = Some(rf("different-credential")),
         _ => {}
     }
-    let mut result = if fault >= 20 {
-        let old = selected_batches(&f.d.disk.catalog().unwrap()).remove(0);
-        let mut pins = old.pins.clone();
-        pins[3].role.caller.attempt_id = "d-2".into();
-        let mut vector = old.vector.clone();
-        vector.roles = pins.iter().map(|p| p.role.clone()).collect();
-        let mut batch = old.batch.clone();
-        batch.authorized_batch_vector_ref = ExactRef {
-            id: "rework-vector".into(),
-            sha256: c_hash(c::ReportingDomain::AuthorizedVector, &vector).unwrap(),
-        };
-        let reference = ExactRef {
-            id: "rework-batch".into(),
-            sha256: c_hash(c::ReportingDomain::Batch, &batch).unwrap(),
-        };
-        let new =
-            SelectedBatchAuthority::provision(batch, vector, reference, pins, &Approval).unwrap();
-        let mut catalog = f.d.disk.catalog().unwrap();
-        catalog["batches"].as_array_mut().unwrap().push(json!({"batch":new.batch,"vector":new.vector,"batch_ref":new.batch_ref,
+    (f, root, plan)
+}
+fn prepare_normal_rework(f: &Flow, root: &Path, plan: &t::Plan) -> t::NormalSelection {
+    let old = selected_batches(&f.d.disk.catalog().unwrap()).remove(0);
+    let mut pins = old.pins.clone();
+    pins[3].role.caller.attempt_id = "d-2".into();
+    let mut vector = old.vector.clone();
+    vector.roles = pins.iter().map(|p| p.role.clone()).collect();
+    let mut batch = old.batch.clone();
+    batch.authorized_batch_vector_ref = ExactRef {
+        id: "rework-vector".into(),
+        sha256: c_hash(c::ReportingDomain::AuthorizedVector, &vector).unwrap(),
+    };
+    let reference = ExactRef {
+        id: "rework-batch".into(),
+        sha256: c_hash(c::ReportingDomain::Batch, &batch).unwrap(),
+    };
+    let new = SelectedBatchAuthority::provision(batch, vector, reference, pins, &Approval).unwrap();
+    let mut catalog = f.d.disk.catalog().unwrap();
+    catalog["batches"].as_array_mut().unwrap().push(json!({"batch":new.batch,"vector":new.vector,"batch_ref":new.batch_ref,
             "pins":new.pins.iter().map(|p|json!({"owner_ref":p.owner_ref,"ticket_revision":p.ticket_revision,"scope_ref":p.scope_ref,"profile_ref":p.profile_ref})).collect::<Vec<_>>()}));
-        write_owned(&f.d.disk.directory.join("catalog.json"), &catalog);
-        let mut evidence = f.d.disk.evidence().unwrap();
-        evidence["catalog_sha256"] = json!(codec::bytes_hash(&encode(&catalog).unwrap()));
-        f.d.disk.save(&evidence);
-        let path = root.join("runtime-d.json");
-        let mut replacement = read_owned(&path).unwrap();
-        replacement["reserve_request"]["caller"] = json!(new.pins[3].role.caller);
-        replacement["reserve_request"]["request_id"] = json!("reserve-d-rework");
-        replacement["reserve_receipt"]["caller"] = json!(new.pins[3].role.caller);
-        replacement["reserve_receipt"]["request_id"] = json!("reserve-d-rework");
-        replacement["reserve_receipt"]["request_sha256"] =
-            json!(codec::structured_hash("reserve", &replacement["reserve_request"]).unwrap());
-        replacement["observation"]["caller"] = json!(new.pins[3].role.caller);
-        replacement["observation"]["reservation_ref"] =
-            crate::coordination::wire::receipt_ref(&replacement["reserve_receipt"]).unwrap();
-        write_owned(&root.join("normal-replacement-runtime.json"), &replacement);
-        let mut rejected = read_owned(&path).unwrap();
-        rejected["reserve_receipt"] = json!({"contract":codec::CONTRACT,"operation":"reserve","caller":old.pins[3].role.caller,"request_id":"reserve-d",
+    write_owned(&f.d.disk.directory.join("catalog.json"), &catalog);
+    let mut evidence = f.d.disk.evidence().unwrap();
+    evidence["catalog_sha256"] = json!(codec::bytes_hash(&encode(&catalog).unwrap()));
+    f.d.disk.save(&evidence);
+    let path = root.join("runtime-d.json");
+    let mut replacement = read_owned(&path).unwrap();
+    replacement["reserve_request"]["caller"] = json!(new.pins[3].role.caller);
+    replacement["reserve_request"]["request_id"] = json!("reserve-d-rework");
+    replacement["reserve_receipt"]["caller"] = json!(new.pins[3].role.caller);
+    replacement["reserve_receipt"]["request_id"] = json!("reserve-d-rework");
+    replacement["reserve_receipt"]["request_sha256"] =
+        json!(codec::structured_hash("reserve", &replacement["reserve_request"]).unwrap());
+    replacement["observation"]["caller"] = json!(new.pins[3].role.caller);
+    replacement["observation"]["reservation_ref"] =
+        crate::coordination::wire::receipt_ref(&replacement["reserve_receipt"]).unwrap();
+    write_owned(&root.join("normal-replacement-runtime.json"), &replacement);
+    let mut rejected = read_owned(&path).unwrap();
+    rejected["reserve_receipt"] = json!({"contract":codec::CONTRACT,"operation":"reserve","caller":old.pins[3].role.caller,"request_id":"reserve-d",
             "request_sha256":codec::structured_hash("reserve",&rejected["reserve_request"]).unwrap(),"authority_revision":1,"outcome":"rejected","reason":"controlled capacity refusal",
             "facts":{"execution_authorized":false,"execution_id":null,"reservation_ref":null}});
-        rejected["observation"] = Value::Null;
-        write_owned(&path, &rejected);
-        let selection = normal_rework_selection(&root, &plan).unwrap();
-        t::exercise_owned_normal_selected(&root, plan, Some(selection))
+    rejected["observation"] = Value::Null;
+    write_owned(&path, &rejected);
+    approvals::Record::enroll(root, &f.d.disk.catalog().unwrap()).unwrap();
+    normal_rework_selection(root, plan).unwrap()
+}
+fn normal_case(approved: bool, fault: u64) -> Value {
+    let (f, root, plan) = prepare_normal_case(approved, fault);
+    let mut result = if fault >= 20 {
+        let selection = prepare_normal_rework(&f, &root, &plan);
+        match qualified_directory(&f.d.f.engine) {
+            Some(cap) => {
+                t::exercise_owned_normal_selected_enrolled(&root, plan, Some(selection), Some(cap))
+            }
+            None => t::exercise_owned_normal_selected(&root, plan, Some(selection)),
+        }
     } else {
-        t::exercise_owned_normal(&root, plan)
+        approvals::Record::enroll(&root, &f.d.disk.catalog().unwrap()).unwrap();
+        match qualified_directory(&f.d.f.engine) {
+            Some(cap) if t::measurement::enabled() => {
+                match t::exercise_owned_normal_measured(&root, plan, Some(cap)) {
+                    Ok(result) => result,
+                    Err(e) => json!({"error":e.code(),"stage":"provision"}),
+                }
+            }
+            Some(cap) => t::exercise_owned_normal_selected_enrolled(&root, plan, None, Some(cap)),
+            None => t::exercise_owned_normal(&root, plan),
+        }
     };
     if fault == 13 {
         result["parent_observed_active"] =
@@ -1866,6 +2601,54 @@ fn completion_boundary_terminal_report_failure_preserves_confirmed_normal_comple
         "{result}"
     );
     assert_completion_preserved(&result);
+}
+#[test]
+fn actual_owned_two_consumes_get_distinct_units_only_after_current_committed_postchecks() {
+    let result = normal_case(true, 16);
+    assert_eq!(result["error"], Value::Null, "{result}");
+    assert_eq!(result["accepted"], true, "{result}");
+    let trace = result["semantic_trace"].as_array().unwrap();
+    let contributions: Vec<_> = trace
+        .iter()
+        .filter(|r| r["key"].as_str().unwrap().starts_with("operator-consume-"))
+        .collect();
+    assert_eq!(contributions.len(), 2);
+    assert_eq!(contributions[0]["key"], "operator-consume-a");
+    assert_eq!(contributions[1]["key"], "operator-consume-b");
+    assert_eq!(contributions[0]["post_ok"], true);
+    assert_eq!(contributions[1]["post_ok"], true);
+    for row in &contributions {
+        assert_eq!(row["floor_reached"], true, "{result}");
+        assert!(
+            row["finished_ms"].as_u64().unwrap() - row["started_ms"].as_u64().unwrap() >= 1800,
+            "{result}"
+        );
+    }
+    assert!(
+        contributions[0]["finished_ms"].as_u64().unwrap()
+            <= contributions[0]["deadline_ms"].as_u64().unwrap()
+    );
+    assert!(
+        contributions[1]["finished_ms"].as_u64().unwrap()
+            <= contributions[1]["deadline_ms"].as_u64().unwrap()
+    );
+    assert!(
+        contributions[1]["deadline_ms"].as_u64().unwrap()
+            > contributions[0]["deadline_ms"].as_u64().unwrap()
+    );
+    assert!(
+        contributions[1]["finished_ms"].as_u64().unwrap()
+            - contributions[0]["started_ms"].as_u64().unwrap()
+            > 3000,
+        "the two actual requests must exceed one aggregate unit"
+    );
+    assert_eq!(
+        contributions[1]["cas"].as_u64().unwrap(),
+        contributions[0]["cas"].as_u64().unwrap() + 2
+    );
+    assert_eq!(contributions[0]["at"], contributions[1]["at"]);
+    assert_eq!(result["admissions_spent"], 4);
+    assert_eq!(result["admit_invocations"], json!([1, 1, 1, 1]));
 }
 #[test]
 fn completion_boundary_ipc_stop_during_terminal_flush_preserves_confirmed_normal_completion() {
@@ -2330,6 +3113,7 @@ fn reporting_lane_retained_caller_loses_current_inventory_after_worker_publicati
         &json!({"commands":[],"fault":0}),
     );
     f.d.initialize();
+    approvals::Record::enroll(f.d.f.dir.path(), &f.d.disk.catalog().unwrap()).unwrap();
     f.declare("a");
     let query = encode(&ProgressQuery {
         contract: CONTRACT.into(),

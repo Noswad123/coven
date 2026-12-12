@@ -1,14 +1,70 @@
 # Team Controller V1 Components
 
+## Bounded implementation closure (2026-12-07)
+
+ARC-0038 is done by explicit user acceptance of the delivered private controlled
+controller, lifecycle mechanics and rolling-two FIFO implementation. This is a
+ticket-scope closure, not an all-green runtime qualification or release. Six named
+settlement-drift and unknown/crash safety obligations now belong to ARC-0051 in
+the planning epic. The latest focused 5 passed / 4 failed result and the unrun
+598-entry qualification remain unchanged. Older non-completion statements below
+record the pre-split scope and do not override the current canonical ticket.
+Production/operator wiring, terminal delivery, provider approval and installation
+remain separate gates. No code, deadlines, filesystem integrity or test results
+change with this documentation decision.
+
+## Queue validation artifact and outcome
+
+The rolling-two dispatcher remains an unqualified private component. Its fixed
+validation artifact used Rust test `opt-level=2`, `debuginfo=2`,
+`debug-assertions=true` and `overflow-checks=true`. Toolchain, dependencies,
+target CPU/features, fixture C compiler options, deadlines and storage integrity
+remain unchanged. This is not ordinary release mode, a smaller-debug-info build,
+or a search across compiler settings. Verify the effective compiler settings
+before running the fixed tests; the recorded compiler/artifact metadata verified
+all four settings. Earlier opt0 results and failures remain valid
+historical evidence, not repaired or universally qualified by this artifact.
+
+The declared focused set is the four-job FIFO positive plus the eight corrected
+linked/settlement/cancellation/owner-loss cases, each once in a separate process
+with two test threads and one selected domain. Prepare fixtures before starting
+the active owner-loss target; original captured horizons keep aging. Only a green
+focused gate permits one complete baseline-plus-new-case qualification under the
+same artifact and predeclared domain-isolation grouping. A slow physical sync
+can still exceed the original deadline; optimization is not a latency guarantee.
+
+The nine-entry focused gate finished 5 passed / 4 failed. The actual four-job FIFO
+case passed: the first pair settled in about 9s, the queued pair waited about 9s,
+and all four settled in about 18s. Actual native-worker overlap across two teams
+was observed. Linked positive, active cancellation, owner-loss fencing and
+native-running crash fencing also passed. Three linked final-callback fault cases
+and the same-owner terminal-reconciliation case expired before their required
+targets; those are failures, not qualified prevention evidence. The frozen full
+598-entry component qualification was not run. The earlier opt0 four-job sample
+settled all four in about 59s and remains separate evidence. Neither artifact is
+universally timing-qualified, and neither queue completion proves terminal report
+delivery or installed operator routing.
+
 Status: the controlled normal native program now runs inside the original owned
 Host child, using actual K services, T claims, owned workers and native cleanup.
 The controlled owned J delivery lane is connected through the actual opaque J
-port, selected Unix peer and native source verifier. The controlled candidate has
-bounded source-review clearance, not runtime qualification or ARC-0038 acceptance.
+port, selected Unix peer and native source verifier. The earlier controlled baseline
+had bounded source-review clearance, not runtime qualification or ARC-0038 acceptance.
+The current append + live-directory-enrolled controlled profile has bounded
+independent source clearance, but failed its selected 64-entry qualification gate:
+61 passed and 3 failed. Both profile-absent legacy compatibility sets passed
+20/20. All twenty directory-capability tests and the full-native four-role positive
+passed. The complete 510-entry set was inventoried, not run, because the focused
+prerequisite failed. This is not acceptance of the selected or earlier profiles.
+One T frame-directory sync took 2.741s; its first three startup barriers totaled
+3.205s against the unchanged 3s unit. Another K operation exhausted its unit before
+the intended IPC-loss witness. These are actual runtime qualification failures,
+not permission to weaken deadlines or count earlier refusal as negative coverage.
+Earlier two-backend gates and installer-only checks remain historical and unwaived.
 The approved linked-selection path is connected to the original child's normal
 program and actual dispatch gate through explicit bounded private operator IPC.
 It stages T before K mutation and requires confirmed K linkage before T confirmation.
-The latest expanded two-thread, opt0/debug2 qualification remains non-green:
+The earlier baseline expanded two-thread, opt0/debug2 qualification was non-green:
 435 passed and 11 failed across 446 selected unit entries, with three passing
 compile-fail doctests. All twenty witness safety tests and the broader ordinary-K
 regressions passed. Historical proof validation now retains two complete disk
@@ -25,17 +81,26 @@ callbacks accounted for about 2.94s each. The finite T-log sync comparison did n
 establish a causal performance benefit for fdatasync, so it was not adopted.
 The prior SOURCE 3.058s and J recovery 5.089s failures also remain unwaived.
 Source clearance and successful controlled windows do not qualify timing reliability.
-This is **not accepted ARC-0038 completion**, a production Host, native interoperability
-qualification, provider permission, or human/project acceptance.
+The bounded ARC-0038 closure above is **not** production Host or native interoperability
+qualification, provider permission, or final human/project acceptance.
 There is no operator command or public authority constructor.
 
-The Contributions review gate still uses one absolute three-second unit for its
-two explicit semantic Requests. Per-Request units are a pending scheduling
-clarification, not implemented authority or a reset of any expired operation.
-Any such change must retain bounded setup, sequential committed completion,
-original Owner/batch limits, and refusal after uncertainty, stop or owner loss.
-It would not resolve single-call storage stalls. Worker verification/import and
-its T checkpoint remain one shared unit; no subdivision is authorized here.
+The USER-APPROVED per-distinct-request scheduling extension is implemented as an
+UNQUALIFIED candidate, not an accepted component. Setup and the first semantic
+request share one absolute three-second unit; only a distinct second Contributions
+request may open another after successful committed/current first-request
+postchecks. Each request revalidates the selected plan immediately before checked
+service and postchecks that callback on the SAME supplied unit. Frozen grants are
+not regenerated if plan validation retires their epoch. This does not resolve
+single-call storage stalls. Worker verification/import and its T checkpoint remain
+one shared unit. The selected-profile gate above tests the directory-enrolled
+candidate; the 43/44-entry two-backend gates, 446-entry expanded result and its
+five-test follow-up describe earlier candidates only.
+Actual K services and independent witness persistence demonstrated two committed
+consumptions spanning about 3.7s in aggregate, each inside its own original unit,
+including an accepted replace-backend four-role run. Other append runs completed
+both consumptions but later failed in Compose, or exhausted the first unit and
+correctly withheld the second. No supported-storage liveness guarantee follows.
 
 ## Component Boundary
 
@@ -558,6 +623,424 @@ K acceptance and observed owned-resource cleanup are distinct outcomes.
 
 ## Budget And Predecessor Seams
 
+### Checked Semantic Requests And Approved Scheduling
+
+The approved per-distinct-request scheduling extension is implemented as an
+UNQUALIFIED candidate. Gate setup and the FIRST semantic request still share the
+same original absolute at-most-three-second unit. Only a SECOND distinct explicit
+Contributions Consume/Exclude can open another at-most-three-second unit, after
+the first is fully Committed/Recorded, current through the independent witness
+budget checkpoint, and passes supplied-unit/owner clock, stop, and execution-cut
+postchecks. The old unit is checked again across handover; an expired/uncertain/
+rejected/error/stopped first request cannot be rescued by the next unit. The new
+unit remains capped by the original owner's execution-minus-cleanup cut. Single
+Review/Human gates receive no extra unit. Worker receipt/observation/result plus
+T-checkpoint bundles are UNCHANGED.
+
+The entire frozen list is validated before semantic effects: nonempty, at most
+two contributions or one Review/Human, all gate/control variants, selected
+authority/batch, unique exact keys and contribution identities, and frozen CAS
+n/n+2 with unchanged timestamps. Default-deny capability previews remain setup
+work on the first unit. Per-request current-plan validation runs just before each
+checked service, followed by the supplied-unit owner/clock/stop postcheck. There
+is no regeneration, CAS rebinding, retry, parallel
+waiver or renewed timestamp. A supplied-unit LiveOwner postcheck validates the
+actual owner/gate/clock and existing cleanup cut without opening a unit or using
+the unrelated admission floor.
+
+NormalRun now uses `CoordinationPort::service_current`, whose default is deny.
+The qualified controlled port calls the existing K mutator through a private
+`ControllerSemanticContext`; it does not fabricate receipts or duplicate the
+mutation engine. Ordinary public semantic services, existing legacy controller
+service entrypoints, exact historical replay, wire schemas and hash domains keep
+their existing behavior. An optional context is threaded through the existing
+apply/publication path only for the checked adapter.
+
+The adapter requires an opaque exact-request approval snapshot with a fresh
+private issuer identity, original enrolled interval and callback-free revocation
+pin. The grant forwarder checks actual root/workspace/authority/kind scope and
+exact issuer, operator and batch binding. An actual qualified registry supplies a
+default-deny semantic selection epoch BEFORE covered callbacks; the snapshot is
+immediately pinned to the EXPECTED exact request/batch/operator tuple before any
+authority callback, then must match the generation retained by original gate-time
+approval. Snapshot agreement alone is not a grant. Current clock
+sampling uses the enrolled actual Clock under the SAME deadline/stop flag, never
+rewrites r.at, and is followed by pure revocation/selection checks. Contexts are
+single invocation: exact data replay/confirmation can retain facts but cannot
+become a fresh controller continuation.
+
+Original semantic record windows are additional caps, not new approvals. Consume
+uses its retained valid_until and evidence/source freshness. Positive Verify/Human
+use the existing derived DecisionRecord window, including original consumed-input
+and supporting-pass checks/horizon. These are intersected with the original
+authority interval and checked using fresh time after callbacks, before first
+publication, around publication/confirmation primitives, after settlement, and
+again AFTER the actual independent witness budget snapshot. Unsupported negative
+or Exclude authorities remain default-deny; deliberately enrolled exact negative/
+Exclude snapshots can use their finite authority interval plus existing K rules,
+never an invented SAFE dependency horizon. The selected normal script has only
+the explicit positive commands described below.
+
+The parent fixture builder now enrolls closed `normal-semantic-approvals.json`
+DATA before execution: version/selected label, workspace, authority/run, explicit
+batches and lineage, original interval CONSTANT 10..240010 INCLUSIVE, and exact
+gate/op/verdict/Caller/key/binding-rule command occurrences. This is NEW controlled
+fixture input, NOT derived from a run budget, request time/hash or retroactive
+validity. Unknown/missing fields, duplicates, wildcards, unsupported rules, foreign
+scope or intervals refuse restoration; missing data never auto-enrolls. The label
+is not identity, and JSON is not a grant. Only the selected trusted in-process
+fixture host creates private issuer identities/revocation tokens and typed grants.
+
+At a gate the one-time rule binds Consume to the named contribution's actual
+seal/artifact/source/revision; Review to the exact selected candidate, verifier,
+vector and explicit pass; Human to the exact candidate/vector, actual latest
+confirmed support-pass KEY occurrence and explicit accept. Same-content later
+passes cannot silently substitute a different command occurrence. The request is
+then frozen once. `ScriptAuthority` retains that exact request and original epoch/
+interval rather than just a naked request-equality authorizer.
+
+The selected fixture owner now retains a one-way handle to its ACTUAL host
+generation and retires it BEFORE covered profile/store/source/applicability/
+manifest writes or selection construction. New generations are exposed only
+after construction succeeds; failures leave the old one closed. Host wrappers
+forward the same covering generation or deny. Immutable semantic-source selection
+is distinct from native producer facts, K journal/witness appends and physically
+available native-read scopes: those are not automatically new semantic selections.
+The cooperative registry contract is not atomic protection against an unrelated
+same-UID filesystem writer.
+
+Added tests use actual K services, real independent-witness delegation, and an
+operator-only test program inside the ORIGINAL owned Child/bootstrap/batch lock
+and IPC stop lane. That fixed private test selector does NOT supply approval or
+become a production command. It avoids repeating the worker pipeline for each
+invalid-list/expired-setup/late-commit/stop/owner-loss case. Real committed late
+facts are retained while continuation is denied; stale frozen second CAS is not
+rebound; original approval/source/support windows are not renewed. A delayed
+positive pair intentionally exceeds three seconds in aggregate while requiring
+each original request unit to fit. A separate full four-role positive exercises
+the same checked path and four cumulative admissions. No mock Recorded result is
+used. Review/Human source-window and unsupported-authority/legacy compatibility
+tests exercise the checked K adapter directly.
+
+Source-review follow-up tests additionally cover a live epoch carrying the same
+foreign request/batch/operator snapshot in both host and retained approval, with
+refusal before authority callbacks; issuer/original-window substitution; clock
+regression including after failed expiry; actual Selected.install retirement
+before the first manifest write and after injected construction failure; plan
+unavailability between requests with a live first-unit postcheck; and single
+Review/Human setup overruns and oversized lists. Instance-scoped witness hooks
+expire/revoke at the actual final budget save after real acknowledgement, not
+after mutate returns, and assert retained first facts with no second mutation.
+These are unexecuted test sources, not passing QA evidence.
+
+Implementation and formatting checks do not qualify this extension. Builds,
+focused regressions and full source QA remain parent-scheduled. There is no new
+production approval policy/issuance, universal three-second timing guarantee,
+accepted ARC-0038 result, witness sync/barrier change, J confirmation-budget change
+or weakening of currentness/uncertainty fencing.
+
+### Redundant Fixture Durable Witness Save
+
+The private controlled `OwnedIo::sync_dir` now omits a witness save ONLY after
+successful underlying K directory sync and a fresh independently selected witness
+read, when at least one frame/raw publication matches the active inode and EVERY
+matched durable flag is already exactly true. A false, missing, null or non-boolean
+flag still changes to true and saves; no matched publication retains the prior
+conservative save. Errors, poison, selected inode/privacy checks and append-tail
+validation still refuse before any skip. This is not a generic equal-snapshot
+optimization: direct saves, temp/intent/link/first-durable/cleanup boundaries and
+the final budget checkpoint still persist separately.
+
+Fixture-only diagnostics report `redundant_matched_durable_saves_skipped` alongside
+witness syncs, evidence-read attempts and actual K file/directory syncs, with no
+additional I/O. New unexecuted both-backend regressions assert one fresh read and
+one actual K directory sync for a redundant matched call, with zero witness saves;
+changed flags, unmatched active inodes and generic equal saves still persist.
+Fault cases retain refusal after directory errors, poison, corrupt snapshots,
+unsealed append tails, privacy violations and selected inode substitution.
+
+The actual raw-materialization then K-directory-prepare regression asserts TWO
+redundant saves removed: 18 old-rule saves become 16 retained saves (32 replacement
+witness syncs or 16 append witness syncs), while all three K file syncs and five K
+directory syncs remain. It also checks accounting, exact raw bytes, cold restoration
+and early K-prepare sync failure without a K stage. Fresh semantic operations retain
+their existing 11 meaningful save boundaries; their changed-budget ordinal checks
+are unchanged. These counts are source assertions, NOT measured passing QA results.
+
+This minor fixture-only optimization makes no crash-availability equivalence claim:
+append body/sync/seal acknowledgements still have their existing separate semantics.
+Default production storage, T barriers and all budget/freshness limits are unchanged.
+The last fixed focused QA was red on both backends: replacement 41 passed / 2 failed,
+append 39 passed / 4 failed, each across 43 tests. Meaningful single-call overruns are
+a storage qualification blocker; full 489-test QA remains withheld, with no further
+runtime/persistence optimizations or deadline-case retries. The installer regression's
+constructor fault now uses SAFE-valid checked time 1_000_001 beyond existing source
+applicability 1_000_000, expecting exact `native_sources_expired_or_future` rather than
+an unencodable `SAFE + 1` time. This constructor test correction establishes no new
+green result.
+
+The later recovered append 4.060-second sample is retained, with corrected
+attribution: about 2.4 seconds of actual service/witness work PLUS the old 1.650-second
+additive fixture sleep, not 4.060 seconds of meaningful storage work. Architect-approved
+positive faults 16/100 now apply a TOTAL 1.800-second service-duration floor starting
+at first entry before context capture. Only the remainder is waited after actual
+service/witness success, polling the SAME original context/budget/stop/currentness
+at intervals of at most 10ms. Already-slower real service adds no sleep. A failed
+poll or final postcheck denies continuation and never reports a partial floor pass.
+Traces separate `actual_service_ms`, `positive_floor_wait_ms` and `floor_reached`.
+The two positive requests each retain the floor and existing original-deadline,
+frozen-key/CAS and aggregate-over-three-seconds assertions; deliberate expiry/stop
+stimuli are unchanged. This is a TEST STIMULUS correction, not a production speedup
+or deadline relaxation. The corrected candidate awaits a parent-owned fresh gate;
+prior red results are not waived, and no three-second/hardware guarantee is claimed.
+No directory capability or further persistence/runtime optimization is included.
+
+### Explicit Live Directory Qualification Profile
+
+The subsequent architect-approved candidate adds a NEW private controlled resource
+profile, separate from the floor-stimulus correction:
+`COVEN_K_WITNESS_BACKEND=append` plus
+`COVEN_T_QUALIFICATION_PROFILE=append-live-directory-enrolled`. The latest OLD-profile
+floor gate remains red: replacement 39 passed / 5 failed and append 42 passed / 2
+failed across 44 focused entries. The append pipeline positive passed; meaningful
+fault-115 interloper work and fault-122 T startup still failed. Those results remain
+unwaived. This prospective profile is NOT qualification of the old replacement or
+append resource profile, and is not a production CLI/default or hardware guarantee.
+
+`EnrolledJournalDirectory` is non-deserializable live metadata with exactly two
+owned directory FDs, independently selected parent/journal identities, original root
+identity, workspace/epoch and coordination-authority scope, and the FIXED K relative
+path. Explicit trusted-parent enrollment under the actual K caller and workspace
+guard performs both real journal/parent preparation syncs in their original order,
+with pre/post path/descriptor checks and one absolute at-most-three-second resource
+provisioning budget. Failure issues no cap. Provisioning elapsed time and failure
+are logged separately BEFORE public Run; no operation renews that allowance.
+Directories do not inherit T's single-link regular-file rule. No capability is
+created from discovery, catalog identities, numbers or a serialized durable flag.
+
+The optional caller attachment defaults to None, including cold restoration and
+read-only callers. None retains the EXACT old two-sync preparation path. A claimed
+cap validates actual root, parent and journal paths/descriptors and the selected
+workspace epoch under the existing guard, and around covered I/O/callbacks without
+nested guard acquisition. Thin callback delegates preserve the actual selected
+profile/source/issuer identities while checking namespace bindings before and after
+covered host/inventory callbacks; registry replacement retains that SAME resource
+pin. None does not install these delegates. Observed invalidation is one-way. Missing, symlinked or
+replaced namespaces refuse rather than create/adopt/re-enroll. The qualified branch
+omits ONLY the two repeated K directory-creation preparation acknowledgements.
+Stage/Confirm file and directory publication barriers, raw ArtifactStore namespace
+rules, semantic/witness currentness and ALL fourteen T startup barriers remain.
+First Bind asserts two K file plus two K directory syncs with enrollment, versus two
+plus four with None; both retain eleven meaningful witness saves. Qualified raw
+materialization asserts three K file / three K directory syncs, sixteen witness
+saves and zero redundant-durable-save skips; legacy raw expectations remain three /
+five, sixteen saves and two redundant skips. These are unexecuted source assertions.
+
+Qualified temporary creation returns actual custody to K's existing tracker even
+if its post-creation namespace check fails: writes then refuse and unknown charges
+remain retained. Cleanup validates the namespace and temp's descriptor/path inode;
+an invalid path is retained without unlinking a substituted, unowned leaf. The
+owned file descriptor is still closed. This cooperative scoped contract is not an
+atomic guarantee against an unrelated malicious same-UID filesystem writer.
+
+The TEST-ONLY transport consumes an actual typed cap on TrustedRunSelection. It
+exports state/journal FDs at reserved slots 190/191, IPC at 198 and executable at
+199 (workers target 194..198). ALL sources are duplicated above that range IN THE
+PARENT before any target install, including the executable whose child program path
+uses slot 199. pre_exec performs only descriptor syscalls; source copies are RAII
+owned and close-on-exec. The original child protects received descriptors before
+any worker spawn, but an environment flag alone does not transfer foreign descriptor
+ownership. After authentication the sealed actual OwnedHostContext takes RAII slot
+custody once; partial/failed authenticated transfers close only those copies, and
+from_raw_fd conversion requires that sealed context. An inert isolated child that
+fails authentication exits and the OS closes its inherited copies. Directory
+metadata is a NEW private cfg(test) `StartBinding.directory` member, carried in the
+existing PRIVATE authenticated Start/ready exchange and bound by the existing
+Owner ready-binding digest. It is NOT a public T/K/N/C/J wire-field change or proof
+from FDs alone. Actual original Start secret, confirmed Owner's exact
+ready digest, latch and scope checks precede attachment. FDs/environment flags alone
+are not proof of prior fsync. Manual/recovered entry cannot mint the sealed context.
+The cap attaches under the SAME child-bootstrap deadline/stop; failure closes the
+received custody without re-enrollment. Parent linked fixtures may explicitly keep
+their own freshly provisioned cap; cold inventory is never promoted into one.
+
+Existing helper names remain legacy-compatible. The explicit
+`exercise_owned_normal_selected_enrolled` helper accepts a typed cap; fresh native
+fixture factories call `controlled_directory_profile` only when the new profile is
+selected. Current-effect construction checks the namespace after callbacks under
+its existing guard; its final time gate retains a PURE one-way liveness check, with
+no filesystem I/O after fresh time sampling. Semantic contexts validate namespace
+before sampling their original clock. Thus a later callback cannot convert stale metadata into a permit
+or successful post-witness continuation. No new execution authority is introduced.
+
+Both reviewers source-cleared the directory profile. Before profile qualification,
+seven additional individually named negatives exercise its ACTUAL authenticated
+original owned-child context, not a manufactured Start DTO: same deadline with a
+different stop identity after successful budget construction; expired/stopped
+original bootstrap budget; repeated take/attachment after one actual cap; swapped
+owned descriptor roles; missing owned endpoint through the existing adoption check;
+and root/workspace/authority mismatch plus faulted actual received transfer scope.
+The sole expiry stimulus waits only to the original bootstrap deadline (at most
+the original three seconds plus a one-millisecond crossing), never a global warmup.
+Wrong-stop refusal also requires the original budget to remain live afterwards.
+FD faults manipulate only the child's authenticated owned copies, without parent
+global dup2, and assert closure without producing a cap. Single-use coverage asserts
+the first cap remains attached with the SAME FD pair, while second take/attachment
+refuse; it does not invent another method policy. Every case compares real K frame
+counts before/after and requires no semantic entry, native invocation or admission.
+These cfg(test)-only probes and witnesses are unexecuted coverage sources; runtime
+checks, units and policy are unchanged.
+
+Prospective gate FROZEN BEFORE any builds/tests of this candidate:
+
+- Source review must clear before building. Run ALL existing 44 scheduling/floor
+  focused entries, with no fault-115/fault-122 or other failing-name omissions, plus
+  ALL original 13 directory entries AND all seven authenticated-handoff negatives
+  once under APPEND + LIVE-DIRECTORY-ENROLLED selected Host. Source inventory is
+  44 + 13 + 7 = 64 focused entries, with no name omissions.
+- Include targeted legacy None/full-preparation/cold/read-only checks and both
+  witness backends' semantic-currentness compatibility. Legacy full native
+  performance is not this new profile's normative qualification requirement.
+- Only if that focused gate is green, run the FULL existing 490 entries plus ALL
+  20 new registered entries once under the explicitly selected new profile
+  (490 + 13 + 7 = 510 source-inventory entries). No
+  assertion relaxation, timing retries or larger deadlines are authorized here.
+- Retain all old failures. Source assertions and this profile declaration establish
+  no new green result, ARC-0038 completion or universal three-second guarantee.
+
+New registered entries (20 source-inventory names, all included, including the isolated exec helper):
+
+- `directory_enrollment_requires_both_real_acks_and_post_callback_pins`
+- `directory_first_bind_keeps_publication_barriers_and_legacy_none_preparation`
+- `directory_namespace_scope_and_epoch_faults_refuse_without_adoption`
+- `directory_stage_confirm_faults_and_shared_original_unit_still_fence`
+- `directory_cold_none_readonly_never_enrolls_or_creates`
+- `directory_after_source_callback_swap_refuses_current_effect_before_permit`
+- `directory_invalid_namespace_cleanup_retains_holds_and_never_unlinks_substituted_temp`
+- `directory_enrolled_raw_materialization_keeps_witness_boundaries_without_prepare_dir_acks`
+- `directory_exec_probe_entry`
+- `directory_partial_transport_closes_only_owned_duplicates_and_preserves_foreign_source`
+- `directory_manual_bootstrap_data_cannot_obtain_authenticated_owner_context`
+- `directory_enrolled_original_child_proves_custody_and_cloexec_before_worker_exec`
+- `directory_host_fd_collision_including_ipc_and_executable_preserves_original_child`
+- `directory_authenticated_handoff_rejects_same_deadline_different_stop_126`
+- `directory_authenticated_handoff_rejects_expired_original_budget_127`
+- `directory_authenticated_handoff_rejects_stopped_original_budget_128`
+- `directory_authenticated_handoff_and_attachment_are_single_use_129`
+- `directory_authenticated_handoff_rejects_swapped_owned_fds_130`
+- `directory_authenticated_bootstrap_rejects_missing_owned_fd_131`
+- `directory_authenticated_handoff_rejects_transfer_scope_mismatch_132`
+
+### Opt-In Load Measurement
+
+The later user request is MEASUREMENT ONLY: collect wait-time context, not acceptance,
+deadline changes, retries or a qualification result. The existing full 510-entry gate
+remains blocked/unrun. A new `controller_run::load_entry` is inert without the explicit
+validated test-only load flag. No real provider is used. Profile is append plus
+append-live-directory-enrolled, ownership-log sync `all`; COVEN_T_PHASE_TIMING must
+be ABSENT. The new sample ID/kind/common CLOCK_MONOTONIC microsecond origin are only
+measurement data, forwarded after env_clear; actual bootstrap and authority remain.
+
+The finite supervisor is `src/team_controller/tests/load_supervisor.py`, invoked only
+after source review with Python 3 and `--lock-existing` pointing to the parent's
+explicit existing owned load lock. It performs ONE fresh offline/locked two-job
+opt0/debug2 Cargo build, resolves the ONE pure Rust stop-classification regression
+from that binary's test inventory, and executes it exactly once with NO load flag.
+That finite safety-check phase (not a workload sample or warmup) and all of its
+descendants finish BEFORE the fresh measurement origin/windows start. It then runs
+the exact waves N1,M1,N2,S1,M2,N4,S2,M4,N1,S4,M1,N2,N1,N1:
+12 normal teams (four at each concurrency), seven IPC-stop teams (1/2/4), eight
+metadata streams (2/2/4; 32 planned operations), 27 attempts total. Each sample is a
+fresh process/workspace/HOME/XDG/TMP/cwd, one exact test with test-threads=2. Ready/GO
+aligns workload starts AFTER fixture/enrollment preparation and BEFORE public Run;
+it never pauses an in-flight Owner. Waves finish/reap all descendants before the next.
+There are no warmups, discarded first samples, replacements or retry waves.
+
+Rows are buffered in memory (1536 records and 512KiB output per process), fixed enum
+metric/status and numeric detail/start/end/duration fields, without keys, hashes,
+paths, prompts or credentials. They are flushed outside hot spans, never appended
+to the actual journal/witness. Durations use a common monotonic origin, not remaining
+budget subtraction. Provisioning is separate; directory provisioning detail 1 is
+nested in whole provisioning detail 0. Run-to-handle and active observation, full
+control/semantic units, semantic setup/request, verification/import plus T checkpoint
+as one bundle, confirmed semantic completion, terminal report, native cleanup,
+resource join and actual controller reap remain distinct. Import/verify/checkpoint
+are nested timings, NOT additive independent work. Parent IPC SHUTDOWN INITIATION
+is timestamped BEFORE its syscall, not falsely labelled closed-at-start. Actual
+shutdown completion/outcome are separate metrics/fields. ACTUAL child gate-close
+is distinct; gate timestamps are captured at logical closure before
+metric-buffer logging. Reporting received/refused/storage_limit/suppressed outcomes
+are counted from the actual reporting results, never fabricated Published events.
+
+Normal teams use fault 0 and stop teams fault 5 ONLY. Existing controlled producer
+200ms ACK delay, held sibling readiness barrier, scripted review and five-second
+global stop wait are labelled fixture overheads and NOT subtracted from headline
+waits. The global wait is timed at its existing wait call. Local reap is never native
+termination proof; native termination remains separately unknown. Stop outcomes
+require actual overlap-stop issuance and ordered request <= shutdown-initiation <=
+ACTUAL child-gate-close, successful shutdown, and positive cleanup/resource-join/reap
+evidence. A child already closing before initiation is NOT IPC-response latency.
+A genuine response may precede the shutdown syscall's return; no after-completion
+ordering is required.
+Missing target/cleanup is error/unknown, never Stopped. Positive local stop with
+native-unknown evidence is separately `stopped_unknown`, not native termination proof.
+
+Metadata streams prepare real controlled verified contributions and live directory
+enrollment before measurement. Each distinct ordinary Consume A1/B1/A2/B2 request
+and exact grant is built ONCE at that operation's start. Timestamp is fresh logical
+10+elapsed from ONE original fixture/approval anchor established BEFORE preparation
+and GO; that anchor and original 10..240010/source/support caps are never refreshed.
+CAS remains base+2i from pre-sequence state, without conflict repair/resampling.
+No live T Owner,
+effect permit, worker or native admit is created during that measured sequence.
+The ORDINARY semantic API plus independent witness budget save is not the checked
+controller adapter and does not predict a longer controller deadline. Fifteen
+seconds is an EXTERNAL observation threshold only: paired immediate START/OP_END
+notices identify only genuinely in-flight calls; rich rows stay buffered and are
+counted once. Start notices let the observer
+report a slow blocked call; returning over threshold records actual duration and
+stops the stream, with no next operation, repair, kill-at-15s or 15s EffectBudget.
+Errors, uncertainty or expired original support also stop the stream.
+
+Supervisor storage is a unique owned directory under verified HOME/.cache/agent-test-runs
+on unchanged btrfs with more than 8GiB free. No pre-existing pn.HC9lGV/cache/history/
+locks are reused or removed. Logs are capped at 2MiB/sample plus 8MiB build (under
+64MiB total). The single build has a separate finite ten-minute budget. ONLY after
+build success, compiler finalization and the pure safety check do the measurement origin and
+full 15-minute launch / 20-minute total-with-cleanup clocks begin. No warm sleep.
+Stop observing/request cooperative cancellation around minute 17, giving a
+shutdown-relative 145-second grace (capped at finish minus 15 seconds) before
+last-resort escalation and identity-safe reap. A measurement-only owned stop marker
+lets team parents call OwnedHost.close (no execution authority); metadata checks
+the marker before the next call and after return, without interrupting fsync.
+Parents without that port receive TERM first to close child IPC. Original
+3s/240s/121s application budgets remain intact;
+uncancellable filesystem calls can outlive observation caps and are censored, not
+claimed stopped. Linux subreaping, all /proc task children and held PID-identity-safe
+pidfds track original descendants, including sessions. Child acceptance revalidates
+the enumerated parent's start identity AND held-pidfd liveness after enumeration;
+child pidfd/start/PPID must remain stable. Unknown subreaper orphans require actual
+direct-child custody and pre-existing-child exclusion; ambiguous provenance refuses
+adoption/deletion. Final absence discovery is evaluated BEFORE current ambiguity
+and live-identity checks, so ambiguity learned by that final scan forbids deletion.
+Dead pidfds never fall back to numeric signals. Stop owned parents first to
+close actual child IPC; preserve cooperative cleanup before last-resort kill/reap.
+Emit bounded raw metrics and machine summary before deleting ONLY the exact owned
+root, and only after original descendant absence is proven; cleanup failures retain
+and identify that bounded root. Parent retains ownership/removal of its lock.
+Summary exposes success-only endpoint n and a separate overall normal-Completed
+cohort for finish headlines. Successful handles before later failure retain their
+own endpoint denominator; failed/unknown/censored time-to-failure, missing milestones,
+attempted/not-started denominators and late-returning metadata are separate buckets.
+Summary uses median and slowest for four-team groups, NOT p99; correlated call counts
+are not independent team counts. Failures, setup failures, not-started, censored and
+unknown completion outcomes remain explicit. This source adds no new green result.
+Harness regression sources are in `test_load_harness.py` (stdlib unittest/mocks,
+future invocation with Python -B) and the Rust pure stop-classification test. They
+cover PID reuse, dead-pidfd refusal/orphan custody, immediate completion pairing,
+mixed endpoint cohorts/late returns, post-build clocks and positive shutdown grace.
+These sources have not been executed before parent review.
+
 `ControlUnit` retains one absolute monotonic deadline and an irrevocable stop flag.
 Its guard acquisition polls without renewing a three-second wait. The cleanup
 ledger explicitly describes three initial seconds, four slots with nine serial
@@ -614,6 +1097,258 @@ binding. Unknown is retained, and reserve/admit/rework remain fenced. This does
 not create T cancellation authority, a CleanupScope, a cancel invocation or a
 termination fact. The T gateway and finite cleanup scope supply the separate
 controller layer described below.
+
+## Private Rolling Dispatcher Candidate
+
+This is an **uncompiled, unrun source candidate**, not independent source
+clearance, a green qualification gate, or ARC-0038 acceptance. It adds no
+installed command, operator endpoint, public authority constructor or ARC-0039
+routing. The measurement and earlier failed qualification records above remain
+unchanged; no measurement workload has been run for this dispatcher candidate.
+The candidate is not available as an installed feature. Preliminary NO-GO review
+findings require another independent source review before any build or test run.
+The parent reported that the preceding source compiled and all 24 focused
+observer/fence/resource/reader tests passed, with QA-owned temporary data and
+retained-UNKNOWN cleanup verified by that outer run. No actual native queue
+integration ran. The subsequent lint corrections and linked integration sources
+described here have not been compiled, linted or executed; those earlier results
+do not establish their outcome. The unrelated manifest homepage warning remains
+outside this change.
+
+### Scope And Admission
+
+`dispatcher.rs` owns one explicitly selected Host/storage domain outside every
+selected workspace. `SelectedDomain` pins a private catalog, directory and lock
+identity. `FenceStore` holds the persistent exclusive process lock for the
+owner's lifetime. This is not a machine-wide quota, provider quota or recovered
+execution authority. The owner is single-threaded; native work runs in the
+original owned children rather than a semaphore around the load supervisor.
+
+There are exactly two durable occupancy fences and at most eight pending FIFO
+intents. STARTING, ACTIVE, QUIESCING and UNKNOWN all occupy a fence. Pending
+intents have no Run, Owner, native reservation or admission authority. Activation
+durably reserves a fence before attempting Run. A busy workspace at the FIFO
+head blocks later intents without spending a fence; this compares all durable
+occupied fences, including cold UNKNOWN, not just live jobs. Cheap original
+issuer/time/cancellation checks discard expired or revoked intents before busy
+or capacity checks. Valid busy heads retain strict FIFO. Full filesystem input
+validation runs at submission and actual activation, not on every waiting poll.
+Only one STARTING handshake is in flight: it is progressed before unrelated
+blocking startup I/O, without renewing its original unit. Once each handshake is
+confirmed, two teams may be ACTIVE. The actual acquired batch
+lock is retained and transferred to the original child, not released and raced
+against another acquisition. A rejected or uncertain activation after reservation
+retains UNKNOWN occupancy; it is not automatically retried or refunded.
+
+All existing team limits remain: three-second control units, 240-second team
+horizon, 75-second native admission allowance, full 121-second cleanup schedule,
+two simultaneous contributors, four cumulative admissions, original approval and
+source/support intervals, and existing publication barriers/checksums. Queue wait
+does not renew any of these authorities. Ticket timing separates enqueue to
+activation, activation to handle, and activation to settled fence. No completed
+job history is retained by the dispatcher.
+Domain enrollment/open, submission, activation validation/reservation and clear
+each carry one explicit metadata unit of at most three seconds through their
+reads, writes, synchronization and acknowledgement. A late reservation cannot
+start Run; uncertain persistence poisons the store. The team execution clock
+starts at fresh Run, not at fence reservation. Domain creation acknowledges the
+actual parent-directory namespace barrier and validates parent/root identities
+before and after that barrier; a parent metadata flag is not durability proof.
+
+### Original Enrollment And Revocation
+
+The controlled factory captures the actual original selected policy/source scope
+once before enqueue. The private delegation pins Plan, workspace, authority,
+selection epoch, original interval `10..240010`, and thirty original file
+hash/device/inode bindings, plus the original presence/absence and any present
+binding of `normal-current-plan.json` and `normal-replacement-runtime.json`.
+The latter is the explicit preapproved P1 replacement input, not a fresh queued
+scope. Inputs include the complete `flow-plans.json`, all
+planned original rule/instruction files, operator policy, builds/executables,
+initial runtime resolution inputs and selected catalogs. The parent captures
+bytes as enrollment and the actual restore consume them, not a post-restore
+copy. The child defers execution-selection installation until its consumed reads
+match that enrollment. The deferred installation is itself observed and checked
+before replacing the registry, under its original metadata unit and WS guard.
+In-run c/d finalization may derive manifests/questions under the original policy;
+the selected adapter retains the exact approved/derived plans and rejects other
+substitution. Initial runtime/catalog pins do not freeze future manifests or
+forbid ordinary native/T record appends. Its bytes are data, not a new approval. Child-local
+selection generations delegate the original policy and retain its interval.
+The child accepts this data only through original confirmed Start/Owner/readiness
+and latch custody; a JSON object, matching digest, environment flag or FD number
+alone cannot enroll a queued run.
+
+`OwnerTicket` is cancellation-only. Its independent port closes the actual parent
+execution gate and shuts down the actual control IPC without an owner-thread
+metadata poll. Control EOF revokes the child's actual gate through the existing
+owned monitor. Cancellation before port registration is latched. Dropping the
+original enrollment revokes even when ticket socket/Arc clones survive. The
+retained actual parent issuer engine and revoker revoke before covered mutations
+or retirement; retaining only a new child's restore with `queue_revoker == None`
+cannot substitute for that custody. The monitor starts before child delegation,
+and direct deny-only control-EOF checks bracket initial installation.
+This is cooperative local revocation, not a hard real-time storage guarantee.
+
+Private descriptor targets are directory descriptors 190/191, finalization 192,
+same-OFD batch lock 193, control 198 and selected executable 199. Every source is
+staged outside the target range before duplication; the six-source collision
+path uses the same staging. Children protect these resources with CLOEXEC before
+worker exec. The existing exec probe now checks 192/193 as well. The bounded
+private Start binding permits at most 8192 bytes; public T/K/N/C/J schemas and
+hash domains do not change.
+FD193 is **batch-lock custody, not revocation**. Revocation uses the actual gate
+and control EOF. The RAII spawned-child owner is installed at the successful
+spawn return, before subsequent fallible work. Latch-attempt disposition changes
+at the actual single-byte write inside the gate, not at an outer release call.
+
+### Closed Resources And Settlement
+
+`resource_join.rs` consumes the actual reaped worker pool, joined IPC monitor and
+joined reporting thread after irrevocable gate closure and zero dispatch leases.
+Reporting custody comes from the actual selected adapter's owned thread wrapper,
+bound once to a single-use original-owner report scope, selection and gate. There
+is no generic joined-thread-plus-generation-string proof constructor. This proves
+local reporter retirement, not delivery or final Published. Unmanaged receiver
+N turns are outside this domain cap; their completion is not invented here.
+It emits one bounded receipt on the independent original-child finalization
+channel. Intake binds domain, slot, generation, selection, handle, Owner and Start,
+and requires a token made from the actual owned Child wait. Result JSON, metrics,
+PIDs and exit status alone are insufficient. A never-attempted latch plus owned
+child finalization is distinct from `released == false`; an attempted latch
+requires the full authenticated receipt. Partial, duplicate, missing, foreign or
+failed-child receipts retain occupancy.
+
+`settlement.rs` retains original closed-resource custody, the actual batch lock,
+WorkspaceGuard and one fresh read-only control unit through durable fence clear.
+It covers all selected callers and retained native-capable T claims against
+complete confirmed T history and independently inventoried K history. Native
+bindings include caller, assignment revision, operation, original key/digest,
+preparation and available receipt refs. Pending publications, uncovered claims,
+unsettled inventory or missing native terminal/no-execution facts refuse clear.
+All authority, independent-inventory and linked-history callbacks finish before
+the final currentness phase. A fixed final T load follows the actual K settlement
+validation, under the same locks, original read unit and consumed-read capture;
+this is not a reload-until-stable loop. No callbacks follow that phase.
+`read_observation.rs` records exact consumed bytes,
+namespaces, descriptor/path identities and privacy metadata, including independent
+T catalog/inventory/ownership-log data and earlier frames. It also retains
+primitive qualified read-authority revocation pins. The final checker is callback
+free: it does not reload a history, rerun linked-history validation, accept a new
+raw snapshot, or loop until stable. Settlement-only inventory/history/read-authority
+qualification is default-deny; ordinary semantic/wire APIs remain unchanged.
+With no capture, a failed ordinary read performs no absence-observation probe.
+Selected-source capture records every directory FD actually traversed by the
+original component-wise nofollow reader, including root ancestors. Its final
+callback-free checks repeat equivalent descriptor-relative nofollow traversal
+before and after reads. A symlink to a moved original directory is refused even
+if the leaf inode and bytes are identical. Ancestor pins contain identity, type
+and privacy metadata, not directory mtimes, sizes or entry counts. Unrelated
+workspace activity does not invalidate those ancestor pins; ordinary readers and
+retained K hardlinks keep their existing semantics.
+Limits remain 2048 paths, 256 MiB of file bytes, four captures and 64 authority
+pins per capture. Aliases of the same issued authority pin are deduplicated per
+capture, not conflated with distinct issuers having the same boolean value.
+Conflicting observations and exhausted limits retain old pins and poison active
+captures; catching an error cannot finish an incomplete observation successfully.
+The retained locks and original read unit cover proof consumption, callback-free
+checks and durable clear acknowledgement. A callback changing already-read T/K
+or external inventory data therefore refuses clear. This
+metadata read cannot invoke native work or renew execution approval. A failed
+initial settlement retains same-owner closure custody for an explicit later
+`try_settle`; normal polling does not repeatedly scan UNKNOWN metadata.
+
+Owner loss discards pending intents and leaves occupied cold fences without live
+jobs or settlement custody. Cold open does not adopt a PID, replay Run, infer
+closure from a file or reset capacity. There is no force-clear or automatic
+recovery. A genuinely unknown native provider can consume capacity indefinitely.
+Fence mutation uses a bounded checksummed snapshot and durable intent marker;
+write/acknowledgement failure poisons the live store without retry. Leftover
+intent/failed markers reject cold open. A durable `clear.guard` remains for the
+original live owner after clear, so a late clear acknowledgement cannot become
+cold free capacity. Only a non-poisoned clean close removes that exact guard;
+owner crash with it present refuses cold opening. The extra poison write is best-effort:
+this does not promise crash availability or marker durability after arbitrary
+storage failure. Missing/corrupt state is never initialized by discovery.
+
+### Source Test Inventory And Remaining Gates
+
+Unrun source tests include four independent real four-role jobs rolling through
+two slots with explicit native/human outcomes; eight-intent overflow and pending
+cancellation; duplicate selection; busy-workspace FIFO; original expiry/source
+and pending question substitution; actual pre-latch cancellation and owner
+loss/cold refusal; original issuer retirement after latch but before delegation;
+active cancellation with committed native Admit/running facts and mandatory
+UNKNOWN occupancy; actual controller panic after those imports with no join
+receipt, two held fences and no third start; owner-loss retirement at that native
+boundary; process-lock exclusion; fence drift/write/budget-cutoff failure;
+receipt binding/single-use protocol negatives; actual gate/IPC revocation without
+owner polling; parent namespace acknowledgement/identity negatives; six-source
+FD collision, partial transfer and actual exec privacy/batch-lock checks; delayed
+second startup; and stale-history/uncovered-caller/final-callback drift.
+The final-T-callback fault seam is a metadata observation unit integration using
+real validated K/T histories and external witnesses, not a resource-join proof.
+Protocol-only receipt tests are likewise not resource-join integrations.
+Observer regressions cover inactive failed-read probe isolation,
+same-leaf ancestor symlink substitution, actual opened-directory pins, unrelated
+parent activity/privacy changes, retained hardlinks, populated nested captures,
+all four limits, unwind/drop and failed finish cleanup, conflicting observations
+and retired read-authority pins. The byte-counter boundary unit test keeps real
+consumed pins populated but does not allocate a 256 MiB fixture.
+
+New unrun linked queue cases reuse the existing normal rework preparation before
+Run to obtain the actual approved P0/P1 selection and replacement input. The
+normal-only queued factory remains the default. A test-only actor consumes the
+actual original-child advisory and sends the existing explicit L-frame with its
+checkpoint and exact preapproved lineage commitment. Production polling does not
+authorize or send that action automatically.
+The positive case requires accepted Completed, original Owner/Handle preservation,
+four cumulative native admissions, five historical Callers and equality of all
+nine T native claims with all K preparations (including the rejected original
+verifier and P1 replacement). Only the actual joined-resource receipt plus owned
+Child reap, complete guarded T/K metadata and callback-free checks can clear its
+fence. Result JSON is used for assertions, never to construct custody.
+The cases initially withhold independent metadata to retain and inspect that real
+joined scope, then explicitly attempt settlement under the same owner.
+For the negative cases, an inventory wrapper delegates the real qualified K
+validation before arming the actual linked-history source wrapper. Its initial T
+callback is unarmed; after K settlement checks, its final T callback delegates the
+qualified history proof, then changes K plus an already-consumed T frame, only the
+old T frame, or external T ownership-log bytes. Each case requires UNKNOWN with
+the original closure token retained and one occupied fence, with unchanged native
+invocation counters. These are separate test entries to run individually, not a
+new production linked-queue/operator feature. None has run yet; the direct
+metadata fault seam above remains narrower coverage, not a substitute.
+
+The same-owner UNKNOWN follow-up first withholds independent current metadata
+after real normal completion, retains the original joined scope, then verifies
+and commits a new qualified terminal-observation import and settles without any
+new reserve/admit/cancel invocation. It does not claim that a foreign unknown
+provider was terminated or that a stale running observation became terminal by
+local reap alone.
+
+Queue workload fixtures require an explicit, disk-backed QA-owned `TMPDIR` below
+the cache's `agent-test-runs` directory. Unknown retained workspaces are bounded
+and reported to `dispatcher-retained.jsonl` under that run (64 KiB report bound),
+with exact roots and the requirement to stop/reap original descendants before
+removal. Original typed local closure allows controlled fixture cleanup without
+claiming native termination or releasing a fence. Retirement drains original
+local custody within its existing cleanup horizon and discards that custody;
+cold owners cannot reconstruct it. A failed/unconfirmed teardown is reported,
+not silently deleted or treated as a terminal proof.
+
+Remaining review/validation gaps include hard process kill/power loss rather than
+the controlled unwinding crash, compilation and runtime outcomes of the new
+linked-rework/final-fence-clear cases, outer QA cleanup under forced interruption,
+and strict Clippy verification of this delta. The earlier 24 focused passes do not
+cover native queue integration. Error paths now box and return the retained
+closure custody rather than dropping it; activation and resource-join arguments
+are grouped private bindings, with no new public capability constructor or lint
+allowance. Formatting/source checks do not prove these corrections pass Clippy or
+that the end-to-end cases pass. Acceptance and installed routing remain blocked;
+no build/test authorization follows from this document.
+Installed routing remains blocked separately; accepting local coordination
+latency is not permission to weaken any safety or timing limit.
 
 ## Native Unit
 

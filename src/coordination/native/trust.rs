@@ -84,6 +84,23 @@ pub(crate) struct SelectedSources<'a> {
 /// All callbacks are trusted in-crate wiring; there is no public implementation
 /// trait, actor-name constructor, JSON catalog or default approval.
 pub(crate) trait CoordinationHost {
+    /// Settlement-only primitive read-authority currentness, not an execution
+    /// grant or a callback retained in the final equality checker.
+    fn settlement_read_authority(&self) -> crate::Result<std::rc::Rc<std::cell::Cell<bool>>> {
+        Err(crate::Error("native_settlement_read_authority_unqualified"))
+    }
+    /// Only a qualified registry has pins to retire. Unsupported registries
+    /// cannot issue semantic selection snapshots in the first place.
+    fn controller_retire_semantic_selection(&self) {}
+    /// Pure lookup from the ACTUAL semantic-source registry owner. Qualified
+    /// owners retire it before covered selection writes/builds; wrappers must
+    /// forward that same retirement, not issue a local unrelated "current" bit.
+    fn controller_semantic_selection_snapshot(
+        &self,
+        _binding: super::controller::SemanticSelectionBinding<'_>,
+    ) -> crate::Result<super::controller::ControllerSelectionSnapshot> {
+        Err(crate::Error("controller_semantic_selection_unsupported"))
+    }
     /// Same registry owner and invalidation contract as effect snapshots, but
     /// over linked-selection metadata, never a fabricated PrepareEffect.
     fn controller_linked_selection_snapshot(
@@ -182,6 +199,16 @@ pub(crate) trait AdmissionConsent {
 /// must not be an execution-readiness or horizon-refresh check.
 pub(crate) trait SemanticAuthority {
     fn authorize(&self, request: &Request) -> crate::Result<()>;
+    /// Private issuer identity only, never a persisted label or trait address.
+    fn controller_identity(&self) -> crate::Result<&super::controller::SemanticIdentity> {
+        Err(crate::Error("controller_semantic_identity_unsupported"))
+    }
+    fn controller_snapshot(
+        &self,
+        _request: &Request,
+    ) -> crate::Result<super::controller::SemanticSnapshot> {
+        Err(crate::Error("controller_semantic_approval_unsupported"))
+    }
 }
 struct SemanticGrant {
     root: PathBuf,
@@ -232,6 +259,21 @@ pub(crate) enum SemanticAuthorization<'a> {
     Exclude(&'a TrustedRunOwner),
 }
 impl SemanticAuthorization<'_> {
+    pub(super) fn controller_snapshot(
+        &self,
+        r: &Request,
+        caller: &TrustedCoordinationCaller,
+    ) -> crate::Result<super::controller::SemanticSnapshot> {
+        require(
+            r.contract == CONTRACT && r.authority_id == caller.authority,
+            "controller_semantic_binding",
+        )?;
+        self.authorize(r, caller)?;
+        let identity = self.grant().host.controller_identity()?;
+        let snapshot = self.grant().host.controller_snapshot(r)?;
+        snapshot.bind(r, identity)?;
+        Ok(snapshot)
+    }
     fn grant(&self) -> &SemanticGrant {
         match self {
             Self::Consume(g) => &g.0,
@@ -295,6 +337,17 @@ pub(crate) trait InventoryHost {
         required: &InventoryRequirement<'_>,
         actual: BudgetInventory,
     ) -> crate::Result<Vec<u64>>;
+    /// Settlement-only qualification: all independent witness bytes used by
+    /// validation must be captured as consumed in the active read observation.
+    /// Ordinary lookup/mutation callers retain the existing validate contract.
+    #[cfg(unix)]
+    fn validate_settlement(
+        &self,
+        _required: &InventoryRequirement<'_>,
+        _actual: BudgetInventory,
+    ) -> crate::Result<Vec<u64>> {
+        Err(crate::Error("native_settlement_inventory_unqualified"))
+    }
 }
 /// Sealed host provisioning, not deserializable authority.
 /// ```compile_fail
@@ -310,6 +363,9 @@ pub struct TrustedCoordinationCaller {
     pub(super) host: Box<dyn CoordinationHost>,
     pub(super) inventory: Box<dyn InventoryHost>,
     pub(super) budget: ArtifactBudget,
+    #[cfg(unix)]
+    pub(super) journal_directory:
+        Option<std::sync::Arc<super::directory::EnrolledJournalDirectory>>,
 }
 pub(super) fn root_identity(
     root: &std::path::Path,
@@ -318,6 +374,7 @@ pub(super) fn root_identity(
     {
         use std::os::unix::fs::MetadataExt;
         let m = std::fs::symlink_metadata(root)?;
+        crate::read_fs::observed::metadata(root, &m)?;
         require(
             m.is_dir() && !m.file_type().is_symlink(),
             "binding_mismatch",
@@ -334,6 +391,19 @@ pub(super) fn root_identity(
     }
 }
 impl TrustedCoordinationCaller {
+    pub(crate) fn controller_queue_scope(
+        &self,
+        guard: &WorkspaceGuard,
+        workspace: &Workspace,
+        authority: &str,
+    ) -> crate::Result<()> {
+        self.binding(guard)?;
+        require(
+            &self.workspace == workspace && self.authority == authority,
+            "dispatcher_queue_scope",
+        )?;
+        self.host.authorize_read(&self.authority)
+    }
     pub(crate) fn provision(
         guard: &WorkspaceGuard,
         authority: String,
@@ -369,6 +439,8 @@ impl TrustedCoordinationCaller {
             host,
             inventory,
             budget,
+            #[cfg(unix)]
+            journal_directory: None,
         };
         s.binding(guard)?;
         Ok(s)
@@ -381,7 +453,53 @@ impl TrustedCoordinationCaller {
                 && view.epoch_id() == self.workspace.epoch_id
                 && root_identity(&self.root)? == self.root_identity,
             "binding_mismatch",
-        )
+        )?;
+        #[cfg(unix)]
+        if let Some(directory) = &self.journal_directory {
+            directory.validate(self, guard)?;
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    pub(crate) fn attach_journal_directory(
+        &mut self,
+        directory: super::directory::EnrolledJournalDirectory,
+        budget: &super::controller::EffectBudget,
+    ) -> crate::Result<()> {
+        budget.check()?;
+        require(
+            self.journal_directory.is_none(),
+            "native_journal_directory_already_enrolled",
+        )?;
+        let guard = budget.guard(&self.root)?;
+        self.binding(&guard)?;
+        directory.validate(self, &guard)?;
+        budget.check()?;
+        self.journal_directory = Some(std::sync::Arc::new(directory));
+        self.qualify_directory_callbacks();
+        Ok(())
+    }
+    #[cfg(unix)]
+    pub(super) fn qualify_directory_host(&mut self) {
+        if let Some(directory) = &self.journal_directory {
+            let base = std::mem::replace(&mut self.host, Box::new(super::directory::Unavailable));
+            self.host = Box::new(super::directory::DirectoryHost {
+                base,
+                directory: directory.clone(),
+            });
+        }
+    }
+    #[cfg(unix)]
+    pub(super) fn qualify_directory_callbacks(&mut self) {
+        self.qualify_directory_host();
+        if let Some(directory) = &self.journal_directory {
+            let base =
+                std::mem::replace(&mut self.inventory, Box::new(super::directory::Unavailable));
+            self.inventory = Box::new(super::directory::DirectoryInventory {
+                base,
+                directory: directory.clone(),
+            });
+        }
     }
     pub(super) fn batch(&self, r: &ExactRef) -> Option<&SelectedBatchAuthority> {
         self.batches.iter().find(|b| &b.batch_ref == r)

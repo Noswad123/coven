@@ -170,6 +170,9 @@ struct ProfileChoice {
     on_sources: Cell<bool>,
 }
 impl CoordinationHost for Host {
+    fn settlement_read_authority(&self) -> crate::Result<Rc<Cell<bool>>> {
+        Ok(self.authorized.clone())
+    }
     fn controller_selection_snapshot(
         &self,
         b: super::SelectionBinding<'_>,

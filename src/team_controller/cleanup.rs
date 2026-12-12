@@ -837,8 +837,13 @@ fn run_with_clock(
         }
         match call {
             CleanupCall::GlobalEvidenceWait => {
+                #[cfg(test)]
+                let mut timing =
+                    super::measurement::Span::new(super::measurement::Metric::GlobalStopWait, 0);
                 // ONE wait starts only after every cancel prefix decision.
                 clock.wait_until(end);
+                #[cfg(test)]
+                timing.finish(super::measurement::Status::Ok);
             }
             CleanupCall::ConcurrentOwnedJoin => {
                 // Resource ownership survives native authority expiry. This is

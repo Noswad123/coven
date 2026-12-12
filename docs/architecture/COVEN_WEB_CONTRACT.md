@@ -7,6 +7,57 @@ Serve. Fleet observations do not grant native authority. Browser workflows are i
 the [guide](../guides/COVEN_WEB.md); operator configuration is in the
 [runbook](../operations/COVEN_WEB_DEPLOYMENT.md).
 
+## State model and scriptable clients
+
+The generic model is documented near the shared skill definitions in
+[skills, agents, sessions, context and state ownership](../../../../.dotfiles/docs/architecture/agent-context-ownership.md).
+This is an **optional sibling-checkout reference**, not a packaged runtime dependency.
+It describes composition, not a new registry, universal database or execution grant.
+
+For Coven, apply these concrete boundaries:
+
+| Object | Coven/API meaning and authoritative owner |
+| --- | --- |
+| Skills and agent definitions | Reusable native configuration/content, not fleet participants or execution evidence |
+| Group role/assignment | Coven responsibility and work bindings; changing a group role does not change native persona/tools/permissions |
+| Native conversation | History/inbox owned by its executing runtime; gateway reads are bounded projections, not a second authoritative transcript |
+| Run/task/attempt | The respective Coven/native coordination records; receipt/result availability is not completed or accepted work |
+| Context packet or model context | Coven selected-input evidence and native model-visible context are distinct; neither grants execution permission |
+| Fleet card/conversation reference | Scoped locators/evidence, not native IDs, persistent actor identities or bearer credentials |
+| UI/Numen state | Presentation, navigation and notices; not ownership of history, process lifetime or native approvals |
+
+Djinn has Rust folder sessions, legacy UI, TypeScript/Effect SessionV2 and a separate
+Rust worker capsule. Their IDs, stores and approval semantics are not interchangeable.
+This gateway exposes only its explicitly supported native conversation adapters; this
+mapping does not enable headless/V2/capsule fallbacks or migrate session history.
+Rust folder sessions retain manifests, event/request/summary/context artifacts and
+UI bindings; the legacy completed-exchange append is not a lossless mirror of UI
+tools, admission or permissions. Interactive UI history/inboxes/context epochs and
+saved approvals use their native SQLite stores. Capsule authority/start claims,
+exact consent, receipts and sealed results are another native contract entirely.
+Neither copying these records nor replaying historical receipts grants current
+execution rights. Scripts use owner APIs, not direct database/journal edits.
+See [group identities](GROUPS_CONTRACT.md), [context packets](CONTEXT_PACKETS_V1.md),
+[workspace authorities](WORKSPACE_RECORDS.md) and
+[native prompt support](SESSION_PROMPT_CONTRACT.md) for their actual contracts.
+
+Scripts should reuse the versioned routes below and the configured authenticated
+Serve ingress. They must not forge proxy identity headers, scrape private registries,
+edit native stores, equate fleet idle with readiness, or turn display labels into targets.
+Conversation references, metadata freshness, native selection grants and CSRF tokens
+have different scope/expiry; one cannot substitute for another. Advertised write
+capability still requires current server/native authorization at submission.
+
+Reads and deliberate follow-ups are separate operations. Accepted means persisted/
+scheduled, not model completion; canceling an HTTP wait does not recall native work.
+Missing/invalid submission receipts remain uncertain and do not authorize retry.
+Current UUID suppression is not durable exactly-once delivery across gateway/runtime
+restart. Event streams are invalidation hints requiring fresh authorized reads.
+
+These are existing HTTP/state boundaries, not newly implemented conversation CLI
+commands or public production controller/queue dispatch. Keep operator integration
+and native permission responses within their own capabilities and qualification gates.
+
 ## API / Interfaces
 
 ### Foreground events and shared metadata

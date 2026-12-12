@@ -15,6 +15,18 @@ pub(crate) struct EffectBudget {
     stop: Arc<AtomicBool>,
 }
 impl EffectBudget {
+    #[cfg(unix)]
+    pub(super) fn capture_reads(&self) -> crate::Result<crate::read_fs::observed::Capture> {
+        crate::read_fs::observed::Capture::begin_settlement(self.deadline, self.stop.clone())
+    }
+    #[cfg(all(test, unix))]
+    pub(crate) fn same_unit(&self, deadline: Instant, stop: &Arc<AtomicBool>) -> bool {
+        self.deadline == deadline && Arc::ptr_eq(&self.stop, stop)
+    }
+    #[cfg(test)]
+    pub(crate) fn stop_for_controlled_test(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
     pub(crate) fn new(deadline: Instant, stop: Arc<AtomicBool>) -> crate::Result<Self> {
         require(
             deadline.saturating_duration_since(Instant::now()) <= Duration::from_secs(3),
@@ -102,6 +114,8 @@ pub(crate) struct CurrentEffect<'a> {
     valid_through: u64,
     consent: Option<ConsentSnapshot>,
     selection_epoch: ControllerSelectionSnapshot,
+    #[cfg(unix)]
+    directory: Option<Arc<super::directory::EnrolledJournalDirectory>>,
 }
 impl<'a> CurrentEffect<'a> {
     pub(crate) fn prepared_ref(&self) -> &ExactRef {
@@ -134,6 +148,10 @@ impl<'a> CurrentEffect<'a> {
     /// Capture time AFTER every callback/await, then run this pure final gate.
     pub(crate) fn check(&self, now: u64, budget: &EffectBudget) -> crate::Result<()> {
         budget.check()?;
+        #[cfg(unix)]
+        if let Some(cap) = &self.directory {
+            cap.check_live()?;
+        }
         self.selection_epoch.check()?;
         require(
             self.checked_at <= now && now <= self.valid_through && now <= SAFE,
@@ -155,6 +173,11 @@ pub(super) fn current_effect<'a>(
 ) -> NativeResult<CurrentEffect<'a>> {
     let failed = |_| Error::new(Reason::StorageUncertain);
     budget.check().map_err(failed)?;
+    #[cfg(unix)]
+    if let Some(cap) = &caller.journal_directory {
+        cap.validate_paths().map_err(failed)?;
+        budget.check().map_err(failed)?;
+    }
     caller
         .host
         .authorize_read(&caller.authority)
@@ -381,6 +404,12 @@ pub(super) fn current_effect<'a>(
             .through(consent.valid_through())
             .map_err(Error::new)?;
     }
+    #[cfg(unix)]
+    if let Some(cap) = &caller.journal_directory {
+        cap.validate(caller, &guard)
+            .map_err(|_| Error::new(Reason::StorageUncertain))?;
+        budget.check().map_err(failed)?;
+    }
     drop(guard);
     selection_epoch
         .check()
@@ -394,6 +423,8 @@ pub(super) fn current_effect<'a>(
         valid_through: dependencies.valid_through,
         consent,
         selection_epoch,
+        #[cfg(unix)]
+        directory: caller.journal_directory.clone(),
     })
 }
 
@@ -401,25 +432,59 @@ pub(super) fn current_effect<'a>(
 /// source/profile/consent or awaiting a mutation. A new epoch is a new owner,
 /// never a reset of an outstanding snapshot. This is cooperative, not filesystem
 /// atomicity or native execution authority.
-pub(crate) struct ControllerSelectionGeneration(Arc<AtomicBool>);
+struct SelectionEpoch {
+    live: Arc<AtomicBool>,
+    retirement: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+impl SelectionEpoch {
+    fn retire(&self) {
+        self.live.store(false, Ordering::Release);
+        if let Some(retire) = self
+            .retirement
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            retire();
+        }
+    }
+}
+pub(crate) struct ControllerSelectionGeneration(Arc<SelectionEpoch>);
 impl Default for ControllerSelectionGeneration {
     fn default() -> Self {
         Self::new()
     }
 }
 impl ControllerSelectionGeneration {
+    pub(crate) fn capture_semantic(
+        &self,
+        binding: SemanticSelectionBinding<'_>,
+    ) -> crate::Result<ControllerSelectionSnapshot> {
+        let snapshot = ControllerSelectionSnapshot {
+            epoch: self.0.live.clone(),
+            binding: semantic_selection_binding(binding)?,
+        };
+        snapshot.check()?;
+        Ok(snapshot)
+    }
+    pub(crate) fn revocation(&self) -> ControllerSelectionRevocation {
+        ControllerSelectionRevocation(self.0.clone())
+    }
     pub(crate) fn new() -> Self {
-        Self(Arc::new(AtomicBool::new(true)))
+        Self(Arc::new(SelectionEpoch {
+            live: Arc::new(AtomicBool::new(true)),
+            retirement: std::sync::Mutex::new(None),
+        }))
     }
     pub(crate) fn invalidate(&self) {
-        self.0.store(false, Ordering::Release);
+        self.0.retire();
     }
     pub(crate) fn capture_linked(
         &self,
         binding: LinkedSelectionBinding<'_>,
     ) -> crate::Result<ControllerSelectionSnapshot> {
         let snapshot = ControllerSelectionSnapshot {
-            epoch: self.0.clone(),
+            epoch: self.0.live.clone(),
             binding: linked_binding(binding)?,
         };
         snapshot.check()?;
@@ -430,7 +495,7 @@ impl ControllerSelectionGeneration {
         binding: SelectionBinding<'_>,
     ) -> crate::Result<ControllerSelectionSnapshot> {
         let snapshot = ControllerSelectionSnapshot {
-            epoch: self.0.clone(),
+            epoch: self.0.live.clone(),
             binding: selection_binding(binding)?,
         };
         snapshot.check()?;
@@ -462,6 +527,334 @@ pub(crate) struct ControllerSelectionSnapshot {
     epoch: Arc<AtomicBool>,
     binding: Vec<u8>,
 }
+pub(crate) struct ControllerSelectionRevocation(Arc<SelectionEpoch>);
+impl ControllerSelectionRevocation {
+    pub(crate) fn invalidate(&self) {
+        self.0.retire();
+    }
+    pub(crate) fn live(&self) -> bool {
+        self.0.live.load(Ordering::Acquire)
+    }
+    pub(crate) fn couple_retirement(
+        &self,
+        retire: Arc<dyn Fn() + Send + Sync>,
+    ) -> crate::Result<()> {
+        let mut slot = self
+            .0
+            .retirement
+            .lock()
+            .map_err(|_| crate::Error("selection_retirement_poisoned"))?;
+        require(
+            slot.is_none() && self.live(),
+            "selection_retirement_unavailable",
+        )?;
+        *slot = Some(retire);
+        Ok(())
+    }
+}
+pub(crate) struct SemanticSelectionBinding<'a> {
+    pub request: &'a Request,
+    pub batch: &'a ExactRef,
+    pub operator: &'a ExactRef,
+}
+fn semantic_selection_binding(b: SemanticSelectionBinding<'_>) -> crate::Result<Vec<u8>> {
+    encode(&(
+        "semantic",
+        reference(Domain::Request, b.request)?,
+        b.batch,
+        b.operator,
+    ))
+}
+pub(crate) trait SemanticClock {
+    /// Enrolled bounded clock sampling only, not a source/authority callback.
+    fn now_unix_ms(&self) -> crate::Result<u64>;
+}
+pub(crate) struct SemanticIdentity(Arc<IdentityToken>);
+impl SemanticIdentity {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(IdentityToken { _allocated: 0 }))
+    }
+}
+impl Default for SemanticIdentity {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+pub(crate) struct SemanticGeneration(Arc<AtomicBool>);
+impl SemanticGeneration {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+    pub(crate) fn invalidate(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+    pub(crate) fn revocation(&self) -> SemanticRevocation {
+        SemanticRevocation(self.0.clone())
+    }
+}
+impl Default for SemanticGeneration {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+pub(crate) struct SemanticRevocation(Arc<AtomicBool>);
+impl SemanticRevocation {
+    pub(crate) fn invalidate(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+impl Drop for SemanticGeneration {
+    fn drop(&mut self) {
+        self.invalidate();
+    }
+}
+impl EffectBudget {
+    pub(crate) fn absolute_deadline(&self) -> Instant {
+        self.deadline
+    }
+}
+pub(crate) struct SemanticApproval {
+    request: ExactRef,
+    issuer: Arc<IdentityToken>,
+    live: Arc<AtomicBool>,
+    from: u64,
+    through: u64,
+    selection: ControllerSelectionSnapshot,
+}
+impl SemanticApproval {
+    /// Trusted private enrollment. The interval is supplied by original policy,
+    /// never inferred from the request timestamp/digest or controller allowance.
+    pub(crate) fn enroll(
+        request: &Request,
+        issuer: &SemanticIdentity,
+        generation: &SemanticGeneration,
+        from: u64,
+        through: u64,
+        selection: ControllerSelectionSnapshot,
+    ) -> crate::Result<Self> {
+        request.validate()?;
+        require(
+            request.control.semantic()
+                && from <= request.at_unix_ms
+                && request.at_unix_ms <= through
+                && through <= SAFE,
+            "controller_semantic_interval",
+        )?;
+        selection.check()?;
+        Ok(Self {
+            request: reference(Domain::Request, request)?,
+            issuer: issuer.0.clone(),
+            live: generation.0.clone(),
+            from,
+            through,
+            selection,
+        })
+    }
+    pub(crate) fn snapshot(&self, request: &Request) -> crate::Result<SemanticSnapshot> {
+        require(
+            self.request == reference(Domain::Request, request)?,
+            "controller_semantic_request",
+        )?;
+        Ok(SemanticSnapshot(SemanticApproval {
+            request: self.request.clone(),
+            issuer: self.issuer.clone(),
+            live: self.live.clone(),
+            from: self.from,
+            through: self.through,
+            selection: ControllerSelectionSnapshot {
+                epoch: self.selection.epoch.clone(),
+                binding: self.selection.binding.clone(),
+            },
+        }))
+    }
+}
+pub(crate) struct SemanticSnapshot(SemanticApproval);
+impl SemanticSnapshot {
+    pub(super) fn bind(&self, request: &Request, issuer: &SemanticIdentity) -> crate::Result<()> {
+        require(
+            self.0.request == reference(Domain::Request, request)?
+                && Arc::ptr_eq(&self.0.issuer, &issuer.0),
+            "controller_semantic_issuer",
+        )
+    }
+}
+pub(crate) struct ControllerSemanticContext<'a> {
+    #[cfg(unix)]
+    directory: Option<Arc<super::directory::EnrolledJournalDirectory>>,
+    snapshot: SemanticSnapshot,
+    selection: ControllerSelectionSnapshot,
+    clock: &'a dyn SemanticClock,
+    deadline: Instant,
+    stop: Arc<AtomicBool>,
+    last_now: std::cell::Cell<u64>,
+    window: std::cell::Cell<Option<(u64, u64)>>,
+    fresh: std::cell::Cell<bool>,
+    used: std::cell::Cell<bool>,
+    committed: std::cell::Cell<bool>,
+    batch: ExactRef,
+    operator: ExactRef,
+}
+impl<'a> ControllerSemanticContext<'a> {
+    pub(super) fn capture(
+        caller: &TrustedCoordinationCaller,
+        request: &Request,
+        grant: SemanticAuthorization<'_>,
+        clock: &'a dyn SemanticClock,
+        budget: &EffectBudget,
+    ) -> crate::Result<Self> {
+        budget.check()?;
+        #[cfg(unix)]
+        if let Some(cap) = &caller.journal_directory {
+            cap.validate_paths()?;
+        }
+        let selection =
+            caller
+                .host
+                .controller_semantic_selection_snapshot(SemanticSelectionBinding {
+                    request,
+                    batch: grant.batch(),
+                    operator: grant.operator(),
+                })?;
+        selection.pin_semantic(SemanticSelectionBinding {
+            request,
+            batch: grant.batch(),
+            operator: grant.operator(),
+        })?;
+        budget.check()?;
+        let snapshot = grant.controller_snapshot(request, caller)?;
+        require(
+            Arc::ptr_eq(&selection.epoch, &snapshot.0.selection.epoch)
+                && selection.binding == snapshot.0.selection.binding,
+            "controller_semantic_selection_changed",
+        )?;
+        let context = Self {
+            #[cfg(unix)]
+            directory: caller.journal_directory.clone(),
+            snapshot,
+            selection,
+            clock,
+            deadline: budget.deadline,
+            stop: budget.stop.clone(),
+            last_now: std::cell::Cell::new(request.at_unix_ms),
+            window: std::cell::Cell::new(None),
+            fresh: std::cell::Cell::new(false),
+            used: std::cell::Cell::new(false),
+            committed: std::cell::Cell::new(false),
+            batch: grant.batch().clone(),
+            operator: grant.operator().clone(),
+        };
+        context.check(budget)?;
+        Ok(context)
+    }
+    pub(super) fn matches(&self, request: &Request) -> crate::Result<()> {
+        require(
+            self.snapshot.0.request == reference(Domain::Request, request)?,
+            "controller_semantic_request",
+        )
+    }
+    pub(super) fn begin(&self) -> crate::Result<()> {
+        require(
+            !self.used.replace(true),
+            "controller_semantic_context_spent",
+        )
+    }
+    pub(super) fn bind_grant(
+        &self,
+        request: &Request,
+        grant: SemanticAuthorization<'_>,
+        caller: &TrustedCoordinationCaller,
+    ) -> crate::Result<()> {
+        require(
+            grant.batch() == &self.batch && grant.operator() == &self.operator,
+            "controller_semantic_grant",
+        )?;
+        let original = &self.snapshot.0;
+        let current = grant.controller_snapshot(request, caller)?.0;
+        require(
+            Arc::ptr_eq(&original.issuer, &current.issuer)
+                && Arc::ptr_eq(&original.live, &current.live)
+                && original.from == current.from
+                && original.through == current.through
+                && Arc::ptr_eq(&original.selection.epoch, &current.selection.epoch)
+                && original.selection.binding == current.selection.binding,
+            "controller_semantic_grant_changed",
+        )
+    }
+    pub(super) fn completed(&self, report: &MutationReport) {
+        self.committed.set(
+            report.durability == Durability::Committed
+                && report.receipt.outcome == Outcome::Recorded,
+        );
+    }
+    pub(super) fn bind_record(
+        &self,
+        request: &Request,
+        record: &StoredRecord,
+        freshness: u64,
+        recorded: bool,
+    ) -> crate::Result<()> {
+        self.matches(request)?;
+        let mut from = self.snapshot.0.from;
+        let mut through = self.snapshot.0.through;
+        if recorded
+            && let Some((start, end)) =
+                super::semantics::controller_window(request, record, freshness)
+                    .map_err(|_| crate::Error("controller_semantic_record_window"))?
+        {
+            from = from.max(start);
+            through = through.min(end);
+        }
+        require(from <= through, "controller_semantic_record_window")?;
+        self.window.set(Some((from, through)));
+        Ok(())
+    }
+    pub(super) fn mark_fresh(&self) {
+        self.fresh.set(true);
+    }
+    pub(super) fn check(&self, budget: &EffectBudget) -> crate::Result<()> {
+        budget.check()?;
+        #[cfg(unix)]
+        if let Some(cap) = &self.directory {
+            cap.validate_paths()?;
+        }
+        require(
+            self.deadline == budget.deadline && Arc::ptr_eq(&self.stop, &budget.stop),
+            "controller_semantic_renewed_unit",
+        )?;
+        let now = self.clock.now_unix_ms()?;
+        budget.check()?;
+        require(
+            now >= self.last_now.get() && now <= SAFE,
+            "controller_semantic_clock_regression",
+        )?;
+        // Failed expiry samples are still a monotonic floor; a later clock
+        // regression cannot turn an observed expired approval back into current.
+        self.last_now.set(now);
+        self.selection.check()?;
+        self.snapshot.0.selection.check()?;
+        require(
+            self.snapshot.0.live.load(Ordering::Acquire)
+                && now >= self.snapshot.0.from
+                && now <= self.snapshot.0.through
+                && now <= SAFE,
+            "controller_semantic_approval_expired",
+        )?;
+        if let Some((from, through)) = self.window.get() {
+            require(
+                from <= now && now <= through,
+                "controller_semantic_record_expired",
+            )?;
+        }
+        Ok(())
+    }
+    pub(crate) fn postcheck(&self, budget: &EffectBudget) -> crate::Result<()> {
+        self.check(budget)?;
+        require(
+            self.window.get().is_some() && self.fresh.get() && self.committed.get(),
+            "controller_semantic_not_fresh_committed",
+        )
+    }
+}
 
 /// Module-owned proof over the actual guarded reducer, not a DTO constructor.
 pub(crate) struct ControllerProjection {
@@ -487,6 +880,26 @@ pub(crate) struct ControllerRoleSemantics {
     pub(crate) consumption: Option<ExactRef>,
     pub(crate) verification: Option<ExactRef>,
     pub(crate) human: Option<ExactRef>,
+}
+
+/// Complete closed-history settlement inputs, not an effect permit.
+pub(crate) struct SettlementClaim {
+    pub caller: crate::native_delivery::wire::Caller,
+    pub operation: PilotOperation,
+    pub assignment_revision: u64,
+    pub key: String,
+    pub digest: String,
+    pub prepared: ExactRef,
+    pub receipt: Option<ExactRef>,
+}
+pub(crate) struct NativeSettlementProof {
+    #[cfg(unix)]
+    pub(super) reads: crate::read_fs::observed::Observation,
+    pub(super) observation: super::store::ReadObservation,
+    pub(super) tip: Option<ExactRef>,
+    pub(super) root: std::path::PathBuf,
+    pub(super) workspace: crate::native_delivery::wire::Workspace,
+    pub(super) authority: String,
 }
 impl ControllerProjection {
     pub(crate) fn completed(&self) -> bool {
@@ -742,6 +1155,13 @@ fn slot_reconciled(state: &super::reducer::State, row: &crate::native_delivery::
     })
 }
 impl ControllerSelectionSnapshot {
+    fn pin_semantic(&self, binding: SemanticSelectionBinding<'_>) -> crate::Result<()> {
+        require(
+            self.binding == semantic_selection_binding(binding)?,
+            "controller_semantic_selection_binding",
+        )?;
+        self.check()
+    }
     fn pin(&self, binding: SelectionBinding<'_>) -> crate::Result<()> {
         require(
             self.binding == selection_binding(binding)?,
@@ -843,6 +1263,10 @@ pub(crate) struct LinkedSelectionProof {
     epoch: Option<ControllerSelectionSnapshot>,
 }
 impl LinkedSelectionProof {
+    #[cfg(test)]
+    pub(crate) fn controlled_tip(&self) -> &Option<ExactRef> {
+        &self.tip
+    }
     /// Callback-free final latch/horizon check; never an execution permit.
     pub(crate) fn check(&self, now: u64, budget: &EffectBudget) -> NativeResult<()> {
         budget

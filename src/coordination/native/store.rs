@@ -17,6 +17,33 @@ use std::{
 
 const DIRECTORY: &str = "state/coordination-native-v1";
 const WAIT: Duration = Duration::from_secs(3);
+#[cfg(all(test, target_os = "linux"))]
+#[path = "pair_preparation_lab.rs"]
+pub(super) mod pair_preparation_lab;
+#[cfg(all(test, target_os = "linux"))]
+type ApplyProduct = std::ops::ControlFlow<pair_preparation_lab::LabObservation, MutationReport>;
+#[cfg(not(all(test, target_os = "linux")))]
+type ApplyProduct = std::ops::ControlFlow<std::convert::Infallible, MutationReport>;
+struct ApplyRoute<'a, 'clock> {
+    current: Option<&'a super::controller::ControllerSemanticContext<'clock>>,
+    #[cfg(all(test, target_os = "linux"))]
+    lab: Option<pair_preparation_lab::LabDestination<'a>>,
+}
+
+/// Borrowed evidence of preparation ONLY. Its fields and sole construction site
+/// are store-private; no wire/Clone constructor or publication/grant conversion.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) struct PreparedNativePair<'a, 'clock> {
+    caller: &'a TrustedCoordinationCaller,
+    guard: &'a WorkspaceGuard,
+    budget: &'a super::controller::EffectBudget,
+    context: &'a super::controller::ControllerSemanticContext<'clock>,
+    entry: &'a Entry,
+    confirm: &'a Frame,
+    confirm_bytes: &'a [u8],
+    generation: u64,
+    nonce: std::rc::Rc<()>,
+}
 #[cfg(test)]
 struct ImportTiming<'a> {
     budget: Option<&'a super::controller::EffectBudget>,
@@ -233,7 +260,13 @@ pub(super) fn load_with_budget(
     budget: Option<&super::controller::EffectBudget>,
 ) -> NativeResult<History> {
     let namespace = read_namespace(caller, budget)?;
-    interpret(caller, budget, &namespace, None)
+    let history = interpret(caller, budget, &namespace, None)?;
+    #[cfg(unix)]
+    if let Some(cap) = &caller.journal_directory {
+        storage_error(cap.validate_paths())?;
+        check_budget(budget)?;
+    }
+    Ok(history)
 }
 pub(super) fn load_observed(
     caller: &TrustedCoordinationCaller,
@@ -293,6 +326,10 @@ fn read_namespace(
     budget: Option<&super::controller::EffectBudget>,
 ) -> NativeResult<ReadNamespace> {
     check_budget(budget)?;
+    #[cfg(unix)]
+    if let Some(cap) = &caller.journal_directory {
+        storage_error(cap.validate_paths())?;
+    }
     #[cfg(test)]
     read_trace::observation();
     let mut namespace = ReadNamespace::default();
@@ -301,12 +338,18 @@ fn read_namespace(
         Path::new(DIRECTORY),
         true,
     ))?;
-    let iter = match std::fs::read_dir(directory) {
+    let iter = match std::fs::read_dir(&directory) {
         Ok(i) => i,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(namespace),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            storage_error(crate::read_fs::observed::namespace(&directory, None))?;
+            return Ok(namespace);
+        }
         Err(_) => return Err(Error::new(Reason::AuthorityCorrupt)),
     };
     namespace.present = true;
+    #[cfg(unix)]
+    let mut observed_names = Vec::new();
     for (i, e) in iter.enumerate() {
         check_budget(budget)?;
         if i >= 256 + 16 + 4 {
@@ -317,6 +360,8 @@ fn read_namespace(
             .file_name()
             .into_string()
             .map_err(|_| Error::new(Reason::AuthorityCorrupt))?;
+        #[cfg(unix)]
+        observed_names.push(std::ffi::OsString::from(&name));
         if name.starts_with(".handoff-") && name.ends_with(".tmp") {
             // Conservative occupancy only, never ownership, evidence or adoption.
             let m = e
@@ -349,6 +394,14 @@ fn read_namespace(
     namespace.frames.sort();
     namespace.raw_directories.sort();
     namespace.temps.sort();
+    #[cfg(unix)]
+    {
+        observed_names.sort();
+        storage_error(crate::read_fs::observed::namespace(
+            &directory,
+            Some(&observed_names),
+        ))?;
+    }
     if namespace.frames.len() > 256 {
         return Err(Error::new(Reason::StorageLimit));
     }
@@ -563,6 +616,24 @@ pub(super) fn inventory(
     guard: &WorkspaceGuard,
     h: &History,
 ) -> NativeResult<Vec<u64>> {
+    #[cfg(unix)]
+    let settlement = crate::read_fs::observed::settlement_active();
+    #[cfg(not(unix))]
+    let settlement = false;
+    inventory_for(caller, guard, h, settlement)
+}
+fn inventory_for(
+    caller: &TrustedCoordinationCaller,
+    guard: &WorkspaceGuard,
+    h: &History,
+    settlement: bool,
+) -> NativeResult<Vec<u64>> {
+    #[cfg(unix)]
+    if settlement {
+        storage_error(crate::read_fs::observed::authority(storage_error(
+            caller.host.settlement_read_authority(),
+        )?))?;
+    }
     let a = storage_error(caller.budget.inventory(guard))?;
     let pending_confirm = if let Some(key) = &h.pending {
         encoded(&confirmation(h.entries.get(key).unwrap()))?.len()
@@ -593,10 +664,23 @@ pub(super) fn inventory(
     {
         return Err(Error::new(Reason::StorageUncertain));
     }
-    let unsettled = caller
-        .inventory
-        .validate(&required, a)
-        .map_err(|_| Error::new(Reason::StorageUncertain))?;
+    let unsettled = if settlement {
+        #[cfg(unix)]
+        {
+            caller.inventory.validate_settlement(&required, a)
+        }
+        #[cfg(not(unix))]
+        {
+            Err(crate::Error("native_settlement_inventory_unqualified"))
+        }
+    } else {
+        caller.inventory.validate(&required, a)
+    }
+    .map_err(|_| Error::new(Reason::StorageUncertain))?;
+    #[cfg(unix)]
+    if let Some(cap) = &caller.journal_directory {
+        storage_error(cap.validate(caller, guard))?;
+    }
     if !unsettled.windows(2).all(|w| w[0] < w[1])
         || unsettled.iter().any(|r| *r == 0 || *r > h.frames as u64)
     {
@@ -629,6 +713,200 @@ pub struct NativeCoordination {
     blocked: bool,
 }
 impl NativeCoordination {
+    #[cfg(unix)]
+    pub(crate) fn closed_scope_settlement(
+        &self,
+        callers: &[crate::native_delivery::wire::Caller],
+        claims: &[super::controller::SettlementClaim],
+        guard: &WorkspaceGuard,
+        budget: &super::controller::EffectBudget,
+    ) -> NativeResult<super::controller::NativeSettlementProof> {
+        check_budget(Some(budget))?;
+        let capture = storage_error(budget.capture_reads())?;
+        if self.blocked || !self.pending_charges.is_empty() {
+            return Err(Error::new(Reason::StorageUncertain));
+        }
+        self.caller
+            .host
+            .authorize_read(&self.caller.authority)
+            .map_err(|_| Error::new(Reason::Unauthorized))?;
+        storage_error(self.caller.binding(guard))?;
+        let (history, observation) = load_observed(&self.caller, budget)?;
+        if history.pending.is_some()
+            || !inventory_for(&self.caller, guard, &history, true)?.is_empty()
+        {
+            return Err(Error::new(Reason::StorageUncertain));
+        }
+        if history
+            .state
+            .slots
+            .keys()
+            .any(|caller| !callers.contains(caller))
+        {
+            return Err(Error::new(Reason::BindingMismatch));
+        }
+        for caller in callers {
+            check_budget(Some(budget))?;
+            let Some(slot) = history.state.slots.get(caller) else {
+                if claims.iter().any(|c| &c.caller == caller) {
+                    return Err(Error::new(Reason::NativeUnknown));
+                }
+                continue;
+            };
+            if !slot.claims.is_empty() {
+                return Err(Error::new(Reason::NativeUnknown));
+            }
+            let unprepared = slot.effects.is_empty()
+                && slot.claims.is_empty()
+                && slot.unknown.is_none()
+                && slot.facts.receipts.is_empty()
+                && slot.facts.observation.is_none()
+                && slot.facts.reservation.is_none()
+                && slot.facts.admission.is_none()
+                && slot.facts.cancellation.is_none()
+                && slot.facts.seal.is_none();
+            if !(slot.terminal() || slot.proven_no_execution() || unprepared) {
+                return Err(Error::new(Reason::NativeUnknown));
+            }
+            for effect in &slot.effects {
+                if !claims.iter().any(|c| {
+                    c.caller == *caller
+                        && c.operation == effect.operation
+                        && c.key == effect.request_ref.id
+                        && c.digest == effect.request_sha256
+                }) {
+                    return Err(Error::new(Reason::NativeUnknown));
+                }
+            }
+        }
+        for claim in claims {
+            if !callers.contains(&claim.caller) {
+                return Err(Error::new(Reason::BindingMismatch));
+            }
+            let slot = history
+                .state
+                .slots
+                .get(&claim.caller)
+                .ok_or_else(|| Error::new(Reason::NativeUnknown))?;
+            if !(slot.terminal() || slot.proven_no_execution()) {
+                return Err(Error::new(Reason::NativeUnknown));
+            }
+            let prepared = history
+                .entries
+                .values()
+                .find(|e| {
+                    e.confirmed
+                        && e.stage.receipt.as_ref().is_some_and(|r| {
+                            r.outcome == Outcome::Recorded
+                                && r.record_ref.as_ref() == Some(&claim.prepared)
+                        })
+                })
+                .ok_or_else(|| Error::new(Reason::BindingMismatch))?;
+            let Some(Request {
+                control: Control::PrepareEffect(effect),
+                ..
+            }) = &prepared.stage.request
+            else {
+                return Err(Error::new(Reason::BindingMismatch));
+            };
+            if effect.caller != claim.caller
+                || effect.assignment_revision != claim.assignment_revision
+                || effect.operation != claim.operation
+                || effect.request_ref.id != claim.key
+                || effect.request_sha256 != claim.digest
+                || effect.request_ref.sha256 != claim.digest
+            {
+                return Err(Error::new(Reason::BindingMismatch));
+            }
+            let receipt = slot
+                .facts
+                .receipts
+                .iter()
+                .find(|r| r["request_id"] == claim.key && r["request_sha256"] == claim.digest)
+                .ok_or_else(|| Error::new(Reason::NativeUnknown))?;
+            let actual: ExactRef = serde_json::from_value(
+                crate::coordination::wire::receipt_ref(receipt)
+                    .map_err(|_| Error::new(Reason::BindingMismatch))?,
+            )
+            .map_err(|_| Error::new(Reason::BindingMismatch))?;
+            if claim.receipt.as_ref().is_some_and(|r| r != &actual) {
+                return Err(Error::new(Reason::BindingMismatch));
+            }
+        }
+        if !reread_matches(&self.caller, &observation, budget)? {
+            return Err(Error::new(Reason::StorageUncertain));
+        }
+        storage_error(self.caller.binding(guard))?;
+        let reads = storage_error(capture.finish())?;
+        storage_error(reads.check())?;
+        Ok(super::controller::NativeSettlementProof {
+            observation,
+            tip: history.tip,
+            root: self.caller.root.clone(),
+            workspace: self.caller.workspace.clone(),
+            authority: self.caller.authority.clone(),
+            reads,
+        })
+    }
+    #[cfg(unix)]
+    pub(crate) fn validate_closed_scope_settlement(
+        &self,
+        proof: &super::controller::NativeSettlementProof,
+        guard: &WorkspaceGuard,
+        budget: &super::controller::EffectBudget,
+    ) -> NativeResult<()> {
+        if self.blocked
+            || !self.pending_charges.is_empty()
+            || proof.root != self.caller.root
+            || proof.workspace != self.caller.workspace
+            || proof.authority != self.caller.authority
+        {
+            return Err(Error::new(Reason::BindingMismatch));
+        }
+        storage_error(guard.validate_for(&proof.root))?;
+        storage_error(proof.reads.check())?;
+        check_budget(Some(budget))
+    }
+    #[cfg(unix)]
+    pub(crate) fn enroll_journal_directory(
+        &self,
+        budget: &super::controller::EffectBudget,
+    ) -> crate::Result<super::directory::EnrolledJournalDirectory> {
+        super::directory::EnrolledJournalDirectory::enroll(&self.caller, budget)
+    }
+    #[cfg(unix)]
+    pub(crate) fn attach_journal_directory(
+        &mut self,
+        cap: super::directory::EnrolledJournalDirectory,
+        budget: &super::controller::EffectBudget,
+    ) -> crate::Result<()> {
+        self.caller.attach_journal_directory(cap, budget)
+    }
+    #[cfg(all(test, unix))]
+    pub(crate) fn attach_bootstrap_directory(
+        &mut self,
+        context: &mut crate::team_controller::OwnedHostContext,
+        budget: &super::controller::EffectBudget,
+    ) -> crate::Result<()> {
+        let guard = budget.guard(&self.caller.root)?;
+        self.caller.binding(&guard)?;
+        require(
+            self.caller.journal_directory.is_none(),
+            "native_journal_directory_already_enrolled",
+        )?;
+        let cap = super::directory::EnrolledJournalDirectory::from_owned_bootstrap(
+            context,
+            &self.caller,
+            &guard,
+            budget,
+        )?;
+        if let Some(cap) = cap {
+            budget.check()?;
+            self.caller.journal_directory = Some(std::sync::Arc::new(cap));
+            self.caller.qualify_directory_callbacks();
+        }
+        Ok(())
+    }
     pub(crate) fn controller_linked_history_with_guard(
         &self,
         scope: super::controller::LinkedSelectionScope,
@@ -835,7 +1113,14 @@ impl NativeCoordination {
         raw: &[u8],
         budget: &super::controller::EffectBudget,
     ) -> NativeResult<MutationReport> {
-        self.apply_evidence(raw, None, None, &storage::SystemEvidenceIo, Some(budget))
+        self.apply_evidence(
+            raw,
+            None,
+            None,
+            &storage::SystemEvidenceIo,
+            Some(budget),
+            None,
+        )
     }
     #[cfg(test)]
     pub(crate) fn controller_apply_with(
@@ -844,7 +1129,7 @@ impl NativeCoordination {
         budget: &super::controller::EffectBudget,
         io: &impl EvidenceIo,
     ) -> NativeResult<MutationReport> {
-        self.apply_evidence(raw, None, None, io, Some(budget))
+        self.apply_evidence(raw, None, None, io, Some(budget), None)
     }
     #[cfg(test)]
     pub(crate) fn controller_import_with(
@@ -869,7 +1154,7 @@ impl NativeCoordination {
         raw: &[u8],
         io: &impl EvidenceIo,
     ) -> NativeResult<MutationReport> {
-        self.apply_evidence(raw, None, None, io, None)
+        self.apply_evidence(raw, None, None, io, None, None)
     }
     pub fn consume(
         &mut self,
@@ -931,6 +1216,79 @@ impl NativeCoordination {
     ) -> NativeResult<MutationReport> {
         self.service_budgeted(request, grant, &storage::SystemEvidenceIo, Some(budget))
     }
+    pub(crate) fn controller_semantic_context<'a>(
+        &self,
+        request: &Request,
+        grant: SemanticAuthorization<'_>,
+        clock: &'a dyn super::controller::SemanticClock,
+        budget: &super::controller::EffectBudget,
+    ) -> NativeResult<super::controller::ControllerSemanticContext<'a>> {
+        check_budget(Some(budget))?;
+        super::controller::ControllerSemanticContext::capture(
+            &self.caller,
+            request,
+            grant,
+            clock,
+            budget,
+        )
+        .map_err(|_| Error::new(Reason::Unauthorized))
+    }
+    pub(crate) fn controller_service_current(
+        &mut self,
+        request: &Request,
+        grant: SemanticAuthorization<'_>,
+        context: &super::controller::ControllerSemanticContext<'_>,
+        budget: &super::controller::EffectBudget,
+    ) -> NativeResult<MutationReport> {
+        self.controller_service_current_with(
+            request,
+            grant,
+            context,
+            budget,
+            &storage::SystemEvidenceIo,
+        )
+    }
+    pub(crate) fn controller_service_current_with(
+        &mut self,
+        request: &Request,
+        grant: SemanticAuthorization<'_>,
+        context: &super::controller::ControllerSemanticContext<'_>,
+        budget: &super::controller::EffectBudget,
+        io: &impl EvidenceIo,
+    ) -> NativeResult<MutationReport> {
+        check_budget(Some(budget))?;
+        context
+            .matches(request)
+            .map_err(|_| Error::new(Reason::Unauthorized))?;
+        context
+            .begin()
+            .map_err(|_| Error::new(Reason::Unauthorized))?;
+        context
+            .bind_grant(request, grant, &self.caller)
+            .map_err(|_| Error::new(Reason::Unauthorized))?;
+        context
+            .check(budget)
+            .map_err(|_| Error::new(Reason::ReviewBlocked))?;
+        grant
+            .authorize(request, &self.caller)
+            .map_err(|_| Error::new(Reason::Unauthorized))?;
+        context
+            .check(budget)
+            .map_err(|_| Error::new(Reason::ReviewBlocked))?;
+        let result = self.apply_evidence(
+            &encoded(request)?,
+            None,
+            Some(grant),
+            io,
+            Some(budget),
+            Some(context),
+        )?;
+        context.completed(&result);
+        context
+            .postcheck(budget)
+            .map_err(|_| Error::new(Reason::ReviewBlocked))?;
+        Ok(result)
+    }
     #[cfg(test)]
     pub(crate) fn controller_service_with(
         &mut self,
@@ -953,7 +1311,7 @@ impl NativeCoordination {
             .authorize(request, &self.caller)
             .map_err(|_| Error::new(Reason::Unauthorized))?;
         check_budget(budget)?;
-        self.apply_evidence(&encoded(request)?, None, Some(grant), io, budget)
+        self.apply_evidence(&encoded(request)?, None, Some(grant), io, budget, None)
     }
     pub fn import_native(
         &mut self,
@@ -991,7 +1349,7 @@ impl NativeCoordination {
             at_unix_ms: header.at_unix_ms,
             control: Control::ImportNative(Box::new(metadata)),
         };
-        self.apply_evidence(&encoded(&request)?, Some(evidence), None, io, budget)
+        self.apply_evidence(&encoded(&request)?, Some(evidence), None, io, budget, None)
     }
     fn apply_evidence(
         &mut self,
@@ -1000,9 +1358,55 @@ impl NativeCoordination {
         grant: Option<SemanticAuthorization<'_>>,
         io: &impl EvidenceIo,
         budget: Option<&super::controller::EffectBudget>,
+        current: Option<&super::controller::ControllerSemanticContext<'_>>,
     ) -> NativeResult<MutationReport> {
+        match self.apply_evidence_to(
+            raw,
+            evidence,
+            grant,
+            io,
+            budget,
+            ApplyRoute {
+                current,
+                #[cfg(all(test, target_os = "linux"))]
+                lab: None,
+            },
+        )? {
+            std::ops::ControlFlow::Continue(report) => Ok(report),
+            #[cfg(all(test, target_os = "linux"))]
+            std::ops::ControlFlow::Break(_) => Err(Error::new(Reason::Unauthorized)),
+            #[cfg(not(all(test, target_os = "linux")))]
+            std::ops::ControlFlow::Break(never) => match never {},
+        }
+    }
+    fn apply_evidence_to(
+        &mut self,
+        raw: &[u8],
+        evidence: Option<&crate::native_profile::VerifiedNativeEvidence>,
+        grant: Option<SemanticAuthorization<'_>>,
+        io: &impl EvidenceIo,
+        budget: Option<&super::controller::EffectBudget>,
+        route: ApplyRoute<'_, '_>,
+    ) -> NativeResult<ApplyProduct> {
+        let current = route.current;
         check_budget(budget)?;
-        let checked_io = BudgetIo { inner: io, budget };
+        #[cfg(unix)]
+        let directory = self.caller.journal_directory.clone();
+        let checked_io = BudgetIo {
+            inner: io,
+            budget,
+            current,
+            #[cfg(unix)]
+            directory: directory.as_deref(),
+            #[cfg(unix)]
+            namespace_failed: Cell::new(false),
+        };
+        #[cfg(unix)]
+        if directory.is_some() {
+            checked_io
+                .check()
+                .map_err(|_| Error::new(Reason::StorageUncertain))?;
+        }
         let io = &checked_io;
         let r = Request::decode(raw).map_err(|_| Error::new(Reason::SchemaInvalid))?;
         let importing = matches!(r.control, Control::ImportNative(_));
@@ -1018,10 +1422,28 @@ impl NativeCoordination {
             return Err(Error::new(Reason::Unauthorized));
         }
         let control = r.control().map_err(|_| Error::new(Reason::SchemaInvalid))?;
+        #[cfg(all(test, target_os = "linux"))]
+        if route.lab.is_some() && !matches!(control, Control::Consume(_)) {
+            return Err(Error::new(Reason::Unauthorized));
+        }
         self.caller
             .host
             .authorize_control(&r, &control)
             .map_err(|_| Error::new(Reason::Unauthorized))?;
+        #[cfg(unix)]
+        if directory.is_some() {
+            checked_io
+                .check()
+                .map_err(|_| Error::new(Reason::StorageUncertain))?;
+        }
+        if let Some(context) = current {
+            context
+                .matches(&r)
+                .map_err(|_| Error::new(Reason::Unauthorized))?;
+            context
+                .check(budget.ok_or_else(|| Error::new(Reason::Unauthorized))?)
+                .map_err(|_| Error::new(Reason::ReviewBlocked))?;
+        }
         // First keyed lookup must precede ALL readiness, CAS and clock checks.
         check_budget(budget)?;
         #[cfg(test)]
@@ -1029,10 +1451,42 @@ impl NativeCoordination {
         let guard = control_guard(&self.caller.root, budget)?;
         storage_error(self.caller.binding(&guard))?;
         let h = load_with_budget(&self.caller, budget)?;
+        if current.is_some()
+            && grant.is_none_or(|g| {
+                h.state
+                    .batch
+                    .as_ref()
+                    .is_none_or(|b| &b.batch_ref != g.batch())
+            })
+        {
+            return Err(Error::new(Reason::Unauthorized));
+        }
         if let Some(e) = h.entries.get(&r.request_id)
             && !importing
         {
-            return self.replay(&guard, &h, e, &r, io, (None, budget));
+            #[cfg(all(test, target_os = "linux"))]
+            if route.lab.is_some() {
+                return Err(Error::new(Reason::KeyConflict));
+            }
+            if let Some(context) = current {
+                context
+                    .bind_record(
+                        &r,
+                        e.stage
+                            .record
+                            .as_ref()
+                            .ok_or_else(|| Error::new(Reason::AuthorityCorrupt))?,
+                        h.state.freshness,
+                        e.stage
+                            .receipt
+                            .as_ref()
+                            .is_some_and(|r| r.outcome == Outcome::Recorded),
+                    )
+                    .map_err(|_| Error::new(Reason::ReviewBlocked))?;
+            }
+            return self
+                .replay(&guard, &h, e, &r, io, (None, budget))
+                .map(std::ops::ControlFlow::Continue);
         }
         if importing
             && let Some(e) = h.entries.get(&r.request_id)
@@ -1137,6 +1591,34 @@ impl NativeCoordination {
         storage_error(self.caller.binding(&guard))?;
         let h = load_with_budget(&self.caller, budget)?;
         if let Some(e) = h.entries.get(&r.request_id) {
+            #[cfg(all(test, target_os = "linux"))]
+            if route.lab.is_some() {
+                return Err(Error::new(Reason::KeyConflict));
+            }
+            if let Some(context) = current {
+                if grant.is_none_or(|g| {
+                    h.state
+                        .batch
+                        .as_ref()
+                        .is_none_or(|b| &b.batch_ref != g.batch())
+                }) {
+                    return Err(Error::new(Reason::Unauthorized));
+                }
+                context
+                    .bind_record(
+                        &r,
+                        e.stage
+                            .record
+                            .as_ref()
+                            .ok_or_else(|| Error::new(Reason::AuthorityCorrupt))?,
+                        h.state.freshness,
+                        e.stage
+                            .receipt
+                            .as_ref()
+                            .is_some_and(|r| r.outcome == Outcome::Recorded),
+                    )
+                    .map_err(|_| Error::new(Reason::ReviewBlocked))?;
+            }
             if importing {
                 super::imports::validate_verified(
                     &r,
@@ -1151,7 +1633,9 @@ impl NativeCoordination {
             } else {
                 None
             };
-            return self.replay(&guard, &h, e, &r, io, (pin, budget));
+            return self
+                .replay(&guard, &h, e, &r, io, (pin, budget))
+                .map(std::ops::ControlFlow::Continue);
         }
         if h.pending.is_some() {
             return Err(Error::new(Reason::StorageUncertain));
@@ -1299,6 +1783,14 @@ impl NativeCoordination {
             return Err(Error::new(Reason::ProfileUnqualified));
         }
         check_budget(budget)?;
+        if let Some(context) = current {
+            context
+                .bind_record(&r, &record, h.state.freshness, reason.is_none())
+                .map_err(|_| Error::new(Reason::ReviewBlocked))?;
+            context
+                .check(budget.ok_or_else(|| Error::new(Reason::Unauthorized))?)
+                .map_err(|_| Error::new(Reason::ReviewBlocked))?;
+        }
         let receipt = decision(&r, &record, h.frames as u64 + 1, reason)?;
         let at_unix_ms = r.at_unix_ms;
         let stage = Frame {
@@ -1325,6 +1817,44 @@ impl NativeCoordination {
         let confirm_bytes = encoded(&confirm)?;
         if e.stage_bytes.len() > LIMIT || confirm_bytes.len() > LIMIT {
             return Err(Error::new(Reason::StorageLimit));
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        if let Some(destination) = route.lab {
+            if receipt.outcome != Outcome::Recorded
+                || !matches!(
+                    e.stage.request.as_ref().unwrap().control,
+                    Control::Consume(_)
+                )
+            {
+                return Err(Error::new(Reason::ReviewBlocked));
+            }
+            let budget = budget.ok_or_else(|| Error::new(Reason::Unauthorized))?;
+            let context = current.ok_or_else(|| Error::new(Reason::Unauthorized))?;
+            let view = PreparedNativePair {
+                caller: &self.caller,
+                guard: &guard,
+                budget,
+                context,
+                entry: &e,
+                confirm: &confirm,
+                confirm_bytes: &confirm_bytes,
+                generation: destination.claim.generation(),
+                nonce: destination.claim.nonce(),
+            };
+            view.check()
+                .map_err(|_| Error::new(Reason::ReviewBlocked))?;
+            let audit = view.audit();
+            let lab_result = destination.laboratory.accept(view);
+            // A terminal preparation never marks the semantic context fresh or
+            // committed, never reserves/materializes, and never publishes K.
+            context
+                .check(budget)
+                .map_err(|_| Error::new(Reason::ReviewBlocked))?;
+            storage_error(self.caller.binding(&guard))?;
+            check_budget(Some(budget))?;
+            return Ok(std::ops::ControlFlow::Break(
+                pair_preparation_lab::LabObservation { audit, lab_result },
+            ));
         }
         let mut holds: Vec<BudgetReservation> = Vec::new();
         #[cfg(test)]
@@ -1409,7 +1939,14 @@ impl NativeCoordination {
         }
         #[cfg(test)]
         timing.next(Some("prepare_directory"));
-        if let Err(error) = storage::prepare_directory_with(&guard, Path::new(DIRECTORY), io) {
+        #[cfg(unix)]
+        let prepare = match &self.caller.journal_directory {
+            Some(cap) => cap.validate(&self.caller, &guard),
+            None => storage::prepare_directory_with(&guard, Path::new(DIRECTORY), io),
+        };
+        #[cfg(not(unix))]
+        let prepare = storage::prepare_directory_with(&guard, Path::new(DIRECTORY), io);
+        if let Err(error) = prepare {
             storage_error(stage_charge.rollback_uncreated(&guard))?;
             for hold in holds {
                 storage_error(hold.rollback_uncreated(&guard))?;
@@ -1424,8 +1961,12 @@ impl NativeCoordination {
         }
         #[cfg(test)]
         timing.next(Some("stage_publish"));
-        let (delivery, created) =
-            self.publish(&guard, &e.stage, &e.stage_bytes, stage_charge, io)?;
+        let (delivery, created) = {
+            if let Some(context) = current {
+                context.mark_fresh();
+            }
+            self.publish(&guard, &e.stage, &e.stage_bytes, stage_charge, io)?
+        };
         if !created {
             for hold in holds {
                 storage_error(hold.rollback_uncreated(&guard))?;
@@ -1434,11 +1975,11 @@ impl NativeCoordination {
         }
         // Only a known durable exact stage may causally publish its confirm.
         if delivery != Delivery::Committed {
-            return Ok(MutationReport {
+            return Ok(std::ops::ControlFlow::Continue(MutationReport {
                 receipt,
                 durability: Durability::DurabilityUncertain,
                 current_revision: e.stage.revision,
-            });
+            }));
         }
         storage_error(holds[0].preserve(&guard))?;
         check_budget(budget)?;
@@ -1451,7 +1992,7 @@ impl NativeCoordination {
         check_budget(budget)?;
         #[cfg(test)]
         timing.next(None);
-        Ok(MutationReport {
+        Ok(std::ops::ControlFlow::Continue(MutationReport {
             receipt,
             durability: publication(d),
             current_revision: if created {
@@ -1459,7 +2000,7 @@ impl NativeCoordination {
             } else {
                 e.stage.revision
             },
-        })
+        }))
     }
     fn publish(
         &mut self,
@@ -1672,21 +2213,57 @@ impl NativeCoordination {
 }
 /// Checks every publication/confirmation primitive against the SAME deadline.
 /// A post-creation error remains uncertain in the existing tracked-I/O path.
-struct BudgetIo<'a, T> {
+struct BudgetIo<'a, 'clock, T> {
     inner: &'a T,
     budget: Option<&'a super::controller::EffectBudget>,
+    current: Option<&'a super::controller::ControllerSemanticContext<'clock>>,
+    #[cfg(unix)]
+    directory: Option<&'a super::directory::EnrolledJournalDirectory>,
+    #[cfg(unix)]
+    namespace_failed: Cell<bool>,
 }
-impl<T: EvidenceIo> BudgetIo<'_, T> {
+impl<T: EvidenceIo> BudgetIo<'_, '_, T> {
     fn check(&self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            if self.namespace_failed.get() {
+                return Err(std::io::Error::other(
+                    "native journal directory callback failed",
+                ));
+            }
+            if let Some(cap) = self.directory {
+                cap.validate_paths()
+                    .map_err(|_| std::io::Error::other("native journal directory changed"))?;
+            }
+        }
         check_budget(self.budget).map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::TimedOut, "controller unit expired")
-        })
+        })?;
+        if let Some(context) = self.current {
+            context
+                .check(
+                    self.budget
+                        .ok_or_else(|| std::io::Error::other("controller semantic unit absent"))?,
+                )
+                .map_err(|_| std::io::Error::other("controller semantic currentness"))?;
+        }
+        Ok(())
     }
 }
-impl<T: EvidenceIo> EvidenceIo for BudgetIo<'_, T> {
+impl<T: EvidenceIo> EvidenceIo for BudgetIo<'_, '_, T> {
     fn temporary(&self, p: &Path) -> std::io::Result<tempfile::NamedTempFile> {
         self.check()?;
-        self.inner.temporary(p)
+        let temp = self.inner.temporary(p)?;
+        #[cfg(unix)]
+        if self.directory.is_some() {
+            // Return custody to TrackedIo even on post-creation failure so it
+            // records creation and retains the charge. The next write refuses;
+            // cleanup below must not unlink through a substituted namespace.
+            if self.check().is_err() {
+                self.namespace_failed.set(true);
+            }
+        }
+        Ok(temp)
     }
     fn write(&self, f: &mut std::fs::File, b: &[u8]) -> std::io::Result<()> {
         self.check()?;
@@ -1710,7 +2287,24 @@ impl<T: EvidenceIo> EvidenceIo for BudgetIo<'_, T> {
     }
     fn cleanup(&self, t: tempfile::NamedTempFile) -> std::io::Result<()> {
         // Cleanup is mandatory even when the control budget has expired.
-        self.inner.cleanup(t)
+        #[cfg(unix)]
+        if let Some(cap) = self.directory {
+            if cap.cleanup_safe(&t).is_err() {
+                let (_owned, path) = t.into_parts();
+                let _ = path.keep();
+                return Err(std::io::Error::other(
+                    "native journal namespace unsafe for cleanup",
+                ));
+            }
+        }
+        let result = self.inner.cleanup(t);
+        #[cfg(unix)]
+        if let Some(cap) = self.directory {
+            cap.validate_paths().map_err(|_| {
+                std::io::Error::other("native journal directory changed after cleanup")
+            })?;
+        }
+        result
     }
 }
 struct TrackedIo<'a, T> {
