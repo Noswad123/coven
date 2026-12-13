@@ -543,6 +543,7 @@ impl Publisher {
 }
 
 struct Selected {
+    selected_domain: crate::coordination::native::authority_domain::DomainCapability,
     disk: DiskInventory,
     batch: SelectedBatchAuthority,
     budget: ArtifactBudget,
@@ -602,29 +603,113 @@ fn selected_batches(catalog: &Value) -> Vec<SelectedBatchAuthority> {
         .collect()
 }
 struct LinkedHistory {
+    selected_domain: crate::coordination::native::authority_domain::DomainCapability,
     disk: DiskInventory,
     scope: crate::coordination::native::LinkedSelectionScope,
     diagnostic_calls: Cell<u64>,
     diagnostic_extra: Cell<u8>,
 }
-fn normal_rework_selection(root: &Path, plan: &t::Plan) -> crate::Result<t::NormalSelection> {
+#[derive(Default)]
+struct DeferredLinkedHistory(RefCell<Option<Rc<dyn t::LinkedHistorySource>>>);
+impl t::LinkedHistorySource for DeferredLinkedHistory {
+    fn history(
+        &self,
+        edge: &t::SelectedPlanLineage,
+        guard: &WorkspaceGuard,
+        unit: &t::ControlUnit,
+    ) -> crate::Result<crate::coordination::native::LinkedSelectionProof> {
+        let source = self
+            .0
+            .borrow()
+            .clone()
+            .ok_or(crate::Error("controlled_native_scope_not_ready"))?;
+        source.history(edge, guard, unit)
+    }
+    fn history_settlement(
+        &self,
+        edge: &t::SelectedPlanLineage,
+        guard: &WorkspaceGuard,
+        unit: &t::ControlUnit,
+    ) -> crate::Result<crate::coordination::native::LinkedSelectionProof> {
+        let source = self
+            .0
+            .borrow()
+            .clone()
+            .ok_or(crate::Error("controlled_native_scope_not_ready"))?;
+        source.history_settlement(edge, guard, unit)
+    }
+}
+fn normal_rework_selection(
+    root: &Path,
+    plan: &t::Plan,
+    domain: &crate::coordination::native::authority_domain::DomainCapability,
+) -> crate::Result<t::NormalSelection> {
     let budget = EffectBudget::new(
         Instant::now() + Duration::from_secs(3),
         Arc::new(AtomicBool::new(false)),
     )?;
-    let (selected, engine) = Selected::restore(root, Some(&budget))?;
-    let batches = &engine.caller().batches;
+    let (selected, engine) = Selected::restore(root, domain.fork()?, Some(&budget))?;
+    let deferred = Rc::new(DeferredLinkedHistory::default());
+    let config = normal_rework_config(root, plan, deferred.clone())?;
+    *deferred.0.borrow_mut() = Some(Rc::new(LinkedHistory {
+        selected_domain: domain.fork()?,
+        disk: selected.disk.clone(),
+        scope: config.request.scope.clone(),
+        diagnostic_calls: Cell::new(0),
+        diagnostic_extra: Cell::new(0),
+    }));
+    drop(engine);
+    Ok(config)
+}
+/// Bootstrap selection DATA only. Its history source refuses until K is ready.
+fn normal_rework_config(
+    root: &Path,
+    plan: &t::Plan,
+    history: Rc<dyn t::LinkedHistorySource>,
+) -> crate::Result<t::NormalSelection> {
+    let catalog = read_owned(&root.join("owned-inventory-evidence/catalog.json"))?;
+    let batches = catalog["batches"]
+        .as_array()
+        .ok_or(crate::Error("controlled_rework_inventory"))?;
     require(
-        batches.len() == 2 && plan.batch_ref == batches[0].batch_ref,
+        batches.len() == 2 && json!(plan.batch_ref) == batches[0]["batch_ref"],
         "controlled_rework_inventory",
     )?;
-    let old = &batches[0];
-    let new = &batches[1];
+    let pins = |batch: &Value| -> crate::Result<Vec<RolePin>> {
+        let vector: c::wire::AuthorizedVector = serde_json::from_value(batch["vector"].clone())?;
+        let data = batch["pins"]
+            .as_array()
+            .ok_or(crate::Error("controlled_rework_inventory"))?;
+        require(
+            vector.roles.len() == 4 && data.len() == 4,
+            "controlled_rework_inventory",
+        )?;
+        vector
+            .roles
+            .into_iter()
+            .zip(data)
+            .map(|(role, p)| {
+                Ok(RolePin {
+                    role,
+                    owner_ref: serde_json::from_value(p["owner_ref"].clone())?,
+                    ticket_revision: p["ticket_revision"]
+                        .as_u64()
+                        .ok_or(crate::Error("controlled_rework_inventory"))?,
+                    scope_ref: serde_json::from_value(p["scope_ref"].clone())?,
+                    profile_ref: serde_json::from_value(p["profile_ref"].clone())?,
+                })
+            })
+            .collect()
+    };
+    let old = pins(&batches[0])?;
+    let new = pins(&batches[1])?;
+    let old_batch: c::wire::Batch = serde_json::from_value(batches[0]["batch"].clone())?;
+    let new_batch: c::wire::Batch = serde_json::from_value(batches[1]["batch"].clone())?;
     let mut replacement = plan.clone();
-    replacement.batch_ref = new.batch_ref.clone();
-    replacement.authorized_batch_vector_ref = new.batch.authorized_batch_vector_ref.clone();
+    replacement.batch_ref = serde_json::from_value(batches[1]["batch_ref"].clone())?;
+    replacement.authorized_batch_vector_ref = new_batch.authorized_batch_vector_ref.clone();
     replacement.selection_authority_ref = rf("explicit-controlled-rework-selection");
-    let pin = &new.pins[3];
+    let pin = &new[3];
     replacement.roles[3].caller = pin.role.caller.clone();
     replacement.roles[3].keys = t::RoleKeys {
         reserve: "reserve-d-rework".into(),
@@ -632,13 +717,13 @@ fn normal_rework_selection(root: &Path, plan: &t::Plan) -> crate::Result<t::Norm
         cancel: "cancel-d-rework".into(),
     };
     let scope = crate::coordination::native::LinkedSelectionScope {
-        old_batch_ref: old.batch_ref.clone(),
-        old_vector_ref: old.batch.authorized_batch_vector_ref.clone(),
-        new_batch_ref: new.batch_ref.clone(),
-        new_vector_ref: new.batch.authorized_batch_vector_ref.clone(),
-        predecessor: old.pins[3].role.caller.clone(),
+        old_batch_ref: serde_json::from_value(batches[0]["batch_ref"].clone())?,
+        old_vector_ref: old_batch.authorized_batch_vector_ref,
+        new_batch_ref: replacement.batch_ref.clone(),
+        new_vector_ref: new_batch.authorized_batch_vector_ref,
+        predecessor: old[3].role.caller.clone(),
         replacement: pin.role.caller.clone(),
-        unaffected: old.pins[..3].to_vec(),
+        unaffected: old[..3].to_vec(),
     };
     let declaration = DeclareSlot {
         caller: pin.role.caller.clone(),
@@ -657,12 +742,7 @@ fn normal_rework_selection(root: &Path, plan: &t::Plan) -> crate::Result<t::Norm
             scope: scope.clone(),
             declaration,
         },
-        history: Rc::new(LinkedHistory {
-            disk: selected.disk.clone(),
-            scope,
-            diagnostic_calls: Cell::new(0),
-            diagnostic_extra: Cell::new(0),
-        }),
+        history,
     })
 }
 impl t::LinkedHistorySource for LinkedHistory {
@@ -714,6 +794,7 @@ impl t::LinkedHistorySource for LinkedHistory {
                 ArtifactBudget::provision_inventory(guard, read_counts(&evidence["budget"]))?;
             let caller = TrustedCoordinationCaller::provision(
                 guard,
+                self.selected_domain.fork()?,
                 "authority".into(),
                 serde_json::from_value(catalog["workspace"].clone())?,
                 selected_batches(&catalog),
@@ -773,16 +854,19 @@ impl t::LinkedHistorySource for LinkedHistory {
 impl Selected {
     fn restore(
         root: &Path,
+        selected_domain: crate::coordination::native::authority_domain::DomainCapability,
         reporting: Option<&EffectBudget>,
     ) -> crate::Result<(Self, NativeCoordination)> {
         let deferred = reporting.is_some() || std::env::var_os("COVEN_T_FINALIZATION_FD").is_some();
-        Self::restore_deferred(root, reporting, deferred)
+        Self::restore_deferred(root, selected_domain, reporting, deferred)
     }
     fn restore_deferred(
         root: &Path,
+        selected_domain: crate::coordination::native::authority_domain::DomainCapability,
         reporting: Option<&EffectBudget>,
         deferred: bool,
     ) -> crate::Result<(Self, NativeCoordination)> {
+        let domain_pin = selected_domain.admit()?;
         if let Some(budget) = reporting {
             budget.check()?;
         }
@@ -827,6 +911,7 @@ impl Selected {
             .collect::<crate::Result<Vec<_>>>()?;
         let caller = TrustedCoordinationCaller::provision(
             &guard,
+            selected_domain.fork()?,
             "authority".into(),
             serde_json::from_value(catalog["workspace"].clone()).unwrap(),
             batches,
@@ -847,6 +932,7 @@ impl Selected {
         let operator = read_owned(&root.join("normal-operator.json"))?;
         let script = serde_json::from_value(operator["commands"].clone())?;
         let mut selected = Self {
+            selected_domain,
             disk,
             batch: selected_batch,
             budget,
@@ -883,6 +969,7 @@ impl Selected {
         if let Some(budget) = reporting {
             budget.check()?;
         }
+        domain_pin.check()?;
         Ok((selected, engine))
     }
     fn state(&self, engine: &NativeCoordination) -> State {
@@ -897,6 +984,7 @@ impl Selected {
         unit: Option<&t::ControlUnit>,
         historical: bool,
     ) -> crate::Result<()> {
+        let domain = self.selected_domain.admit()?;
         if let Some(revoker) = &self.queue_revoker {
             revoker.cancel();
         }
@@ -905,7 +993,7 @@ impl Selected {
         }
         engine.caller().host.controller_retire_semantic_selection();
         if let Some(probe) = &mut self.install_probe {
-            probe("construction")?;
+            domain.callback(|| probe("construction"))?;
         }
         let root = &self.disk.root;
         let initial_delegate = self
@@ -938,7 +1026,7 @@ impl Selected {
             runtime["source_manifest_ref"] = json!(source.resolved.manifest_ref());
             if publish_selection && changed {
                 if let Some(probe) = &mut self.install_probe {
-                    probe("manifest")?;
+                    domain.callback(|| probe("manifest"))?;
                 }
                 write_owned(&path, &runtime);
             }
@@ -1068,6 +1156,7 @@ impl Selected {
         let placeholder = NativeCoordination::provision(
             TrustedCoordinationCaller::provision(
                 &guard,
+                old.domain.fork()?,
                 old.authority.clone(),
                 old.workspace.clone(),
                 old.batches.clone(),
@@ -1091,15 +1180,15 @@ impl Selected {
                 .validate_consumed(&consumed, unit.unwrap())?;
         }
         let mut caller = std::mem::replace(engine, placeholder).into_caller();
-        caller.host = Box::new(ReadHost {
+        caller.host.replace_inner(Box::new(ReadHost {
             base: host,
             reads: self.reads.clone(),
-        });
+        }));
         caller.qualify_directory_host();
         *engine = NativeCoordination::provision(caller);
         self.selection_owner = Some(Rc::new(owner));
         drop(guard);
-        Ok(())
+        domain.check()
     }
     fn caller(&self, name: &str) -> Caller {
         self.batch
@@ -1118,13 +1207,14 @@ impl Selected {
         body: &str,
         unit: &t::ControlUnit,
     ) -> crate::Result<()> {
+        let domain = self.selected_domain.admit()?;
         let root = &self.disk.root;
         let reference = ExactRef {
             id: format!("result-{name}"),
             sha256: codec::bytes_hash(body.as_bytes()),
         };
         let guard = unit.guard(root)?;
-        let raw = ArtifactStore::provision(
+        let raw = ArtifactStore::provision_guarded(
             &guard,
             engine.caller().workspace.clone(),
             &format!("flow-{name}"),
@@ -1133,6 +1223,7 @@ impl Selected {
                 bytes: body.len(),
             }],
             self.budget.clone(),
+            self.selected_domain.raw_pin().fork()?,
         )
         .unwrap();
         self.stores.insert(name.into(), Rc::new(RefCell::new(raw)));
@@ -1144,7 +1235,7 @@ impl Selected {
         evidence["catalog_sha256"] = json!(codec::bytes_hash(&encode(&catalog).unwrap()));
         evidence["budget"] = counts(self.budget.inventory(&guard).unwrap());
         self.disk.save(&evidence);
-        Ok(())
+        domain.check()
     }
 }
 
@@ -1878,7 +1969,11 @@ enum ReportCommand {
     Material(t::Material, Instant),
 }
 impl ActualLane {
-    fn new(root: PathBuf, outside: PathBuf) -> Self {
+    fn new(
+        root: PathBuf,
+        outside: PathBuf,
+        selected_domain: crate::coordination::native::authority_domain::DomainCapability,
+    ) -> Self {
         let fault = read_owned(&root.join("normal-operator.json")).unwrap()["fault"]
             .as_u64()
             .unwrap_or(0);
@@ -1923,7 +2018,8 @@ impl ActualLane {
                 );
                 let result = budget.and_then(|budget| {
                     budget.check()?;
-                    let (selected, engine) = Selected::restore(&root, Some(&budget))?;
+                    let (selected, engine) =
+                        Selected::restore(&root, selected_domain.fork()?, Some(&budget))?;
                     let guard = budget.guard(&root)?;
                     let query = encode(&ProgressQuery {
                         contract: CONTRACT.into(),
@@ -2144,7 +2240,13 @@ fn deferred_selected_reader_cells_deny_until_install_and_remain_shared_with_publ
         &json!({"commands":[],"fault":0}),
     );
     approvals::Record::enroll(root, &fixture.d.disk.catalog().unwrap()).unwrap();
-    let (mut selected, mut engine) = Selected::restore_deferred(root, None, true).unwrap();
+    let (mut selected, mut engine) = Selected::restore_deferred(
+        root,
+        fixture.d.f.selected_domain.member().unwrap(),
+        None,
+        true,
+    )
+    .unwrap();
     let original = selected.readers.clone();
     let mut publisher = Publisher::selected(&selected);
     let unit = t::ControlUnit::metadata().unwrap();
@@ -2295,25 +2397,39 @@ fn owned_native_child_entry() {
     let plan: t::Plan =
         serde_json::from_value(read_owned(&root.join("selected-normal-plan.json")).unwrap())
             .unwrap();
-    let (mut selected, mut engine) = Selected::restore(&root, None).unwrap();
-    selected.queued_reads = capture.map(|capture| capture.finish().unwrap());
-    if engine.caller().batches.len() == 2 {
-        selected.rework = Some(normal_rework_selection(&root, &plan).unwrap());
-    }
-    let mut publisher = Publisher::selected(&selected);
-    let mut reporting = ActualLane::new(root.clone(), inventory.parent().unwrap().into());
-    let handoff_frames_before = (126..=132)
-        .contains(&selected.fault)
-        .then(|| store::load(engine.caller()).unwrap().frames);
-    let result = t::controlled_native_entry(
+    let pending = t::receive_selected_domain(
         &root,
-        &inventory,
-        plan,
-        &mut engine,
-        &mut publisher,
-        &mut selected,
-        &mut reporting,
-    );
+        plan.workspace_binding.clone(),
+        &plan.coordination_authority_id,
+        &restore_unit,
+    )
+    .unwrap();
+    let queued_reads = capture.map(|capture| capture.finish().unwrap());
+    let deferred = Rc::new(DeferredLinkedHistory::default());
+    let catalog = read_owned(&root.join("owned-inventory-evidence/catalog.json")).unwrap();
+    let config = (catalog["batches"].as_array().unwrap().len() == 2)
+        .then(|| normal_rework_config(&root, &plan, deferred.clone()).unwrap());
+    let factory_config = config.clone();
+    let (_bootstrap_owner,selected,engine,publisher,_reporting,result,handoff_frames_before) =
+        t::controlled_native_entry(&root,&inventory,plan,config.as_ref(),pending,restore_unit,
+        |journal,plan,context,ipc,seal| {
+            // No K issuer, caller, profile, or report worker exists before this
+            // original Owner/latch-authenticated seal reaches the factory.
+            let budget = seal.budget()?;
+            let owner = crate::coordination::native::authority_domain::TrustedBootstrapSelection::adopt_authenticated(seal)?;
+            let (mut selected,mut engine) = Selected::restore_deferred(&root,owner.member()?,Some(&budget),true)?;
+            selected.queued_reads = queued_reads;
+            if let Some(config) = factory_config {
+                *deferred.0.borrow_mut() = Some(Rc::new(LinkedHistory { selected_domain:selected.selected_domain.fork()?,disk:selected.disk.clone(),scope:config.request.scope.clone(),diagnostic_calls:Cell::new(0),diagnostic_extra:Cell::new(0) }));
+                selected.rework = Some(config);
+            }
+            let mut publisher = Publisher::selected(&selected);
+            let mut reporting = ActualLane::new(root.clone(),inventory.parent().unwrap().into(),selected.selected_domain.fork()?);
+            let before = (126..=132).contains(&selected.fault).then(||store::load(engine.caller()).unwrap().frames);
+            budget.check()?;
+            let result = t::controlled_native_program(journal,plan,context,ipc,&mut engine,&mut publisher,&mut selected,&mut reporting);
+            Ok((owner,selected,engine,publisher,reporting,result,before))
+        }).unwrap();
     let handoff_fds_closed = (126..=132).contains(&selected.fault).then(|| {
         [190, 191].iter().all(|fd| {
             let flags = unsafe { libc::fcntl(*fd, libc::F_GETFD) };
@@ -2558,29 +2674,49 @@ fn prepare_normal_rework(f: &Flow, root: &Path, plan: &t::Plan) -> t::NormalSele
     rejected["observation"] = Value::Null;
     write_owned(&path, &rejected);
     approvals::Record::enroll(root, &f.d.disk.catalog().unwrap()).unwrap();
-    normal_rework_selection(root, plan).unwrap()
+    normal_rework_selection(root, plan, &f.d.f.selected_domain.member().unwrap()).unwrap()
 }
 fn normal_case(approved: bool, fault: u64) -> Value {
     let (f, root, plan) = prepare_normal_case(approved, fault);
     let mut result = if fault >= 20 {
         let selection = prepare_normal_rework(&f, &root, &plan);
         match qualified_directory(&f.d.f.engine) {
-            Some(cap) => {
-                t::exercise_owned_normal_selected_enrolled(&root, plan, Some(selection), Some(cap))
-            }
-            None => t::exercise_owned_normal_selected(&root, plan, Some(selection)),
+            Some(cap) => t::exercise_owned_normal_selected_enrolled(
+                &root,
+                plan,
+                Some(selection),
+                Some(cap),
+                f.d.f.selected_domain.member().unwrap(),
+            ),
+            None => t::exercise_owned_normal_selected(
+                &root,
+                plan,
+                Some(selection),
+                f.d.f.selected_domain.member().unwrap(),
+            ),
         }
     } else {
         approvals::Record::enroll(&root, &f.d.disk.catalog().unwrap()).unwrap();
         match qualified_directory(&f.d.f.engine) {
             Some(cap) if t::measurement::enabled() => {
-                match t::exercise_owned_normal_measured(&root, plan, Some(cap)) {
+                match t::exercise_owned_normal_measured(
+                    &root,
+                    plan,
+                    Some(cap),
+                    f.d.f.selected_domain.member().unwrap(),
+                ) {
                     Ok(result) => result,
                     Err(e) => json!({"error":e.code(),"stage":"provision"}),
                 }
             }
-            Some(cap) => t::exercise_owned_normal_selected_enrolled(&root, plan, None, Some(cap)),
-            None => t::exercise_owned_normal(&root, plan),
+            Some(cap) => t::exercise_owned_normal_selected_enrolled(
+                &root,
+                plan,
+                None,
+                Some(cap),
+                f.d.f.selected_domain.member().unwrap(),
+            ),
+            None => t::exercise_owned_normal(&root, plan, f.d.f.selected_domain.member().unwrap()),
         }
     };
     if fault == 13 {
@@ -3129,7 +3265,12 @@ fn reporting_lane_retained_caller_loses_current_inventory_after_worker_publicati
             Arc::new(AtomicBool::new(false)),
         )
         .unwrap();
-        let (_, retained) = Selected::restore(f.d.f.dir.path(), Some(&budget)).unwrap();
+        let (_, retained) = Selected::restore(
+            f.d.f.dir.path(),
+            f.d.f.selected_domain.member().unwrap(),
+            Some(&budget),
+        )
+        .unwrap();
         let guard = budget.guard(f.d.f.dir.path()).unwrap();
         let snapshot = crate::coordination::native::reporting_snapshot_with_guard(
             f.d.f.dir.path(),
@@ -3169,7 +3310,12 @@ fn reporting_lane_retained_caller_loses_current_inventory_after_worker_publicati
         Arc::new(AtomicBool::new(false)),
     )
     .unwrap();
-    let (_, fresh) = Selected::restore(f.d.f.dir.path(), Some(&budget)).unwrap();
+    let (_, fresh) = Selected::restore(
+        f.d.f.dir.path(),
+        f.d.f.selected_domain.member().unwrap(),
+        Some(&budget),
+    )
+    .unwrap();
     let guard = budget.guard(f.d.f.dir.path()).unwrap();
     let current = crate::coordination::native::reporting_snapshot_with_guard(
         f.d.f.dir.path(),

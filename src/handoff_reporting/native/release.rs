@@ -10,12 +10,33 @@ enum Clock {
     System,
     #[cfg(test)]
     Controlled(Rc<Cell<u64>>),
+    #[cfg(test)]
+    ControlledHook {
+        clock: Rc<Cell<u64>>,
+        before_sample: Box<dyn Fn()>,
+        samples: Rc<std::cell::RefCell<Vec<u64>>>,
+    },
 }
 pub(super) struct ReleaseSnapshot {
     authority: Rc<ReleaseAuthority>,
     generation: u64,
 }
 impl ReleaseAuthority {
+    #[cfg(test)]
+    pub(super) fn controlled_with_sample_hook(
+        clock: Rc<Cell<u64>>,
+        before_sample: Box<dyn Fn()>,
+        samples: Rc<std::cell::RefCell<Vec<u64>>>,
+    ) -> Rc<Self> {
+        Rc::new(Self {
+            generation: Cell::new(1),
+            clock: Clock::ControlledHook {
+                clock,
+                before_sample,
+                samples,
+            },
+        })
+    }
     #[cfg(test)]
     pub(super) fn controlled(clock: Rc<Cell<u64>>) -> Rc<Self> {
         Rc::new(Self {
@@ -52,6 +73,17 @@ impl ReleaseSnapshot {
                 .map_err(|_| crate::Error("native_reporting_clock"))?,
             #[cfg(test)]
             Clock::Controlled(clock) => clock.get(),
+            #[cfg(test)]
+            Clock::ControlledHook {
+                clock,
+                before_sample,
+                samples,
+            } => {
+                before_sample();
+                let now = clock.get();
+                samples.borrow_mut().push(now);
+                now
+            }
         };
         require(now <= SAFE, "native_reporting_clock")?;
         Ok(now)

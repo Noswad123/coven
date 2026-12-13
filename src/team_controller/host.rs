@@ -124,6 +124,20 @@ impl Drop for ReceivedDirectorySlots {
 }
 #[cfg(test)]
 impl ReceivedDirectorySlots {
+    fn validate_selection(
+        &self,
+        binding: &crate::coordination::native::DirectoryTransfer,
+        scope: &(
+            std::path::PathBuf,
+            crate::native_delivery::wire::Workspace,
+            String,
+        ),
+    ) -> Result<()> {
+        let [a, b] = self.0.ok_or(crate::Error("selected_bootstrap_root"))?;
+        let parent = duplicate_resource(&unsafe { std::os::fd::BorrowedFd::borrow_raw(a) })?;
+        let journal = duplicate_resource(&unsafe { std::os::fd::BorrowedFd::borrow_raw(b) })?;
+        binding.validate_bootstrap_files(&scope.0, &scope.1, &scope.2, &parent, &journal)
+    }
     fn protect(&self) -> Result<()> {
         for fd in self
             .0
@@ -483,6 +497,8 @@ pub(crate) struct TrustedRunSelection {
     #[cfg(test)]
     fixture_native: bool,
     #[cfg(test)]
+    selected_domain: Option<crate::coordination::native::authority_domain::DomainCapability>,
+    #[cfg(test)]
     directory: Option<crate::coordination::native::EnrolledJournalDirectory>,
     #[cfg(test)]
     fixture_collision: bool,
@@ -607,6 +623,7 @@ impl TrustedRunSelection {
             fixture_inventory: inventory,
             fixture_lineage: None,
             fixture_native: false,
+            selected_domain: None,
             directory: None,
             fixture_collision: false,
             fixture_missing_fd: None,
@@ -619,9 +636,14 @@ impl TrustedRunSelection {
         self
     }
     #[cfg(test)]
-    pub(super) fn with_native_program(mut self) -> Self {
+    pub(super) fn with_native_program(
+        mut self,
+        selected_domain: crate::coordination::native::authority_domain::DomainCapability,
+    ) -> Result<Self> {
+        selected_domain.immutable_transfer()?;
         self.fixture_native = true;
-        self
+        self.selected_domain = Some(selected_domain);
+        Ok(self)
     }
     #[cfg(test)]
     pub(super) fn with_journal_directory(
@@ -665,6 +687,14 @@ impl TrustedRunSelection {
         _child_ipc: &UnixStream,
         _finalization: Option<&UnixStream>,
     ) -> Result<Command> {
+        #[cfg(test)]
+        if self.fixture_native {
+            self.selected_domain
+                .as_ref()
+                .ok_or(crate::Error("selected_bootstrap_absent"))?
+                .immutable_transfer()?;
+            require(self.directory.is_some(), "selected_bootstrap_root")?;
+        }
         let m = self.executable.metadata()?;
         require(
             m.is_file()
@@ -1228,6 +1258,10 @@ impl QueuedStart {
             deadline_monotonic_ms,
             &unit,
         )?;
+        #[cfg(test)]
+        if let Some(domain) = &selection.selected_domain {
+            crate::coordination::native::bootstrap_transport::send(&ipc, domain, &bytes, &unit)?;
+        }
         selection.batch_transfer.take(); // Original child now owns the SAME OFD lock.
         drop(child_ipc);
         let owned = OwnedHost {
@@ -1445,6 +1479,10 @@ fn start_with(
         deadline_monotonic_ms,
         &unit,
     )?;
+    #[cfg(test)]
+    if let Some(domain) = &selection.selected_domain {
+        crate::coordination::native::bootstrap_transport::send(&ipc, domain, &bytes, &unit)?;
+    }
     #[cfg(test)]
     trace("spawned");
     drop(child_ipc);
@@ -1807,6 +1845,8 @@ fn receive(ipc: &mut UnixStream, limit: usize, unit: &ControlUnit) -> Result<Vec
 /// Created only by the original authenticated child after Owner/latch checks.
 /// Its batch lock is transferred, never reacquired from stored handle data.
 pub(crate) struct OwnedHostContext {
+    #[cfg(test)]
+    selected_binding: [u8; 32],
     lock: File,
     handle: Handle,
     checkpoint: Checkpoint,
@@ -1824,6 +1864,8 @@ pub(crate) struct OwnedHostContext {
     #[cfg(test)]
     directory_taken: bool,
     #[cfg(test)]
+    owned_directory: Option<(crate::coordination::native::DirectoryTransfer, File, File)>,
+    #[cfg(test)]
     directory_scope: (
         std::path::PathBuf,
         crate::native_delivery::wire::Workspace,
@@ -1834,7 +1876,84 @@ pub(crate) struct OwnedHostContext {
     #[cfg(test)]
     bootstrap_stop: Arc<AtomicBool>,
 }
+/// Only an actual original Owner/latch-authenticated context can construct this.
+#[cfg(test)]
+pub(crate) struct AuthenticatedSelectionSeal {
+    pending: crate::coordination::native::bootstrap_transport::PendingSelection,
+    deadline: Instant,
+    stop: Arc<AtomicBool>,
+    owner_stop: SharedStop,
+}
+#[cfg(test)]
+impl AuthenticatedSelectionSeal {
+    pub(crate) fn budget(&self) -> Result<crate::coordination::native::EffectBudget> {
+        require(!self.owner_stop.is_closed(), "selected_bootstrap_owner")?;
+        crate::coordination::native::EffectBudget::new(self.deadline, self.stop.clone())
+    }
+    pub(crate) fn consume<T>(
+        self,
+        adopt: impl FnOnce(
+            crate::coordination::native::bootstrap_transport::PendingSelection,
+        ) -> Result<T>,
+    ) -> Result<T> {
+        self.budget()?.check()?;
+        let result = adopt(self.pending);
+        require(!self.owner_stop.is_closed(), "selected_bootstrap_owner")?;
+        crate::coordination::native::EffectBudget::new(self.deadline, self.stop)?.check()?;
+        result
+    }
+}
 impl OwnedHostContext {
+    #[cfg(test)]
+    pub(crate) fn authenticate_selected_domain(
+        &self,
+        pending: crate::coordination::native::bootstrap_transport::PendingSelection,
+        ipc: &UnixStream,
+    ) -> Result<AuthenticatedSelectionSeal> {
+        let budget = crate::coordination::native::EffectBudget::new(
+            self.bootstrap_deadline,
+            self.bootstrap_stop.clone(),
+        )?;
+        drop(self.gate.lock_open()?);
+        self.check_control(ipc)?;
+        let binding = if let Some((binding, slots)) = &self.directory {
+            slots.validate_selection(binding, &self.directory_scope)?;
+            binding
+        } else if let Some((binding, parent, journal)) = &self.owned_directory {
+            binding.validate_bootstrap_files(
+                &self.directory_scope.0,
+                &self.directory_scope.1,
+                &self.directory_scope.2,
+                parent,
+                journal,
+            )?;
+            binding
+        } else {
+            return Err(crate::Error("selected_bootstrap_root"));
+        };
+        require(
+            !self.directory_taken
+                && self.checkpoint.owner_ref.is_some()
+                && self.checkpoint.handle_ref.as_ref()
+                    == Some(&reference(Domain::Handle, &self.handle)?)
+                && !self.checkpoint.stop_requested,
+            "selected_bootstrap_owner",
+        )?;
+        pending.validate_context(
+            &self.directory_scope.0,
+            &self.directory_scope.1,
+            &self.directory_scope.2,
+            binding.selected_parent_identity(),
+            &self.selected_binding,
+        )?;
+        budget.check()?;
+        Ok(AuthenticatedSelectionSeal {
+            pending,
+            deadline: self.bootstrap_deadline,
+            stop: self.bootstrap_stop.clone(),
+            owner_stop: self.gate.stop.clone(),
+        })
+    }
     pub(super) fn check_control(&self, ipc: &UnixStream) -> Result<()> {
         let mut byte = [0u8];
         let count = unsafe {
@@ -1937,6 +2056,9 @@ impl OwnedHostContext {
             "team_controller_directory_bootstrap",
         )?;
         self.directory_taken = true;
+        if let Some(files) = self.owned_directory.take() {
+            return Ok(Some(files));
+        }
         let Some((binding, slots)) = self.directory.take() else {
             return Ok(None);
         };
@@ -2216,17 +2338,63 @@ pub(super) fn run_owned(journal: Journal, plan: Plan, ipc: UnixStream) -> Result
     })
 }
 
-pub(super) fn run_owned_with(
+pub(super) fn run_owned_with<T>(
+    journal: Journal,
+    plan: Plan,
+    ipc: UnixStream,
+    program: impl FnOnce(&Journal, &Plan, OwnedHostContext, UnixStream) -> Result<T>,
+) -> Result<T> {
+    let unit = ControlUnit::new(Instant::now() + Duration::from_secs(3), SharedStop::new())?;
+    run_owned_with_unit(journal, plan, ipc, unit, program)
+}
+pub(super) fn run_owned_with_unit<T>(
+    journal: Journal,
+    plan: Plan,
+    ipc: UnixStream,
+    unit: ControlUnit,
+    program: impl FnOnce(&Journal, &Plan, OwnedHostContext, UnixStream) -> Result<T>,
+) -> Result<T> {
+    run_owned_with_resources(
+        journal,
+        plan,
+        ipc,
+        unit,
+        #[cfg(test)]
+        None,
+        program,
+    )
+}
+#[cfg(test)]
+pub(super) fn run_owned_with_directory_files<T>(
+    journal: Journal,
+    plan: Plan,
+    ipc: UnixStream,
+    unit: ControlUnit,
+    directory: (crate::coordination::native::DirectoryTransfer, File, File),
+    program: impl FnOnce(&Journal, &Plan, OwnedHostContext, UnixStream) -> Result<T>,
+) -> Result<T> {
+    run_owned_with_resources(journal, plan, ipc, unit, Some(directory), program)
+}
+fn run_owned_with_resources<T>(
     journal: Journal,
     plan: Plan,
     mut ipc: UnixStream,
-    program: impl FnOnce(&Journal, &Plan, OwnedHostContext, UnixStream) -> Result<()>,
-) -> Result<()> {
+    unit: ControlUnit,
+    #[cfg(test)] owned_directory: Option<(
+        crate::coordination::native::DirectoryTransfer,
+        File,
+        File,
+    )>,
+    program: impl FnOnce(&Journal, &Plan, OwnedHostContext, UnixStream) -> Result<T>,
+) -> Result<T> {
     #[cfg(test)]
-    let directory_files = receive_directory_files()?;
+    let directory_files = if owned_directory.is_none() {
+        receive_directory_files()?
+    } else {
+        None
+    };
     private_control(&ipc)?;
     ipc.set_nonblocking(true)?;
-    let unit = ControlUnit::new(Instant::now() + Duration::from_secs(3), SharedStop::new())?;
     let lock = if std::env::var_os("COVEN_T_DISPATCH_BATCH_FD").is_some() {
         journal.inherited_dispatcher_batch_lock()?
     } else {
@@ -2321,7 +2489,7 @@ pub(super) fn run_owned_with(
     }
     #[cfg(test)]
     require(
-        binding.directory.is_some() == directory_files.is_some(),
+        binding.directory.is_some() == (directory_files.is_some() || owned_directory.is_some()),
         "team_controller_directory_transport",
     )?;
     #[cfg(test)]
@@ -2341,6 +2509,16 @@ pub(super) fn run_owned_with(
         )?;
         delegation.validate_files_with_unit(&unit)?;
     }
+    #[cfg(test)]
+    if let Some((directory, _, _)) = &owned_directory {
+        require(
+            binding
+                .directory
+                .as_ref()
+                .is_some_and(|selected| encode(selected).ok() == encode(directory).ok()),
+            "selected_bootstrap_root",
+        )?;
+    }
     drop(guard);
     #[cfg(test)]
     std::fs::write(
@@ -2351,6 +2529,11 @@ pub(super) fn run_owned_with(
     let gate = ExecutionGate::new();
     journal.bind_gate(gate.clone());
     let context = OwnedHostContext {
+        #[cfg(test)]
+        selected_binding: {
+            use sha2::Digest;
+            sha2::Sha256::digest(&bytes).into()
+        },
         lock,
         handle,
         checkpoint,
@@ -2364,6 +2547,8 @@ pub(super) fn run_owned_with(
         directory: None,
         #[cfg(test)]
         directory_taken: false,
+        #[cfg(test)]
+        owned_directory,
         #[cfg(test)]
         directory_scope: (
             journal.root().to_owned(),
@@ -2420,6 +2605,28 @@ pub(super) fn controlled_entry_ipc() -> UnixStream {
     let ipc = unsafe { UnixStream::from_raw_fd(CHILD_FD) };
     private_control(&ipc).expect("private child IPC must be close-on-exec");
     ipc
+}
+
+#[cfg(test)]
+pub(crate) fn receive_selected_domain(
+    root: &std::path::Path,
+    workspace: crate::native_delivery::wire::Workspace,
+    authority: &str,
+    unit: &ControlUnit,
+) -> Result<crate::coordination::native::bootstrap_transport::PendingSelection> {
+    static TAKEN: AtomicBool = AtomicBool::new(false);
+    require(
+        !TAKEN.swap(true, Ordering::AcqRel),
+        "selected_bootstrap_spent",
+    )?;
+    let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(CHILD_FD) };
+    let stream = UnixStream::from(std::os::fd::OwnedFd::from(duplicate_resource(&borrowed)?));
+    private_control(&stream)?;
+    let root_fd =
+        duplicate_resource(&unsafe { std::os::fd::BorrowedFd::borrow_raw(DIRECTORY_FDS[0]) })?;
+    crate::coordination::native::bootstrap_transport::receive(
+        &stream, root, workspace, authority, &root_fd, unit,
+    )
 }
 
 #[cfg(test)]

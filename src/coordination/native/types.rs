@@ -631,6 +631,7 @@ impl Progress {
 
 /// One guarded reporting evaluation, never serialized authority or stored DATA.
 pub(crate) struct KReportingSnapshot {
+    pub(super) domain: std::sync::Arc<super::authority_domain::AssociationPin>,
     pub(super) basis: crate::native_delivery::wire::Basis,
     pub(super) query_at: u64,
     pub(super) valid_through: u64,
@@ -641,7 +642,8 @@ impl KReportingSnapshot {
         &self.basis
     }
     pub(crate) fn valid_at(&self, now: u64) -> bool {
-        self.bounded
+        self.domain.check().is_ok()
+            && self.bounded
             && self.query_at <= now
             && now <= self.valid_through
             && self.valid_through <= SAFE

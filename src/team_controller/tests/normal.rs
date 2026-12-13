@@ -60,119 +60,147 @@ impl NormalSelection {
     }
 }
 
-pub(crate) fn controlled_native_entry(
+pub(crate) fn controlled_native_entry<T>(
     root: &Path,
     inventory: &Path,
     plan: Plan,
+    selection: Option<&NormalSelection>,
+    pending: k::bootstrap_transport::PendingSelection,
+    unit: ControlUnit,
+    factory: impl FnOnce(
+        &Journal,
+        &Plan,
+        super::super::host::OwnedHostContext,
+        std::os::unix::net::UnixStream,
+        super::super::host::AuthenticatedSelectionSeal,
+    ) -> Result<T>,
+) -> Result<T> {
+    let caller = match selection {
+        Some(selection) => selection.caller(root, inventory, false)?,
+        None => TrustedControllerCaller::controlled(root, inventory, vec![plan.clone()], false)?,
+    };
+    run_owned_with_unit(
+        Journal::new(caller),
+        plan,
+        controlled_entry_ipc(),
+        unit,
+        |journal, plan, context, ipc| {
+            let seal = context.authenticate_selected_domain(pending, &ipc)?;
+            factory(journal, plan, context, ipc, seal)
+        },
+    )
+}
+
+pub(crate) fn controlled_native_program(
+    journal: &Journal,
+    plan: &Plan,
+    mut context: super::super::host::OwnedHostContext,
+    ipc: std::os::unix::net::UnixStream,
     engine: &mut k::NativeCoordination,
     port: &mut dyn CoordinationPort,
     inputs: &mut dyn NormalInputs,
     reporting: &mut dyn NormalReporter,
 ) -> Result<()> {
-    let caller = match inputs.controlled_selection() {
-        Some(selection) => selection.caller(root, inventory, false)?,
-        None => TrustedControllerCaller::controlled(root, inventory, vec![plan.clone()], false)?,
+    let fault = inputs.controlled_selection_fault();
+    let monitor = if context.delegation().is_some() {
+        Some(context.monitor(ipc.try_clone()?)?)
+    } else {
+        None
     };
-    run_owned_with(
-        Journal::new(caller),
-        plan,
-        controlled_entry_ipc(),
-        |journal, plan, mut context, ipc| {
-            let fault = inputs.controlled_selection_fault();
-            let monitor = if context.delegation().is_some() {
-                Some(context.monitor(ipc.try_clone()?)?)
-            } else {
-                None
-            };
-            if let Some(delegation) = context.delegation() {
-                require(
-                    delegation.inventory == inventory,
-                    "dispatcher_bootstrap_inventory_changed",
-                )?;
-                let unit = context.delegation_unit()?;
-                if fault == 153 {
-                    fs::write(journal.root().join("dispatcher-before-delegation"), b"actual authenticated original Owner/latch, restored inputs not yet adopted")?;
-                    while !journal.root().join("dispatcher-delegation-go").exists() {
-                        unit.pause()?;
-                    }
-                }
-                context.check_control(&ipc)?;
-                inputs.queued_delegate(plan, delegation, engine, &context.delegation_unit()?)?;
-                context.check_control(&ipc)?;
+    if let Some(delegation) = context.delegation() {
+        require(
+            delegation.inventory == journal.inventory_root(),
+            "dispatcher_bootstrap_inventory_changed",
+        )?;
+        let unit = context.delegation_unit()?;
+        if fault == 153 {
+            fs::write(
+                journal.root().join("dispatcher-before-delegation"),
+                b"actual authenticated original Owner/latch, restored inputs not yet adopted",
+            )?;
+            while !journal.root().join("dispatcher-delegation-go").exists() {
+                unit.pause()?;
             }
-            if context.delegation().is_some() {
-                context.probe_directory_exec(journal.root())?;
-            }
-            if (126..=132).contains(&fault) {
-                context.probe_directory_handoff(engine, fault, journal.root())?;
-                return Ok(());
-            }
-            context.attach_directory(engine)?;
-            if matches!(inputs.controlled_selection_fault(), 124 | 125) {
-                context.probe_directory_exec(journal.root())?;
-            }
-            let owner = LiveOwner::from_bootstrap(context);
-            let clock = Clock::Elapsed {
-                wall: owner.last_wall(),
-                start: owner
-                    .deadline()
-                    .checked_sub(Duration::from_millis(plan.limits.batch_ms))
-                    .ok_or(crate::Error("team_controller_deadline"))?,
-            };
-            let trial = (100..=125).contains(&fault);
-            if inputs.controlled_selection_fault() == 13 || trial {
-                let end = owner
-                    .deadline()
-                    .min(Instant::now() + Duration::from_millis(250));
-                while !journal
-                    .root()
-                    .join("normal-parent-observed-active")
-                    .exists()
-                {
-                    require(Instant::now() < end, "controlled_parent_not_observed")?;
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            }
-            let mut run = NormalRun {
-                journal,
-                plan: plan.clone(),
-                owner: &owner,
-                clock: &clock,
-                engine,
-                port,
-                inputs,
-                reporting,
-            };
-            if trial {
-                // Fixed private test program, not authority: actual original
-                // bootstrap/Child/batch lock and IPC stop lane, operator only.
-                let mut monitor = StopMonitor::start(ipc, owner.gate().clone(), owner.deadline())?;
-                let result = run.operator(match fault {
-                    120 | 121 => InputGate::IndependentReview,
-                    122 | 123 => InputGate::HumanDecision,
-                    _ => InputGate::Contributions,
-                });
-                owner.stop();
-                run.reporting.request_stop();
-                monitor.request_stop();
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while !(run.reporting.poll_joined() & monitor.poll_joined()) {
-                    require(
-                        Instant::now() < deadline,
-                        "team_controller_stop_unconfirmed",
-                    )?;
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                result
-            } else {
-                run.execute(ipc, monitor)
-            }
-        },
-    )
+        }
+        context.check_control(&ipc)?;
+        inputs.queued_delegate(plan, delegation, engine, &context.delegation_unit()?)?;
+        context.check_control(&ipc)?;
+    }
+    if context.delegation().is_some() {
+        context.probe_directory_exec(journal.root())?;
+    }
+    if (126..=132).contains(&fault) {
+        context.probe_directory_handoff(engine, fault, journal.root())?;
+        return Ok(());
+    }
+    context.attach_directory(engine)?;
+    if matches!(inputs.controlled_selection_fault(), 124 | 125) {
+        context.probe_directory_exec(journal.root())?;
+    }
+    let owner = LiveOwner::from_bootstrap(context);
+    let clock = Clock::Elapsed {
+        wall: owner.last_wall(),
+        start: owner
+            .deadline()
+            .checked_sub(Duration::from_millis(plan.limits.batch_ms))
+            .ok_or(crate::Error("team_controller_deadline"))?,
+    };
+    let trial = (100..=125).contains(&fault);
+    if inputs.controlled_selection_fault() == 13 || trial {
+        let end = owner
+            .deadline()
+            .min(Instant::now() + Duration::from_millis(250));
+        while !journal
+            .root()
+            .join("normal-parent-observed-active")
+            .exists()
+        {
+            require(Instant::now() < end, "controlled_parent_not_observed")?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    let mut run = NormalRun {
+        journal,
+        plan: plan.clone(),
+        owner: &owner,
+        clock: &clock,
+        engine,
+        port,
+        inputs,
+        reporting,
+    };
+    if trial {
+        // Fixed private test program, not authority: actual original
+        // bootstrap/Child/batch lock and IPC stop lane, operator only.
+        let mut monitor = StopMonitor::start(ipc, owner.gate().clone(), owner.deadline())?;
+        let result = run.operator(match fault {
+            120 | 121 => InputGate::IndependentReview,
+            122 | 123 => InputGate::HumanDecision,
+            _ => InputGate::Contributions,
+        });
+        owner.stop();
+        run.reporting.request_stop();
+        monitor.request_stop();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !(run.reporting.poll_joined() & monitor.poll_joined()) {
+            require(
+                Instant::now() < deadline,
+                "team_controller_stop_unconfirmed",
+            )?;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        result
+    } else {
+        run.execute(ipc, monitor)
+    }
 }
 
-pub(crate) fn exercise_owned_normal(root: &Path, plan: Plan) -> serde_json::Value {
-    exercise_owned_normal_selected(root, plan, None)
+pub(crate) fn exercise_owned_normal(
+    root: &Path,
+    plan: Plan,
+    domain: k::authority_domain::DomainCapability,
+) -> serde_json::Value {
+    exercise_owned_normal_selected(root, plan, None, domain)
 }
 pub(crate) fn prepare_dispatcher_selection(
     root: &Path,
@@ -180,8 +208,9 @@ pub(crate) fn prepare_dispatcher_selection(
     plan: Plan,
     directory: k::EnrolledJournalDirectory,
     create: bool,
+    domain: k::authority_domain::DomainCapability,
 ) -> Result<TrustedRunSelection> {
-    prepare_dispatcher_selection_with_linked(root, inventory, plan, directory, create, None)
+    prepare_dispatcher_selection_with_linked(root, inventory, plan, directory, create, None, domain)
 }
 pub(crate) fn prepare_dispatcher_selection_with_linked(
     root: &Path,
@@ -190,6 +219,7 @@ pub(crate) fn prepare_dispatcher_selection_with_linked(
     directory: k::EnrolledJournalDirectory,
     create: bool,
     linked: Option<&NormalSelection>,
+    domain: k::authority_domain::DomainCapability,
 ) -> Result<TrustedRunSelection> {
     use std::os::unix::fs::MetadataExt;
     let qa = super::super::dispatcher::qa_root()?;
@@ -231,7 +261,7 @@ pub(crate) fn prepare_dispatcher_selection_with_linked(
         inventory.into(),
         Arc::new(AtomicU64::new(10)),
     )?
-    .with_native_program()
+    .with_native_program(domain)?
     .with_journal_directory(directory)
 }
 
@@ -632,6 +662,7 @@ pub(crate) fn exercise_owned_normal_measured(
     root: &Path,
     plan: Plan,
     directory: Option<k::EnrolledJournalDirectory>,
+    domain: k::authority_domain::DomainCapability,
 ) -> Result<serde_json::Value> {
     use super::super::measurement as m;
     let inventory = tempfile::tempdir()?;
@@ -646,7 +677,7 @@ pub(crate) fn exercise_owned_normal_measured(
         inventory.path().into(),
         Arc::new(AtomicU64::new(10)),
     )?
-    .with_native_program();
+    .with_native_program(domain)?;
     let selection = match directory {
         Some(cap) => selection.with_journal_directory(cap)?,
         None => return Err(crate::Error("load_profile_not_enrolled")),
@@ -850,14 +881,16 @@ pub(crate) fn exercise_owned_normal_selected(
     root: &Path,
     plan: Plan,
     linked: Option<NormalSelection>,
+    domain: k::authority_domain::DomainCapability,
 ) -> serde_json::Value {
-    exercise_owned_normal_selected_enrolled(root, plan, linked, None)
+    exercise_owned_normal_selected_enrolled(root, plan, linked, None, domain)
 }
 pub(crate) fn exercise_owned_normal_selected_enrolled(
     root: &Path,
     plan: Plan,
     linked: Option<NormalSelection>,
     directory: Option<k::EnrolledJournalDirectory>,
+    domain: k::authority_domain::DomainCapability,
 ) -> serde_json::Value {
     let inventory = tempfile::tempdir().unwrap();
     fs::write(
@@ -885,7 +918,8 @@ pub(crate) fn exercise_owned_normal_selected_enrolled(
         Arc::new(AtomicU64::new(10)),
     )
     .unwrap()
-    .with_native_program();
+    .with_native_program(domain)
+    .unwrap();
     let selection = match directory {
         Some(cap) => selection.with_journal_directory(cap).unwrap(),
         None => selection,
@@ -1144,7 +1178,7 @@ fn directory_manual_bootstrap_data_cannot_obtain_authenticated_owner_context() {
     use std::io::Write;
     sender.write_all(&encode(&data).unwrap()).unwrap();
     sender.write_all(b"\n").unwrap();
-    let result = run_owned_with(f.reopen(), f.plan.clone(), receiver, |_, _, _, _| {
+    let result: Result<()> = run_owned_with(f.reopen(), f.plan.clone(), receiver, |_, _, _, _| {
         panic!("manual data must never receive an Owner/latch-sealed context")
     });
     assert_eq!(result.unwrap_err().code(), "team_controller_binding");
@@ -1155,6 +1189,218 @@ fn directory_manual_bootstrap_data_cannot_obtain_authenticated_owner_context() {
             .frames,
         0
     );
+}
+
+fn authenticated_selection_helper(case: u8) {
+    use crate::coordination::native::{
+        authority_domain::TrustedBootstrapSelection, bootstrap_transport,
+    };
+    use std::{
+        fs::File,
+        io::{BufRead, Write},
+        os::unix::{fs::MetadataExt, net::UnixStream},
+        sync::atomic::AtomicUsize,
+    };
+    let f = Fixture::new();
+    let foreign = Fixture::new();
+    let owner = |fixture: &Fixture| {
+        let guard = WorkspaceGuard::existing(fixture.root.path(), Duration::ZERO).unwrap();
+        crate::storage::prepare_directory(&guard, Path::new("state/coordination-native-v1"))
+            .unwrap();
+        TrustedBootstrapSelection::create_fixture(
+            &guard,
+            fixture.plan.workspace_binding.clone(),
+            "authority",
+            false,
+        )
+        .unwrap()
+    };
+    let selected = owner(&f);
+    let foreign_owner = owner(&foreign);
+    let stamp = |path: &Path| {
+        let m = fs::symlink_metadata(path).unwrap();
+        serde_json::json!({"device":m.dev().to_string(),"inode":m.ino().to_string()})
+    };
+    let transfer:k::DirectoryTransfer=serde_json::from_value(serde_json::json!({"root":f.root.path(),"workspace":f.plan.workspace_binding,"authority":"authority","root_identity":stamp(f.root.path()),"parent_identity":stamp(&f.root.path().join("state")),"journal_identity":stamp(&f.root.path().join("state/coordination-native-v1"))})).unwrap();
+    let parent_file = File::open(f.root.path().join("state")).unwrap();
+    let journal_file = File::open(f.root.path().join("state/coordination-native-v1")).unwrap();
+    let member = if case == 3 {
+        foreign_owner.member().unwrap()
+    } else {
+        selected.member().unwrap()
+    };
+    let (parent, child) = UnixStream::pair().unwrap();
+    let unit = ControlUnit::metadata().unwrap();
+    let parent_unit = ControlUnit::new(unit.deadline(), unit.stop().clone()).unwrap();
+    let root = f.root.path().to_owned();
+    let inventory = f.inventory.path().to_owned();
+    // Reopen the complete selection enrolled by Fixture::new, not a one-plan
+    // subset that fails catalog equality before the selected FD can be sent.
+    let plans = selected_plans(&root);
+    let plan_refs = plans
+        .iter()
+        .map(|plan| reference(Domain::Plan, plan).unwrap())
+        .collect::<Vec<_>>();
+    let catalog = n::parse_json(&fs::read(inventory.join("catalog")).unwrap()).unwrap();
+    assert_eq!(catalog["plan_refs"], serde_json::json!(plan_refs));
+    let plan = f.plan.clone();
+    let request = f.request();
+    let directory = transfer.clone();
+    let (finished, wait) = std::sync::mpsc::channel();
+    let parent_stage = Arc::new(AtomicUsize::new(0));
+    let stage = parent_stage.clone();
+    std::thread::scope(|threads| {
+        let peer = threads.spawn(move || -> Result<()> {
+            stage.store(1, Ordering::SeqCst);
+            let journal = Journal::new(TrustedControllerCaller::controlled(&root, &inventory, plans, false)?);
+            stage.store(2, Ordering::SeqCst);
+            let (record, secret) = starting(&plan, request)?;
+            let placeholder = owner_record(&record, &rf("selected-helper-host"), "0".repeat(64), 10)?;
+            stage.store(3, Ordering::SeqCst);
+            let (_, permit) = journal.start(record.clone(), secret, &placeholder, &parent_unit, &SystemEvidenceIo)?;
+            let permit = permit.ok_or(crate::Error("selected_helper_start"))?;
+            let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) }, 0);
+            let now = time.tv_sec as u64 * 1000 + time.tv_nsec as u64 / 1_000_000;
+            let data = serde_json::json!({"plan_ref":reference(Domain::Plan,&plan)?,"handle_ref":reference(Domain::Handle,record.handle.as_ref().unwrap())?,"request_id":if case==2 {"foreign-start"} else {record.request.request_id.as_str()},"secret":permit.binding_secret().to_vec(),"deadline_monotonic_ms":now+plan.limits.batch_ms,"directory":directory});
+            let bytes = encode(&data)?;
+            stage.store(4, Ordering::SeqCst);
+            bootstrap_transport::send(&parent, &member, if case == 1 { b"wrong-start-binding" } else { &bytes }, &parent_unit)?;
+            let mut parent = parent;
+            parent.set_read_timeout(Some(parent_unit.deadline().saturating_duration_since(Instant::now())))?;
+            stage.store(5, Ordering::SeqCst);
+            parent.write_all(&bytes)?;
+            parent.write_all(b"\n")?;
+            let mut reader = std::io::BufReader::new(parent.try_clone()?);
+            let mut ready = String::new();
+            stage.store(6, Ordering::SeqCst);
+            require(reader.read_line(&mut ready)? > 0, "selected_helper_eof")?;
+            require(ready == format!("ready:{}\n", n::raw_sha256(&bytes)), "selected_helper_ready")?;
+            stage.store(7, Ordering::SeqCst);
+            let confirmed = owner_record(&record, &rf("selected-helper-host"), n::raw_sha256(&bytes), 10)?;
+            require(journal.apply(confirmed, &parent_unit, &SystemEvidenceIo)?.durability == Durability::Committed, "selected_helper_owner")?;
+            stage.store(8, Ordering::SeqCst);
+            parent.write_all(b"R")?;
+            let mut active = String::new();
+            stage.store(9, Ordering::SeqCst);
+            reader.read_line(&mut active)?;
+            require(active == "active\n", "selected_helper_active")?;
+            stage.store(10, Ordering::SeqCst);
+            let _ = wait.recv_timeout(parent_unit.deadline().saturating_duration_since(Instant::now()));
+            drop(permit);
+            stage.store(11, Ordering::SeqCst);
+            Ok(())
+        });
+        let factory = Arc::new(AtomicUsize::new(0));
+        let issued = Arc::new(AtomicUsize::new(0));
+        let pending = bootstrap_transport::receive(
+            &child,
+            f.root.path(),
+            f.plan.workspace_binding.clone(),
+            "authority",
+            &parent_file,
+            &unit,
+        );
+        let receive_error = pending.as_ref().err().map(crate::Error::code);
+        assert_eq!(factory.load(Ordering::SeqCst), 0);
+        let calls = factory.clone();
+        let caps = issued.clone();
+        let result = match pending {
+            Ok(pending) => run_owned_with_directory_files(
+                f.reopen(),
+                f.plan.clone(),
+                child,
+                unit,
+                (transfer, parent_file, journal_file),
+                |_, _, context, ipc| {
+                    let seal = context.authenticate_selected_domain(pending, &ipc)?;
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let selected = TrustedBootstrapSelection::adopt_authenticated(seal)?;
+                    selected.member()?.admit()?.check()?;
+                    caps.fetch_add(1, Ordering::SeqCst);
+                    Ok(selected)
+                },
+            ),
+            Err(error) => {
+                drop(child); // Unblock the owned peer before joining/reporting it.
+                Err(error)
+            }
+        };
+        let _ = finished.send(());
+        let parent_join = peer.join();
+        let parent_status = match &parent_join {
+            Ok(Ok(())) => "ok",
+            Ok(Err(error)) => error.code(),
+            Err(_) => "panic",
+        };
+        let stage = [
+            "not_started",
+            "restore_catalog",
+            "build_start",
+            "publish_start",
+            "send_selected_fd",
+            "send_binding",
+            "await_ready",
+            "publish_owner",
+            "release_latch",
+            "await_active",
+            "await_finished",
+            "complete",
+        ][parent_stage.load(Ordering::SeqCst)];
+        eprintln!(
+            "SELECTED_BOOTSTRAP_HELPER case={case} parent_stage={stage} parent_status={parent_status} receive_status={} result_status={} factory_entries={} issued_members={}",
+            receive_error.unwrap_or("ok"),
+            result.as_ref().err().map_or("ok", crate::Error::code),
+            factory.load(Ordering::SeqCst),
+            issued.load(Ordering::SeqCst)
+        );
+        let parent_result =
+            parent_join.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+        assert!(
+            receive_error.is_none(),
+            "selected bootstrap receive failed: case={case} receive={receive_error:?} parent={parent_status} stage={stage}"
+        );
+        match case {
+            0 => {
+                parent_result.unwrap();
+                assert!(result.is_ok());
+                assert_eq!(issued.load(Ordering::SeqCst), 1);
+            }
+            1 => {
+                parent_result.unwrap();
+                assert_eq!(result.err().unwrap().code(), "selected_bootstrap_binding");
+                assert_eq!(factory.load(Ordering::SeqCst), 0);
+            }
+            2 => {
+                assert!(parent_result.is_err());
+                assert_eq!(result.err().unwrap().code(), "team_controller_binding");
+                assert_eq!(factory.load(Ordering::SeqCst), 0);
+            }
+            3 => {
+                parent_result.unwrap();
+                assert_eq!(result.err().unwrap().code(), "selected_domain_anchor");
+                assert_eq!(issued.load(Ordering::SeqCst), 0);
+            }
+            _ => unreachable!(),
+        }
+        assert!(!f.root.path().join("normal-invoke-a-reserve").exists());
+    });
+}
+#[test]
+fn authenticated_selection_actual_owner_latch_precedes_issuer_without_native_jobs() {
+    authenticated_selection_helper(0);
+}
+#[test]
+fn authenticated_selection_wrong_packet_binding_never_enters_factory() {
+    authenticated_selection_helper(1);
+}
+#[test]
+fn authenticated_selection_missing_original_start_never_enters_factory() {
+    authenticated_selection_helper(2);
+}
+#[test]
+fn authenticated_selection_foreign_selected_fd_never_issues_member() {
+    authenticated_selection_helper(3);
 }
 
 #[test]

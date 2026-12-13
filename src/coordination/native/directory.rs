@@ -47,6 +47,29 @@ fn deserialize_transfer_identity<'de, D: serde::Deserializer<'de>>(
 }
 #[cfg(test)]
 impl DirectoryTransfer {
+    pub(crate) fn selected_parent_identity(&self) -> &FileIdentity {
+        &self.parent_identity
+    }
+    pub(crate) fn validate_bootstrap_files(
+        &self,
+        root: &Path,
+        workspace: &Workspace,
+        authority: &str,
+        parent: &File,
+        journal: &File,
+    ) -> crate::Result<()> {
+        require(
+            self.root == root
+                && &self.workspace == workspace
+                && self.authority == authority
+                && root_identity(root)? == self.root_identity
+                && descriptor_identity(parent)? == self.parent_identity
+                && descriptor_identity(journal)? == self.journal_identity
+                && root_identity(&root.join("state"))? == self.parent_identity
+                && root_identity(&root.join(JOURNAL))? == self.journal_identity,
+            "selected_bootstrap_root",
+        )
+    }
     pub(crate) fn controlled_mismatch_authority(&mut self) {
         self.authority.push_str("-foreign");
     }
@@ -264,6 +287,7 @@ impl EnrolledJournalDirectory {
         budget: &EffectBudget,
         io: &impl EvidenceIo,
     ) -> crate::Result<Self> {
+        let domain = caller.domain.admit()?;
         budget.check()?;
         require(
             caller.journal_directory.is_none(),
@@ -283,7 +307,9 @@ impl EnrolledJournalDirectory {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 budget.check()?;
+                domain.check()?;
                 io.mkdir(&path)?;
+                domain.check()?;
             }
             Err(e) => return Err(e.into()),
         }
@@ -309,12 +335,15 @@ impl EnrolledJournalDirectory {
         for directory in [&path, &parent_path] {
             budget.check()?;
             enrolled.validate(caller, &guard)?;
+            domain.check()?;
             io.sync_dir(directory)?;
+            domain.check()?;
             budget.check()?;
             enrolled.validate(caller, &guard)?;
         }
         caller.binding(&guard)?;
         budget.check()?;
+        domain.check()?;
         Ok(enrolled)
     }
     pub(crate) fn validate_paths(&self) -> crate::Result<()> {

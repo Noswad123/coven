@@ -193,8 +193,14 @@ fn trial(fault: u64) -> Value {
         qualified_directory(&f.d.f.engine)
     };
     match directory {
-        Some(cap) => t::exercise_owned_normal_selected_enrolled(root, plan, None, Some(cap)),
-        None => t::exercise_owned_normal(root, plan),
+        Some(cap) => t::exercise_owned_normal_selected_enrolled(
+            root,
+            plan,
+            None,
+            Some(cap),
+            f.d.f.selected_domain.member().unwrap(),
+        ),
+        None => t::exercise_owned_normal(root, plan, f.d.f.selected_domain.member().unwrap()),
     }
 }
 
@@ -660,7 +666,8 @@ fn actual_selected_install_closes_old_semantic_pin_before_manifest_write_and_fai
             &json!({"commands":[],"fault":0}),
         );
         approvals::Record::enroll(root, &f.d.disk.catalog().unwrap()).unwrap();
-        let (mut selected, mut engine) = Selected::restore(root, None).unwrap();
+        let (mut selected, mut engine) =
+            Selected::restore(root, f.d.f.selected_domain.member().unwrap(), None).unwrap();
         let r = req(
             "install-original-pin",
             f.revision(),

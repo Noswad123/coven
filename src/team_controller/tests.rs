@@ -13,13 +13,15 @@ use std::{
 };
 
 #[path = "tests/rework.rs"]
-mod rework;
+pub(super) mod rework;
 pub(crate) use rework::exercise_linked_transition;
 #[path = "tests/normal.rs"]
 pub(super) mod normal;
 #[path = "tests/storage.rs"]
 mod storage_tests;
-pub(crate) use normal::{controlled_native_entry, exercise_owned_normal};
+pub(crate) use normal::{
+    controlled_native_entry, controlled_native_program, exercise_owned_normal,
+};
 
 pub(super) fn rf(id: &str) -> ExactRef {
     ExactRef {

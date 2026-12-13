@@ -484,7 +484,9 @@ impl History {
         )
     }
 }
-pub(super) struct Journal {
+/// Opaque argument of the authenticated K factory callback. Construction and
+/// publication methods remain private to T; crate visibility grants no opener.
+pub(crate) struct Journal {
     caller: TrustedControllerCaller,
     log_poisoned: std::cell::Cell<bool>,
     log_cursor: RefCell<Option<inventory::Cursor>>,
@@ -593,16 +595,31 @@ impl Journal {
         } else {
             source.history(edge, guard, unit)?
         };
+        unit.check()?;
+        proof.admit_history()?;
+        unit.check()?;
         edge.matches_scope(proof.scope())?;
         let (_, _, revision) = proof
-            .selection_records()
+            .selection_records()?
             .ok_or(crate::Error("team_controller_selection_binding"))?;
         require(
             record.checkpoint.roles.iter().any(|r| {
                 r.caller == proof.scope().replacement && r.assignment_revision == revision
             }),
             "team_controller_selection_binding",
-        )
+        )?;
+        unit.check()?;
+        proof.check_domain()
+    }
+    #[cfg(test)]
+    pub(super) fn test_history_selection(
+        &self,
+        edge: &super::selection::SelectedPlanLineage,
+        record: &Record,
+        guard: &WorkspaceGuard,
+        unit: &ControlUnit,
+    ) -> Result<()> {
+        self.history_selection(edge, record, guard, unit)
     }
     #[cfg(test)]
     pub(super) fn test_inventory(&self) -> Result<serde_json::Value> {
@@ -676,6 +693,9 @@ impl Journal {
     }
     pub(super) fn root(&self) -> &Path {
         &self.caller.root
+    }
+    pub(super) fn inventory_root(&self) -> &Path {
+        &self.caller.inventory
     }
     pub(super) fn plan(&self, r: &ExactRef) -> Result<&Plan> {
         self.caller
@@ -1419,7 +1439,7 @@ impl Journal {
             .ok_or(crate::Error("team_controller_selection_binding"))?;
         edge.matches_scope(proof.scope())?;
         let (_, _, revision) = proof
-            .selection_records()
+            .selection_records()?
             .ok_or(crate::Error("team_controller_selection_binding"))?;
         require(
             stage

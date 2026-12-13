@@ -7,6 +7,10 @@ use crate::coordination::native::{
 #[cfg(target_os = "linux")]
 #[path = "pair_preparation.rs"]
 mod pair_preparation;
+#[cfg(target_os = "linux")]
+mod positive_publication;
+#[cfg(unix)]
+mod semantic_domain_tests;
 
 struct Clock(Rc<Cell<u64>>);
 impl SemanticClock for Clock {
@@ -188,11 +192,13 @@ fn fixture(
     let mut caller = std::mem::replace(&mut f.d.f.engine, placeholder).into_caller();
     let epoch = ControllerSelectionGeneration::new();
     let revoke = epoch.revocation();
-    caller.host = Box::new(Registry {
-        epoch,
-        base: caller.host,
-        on_source: RefCell::new(on_source),
-        foreign: None,
+    caller.host.map_inner(|base| {
+        Box::new(Registry {
+            epoch,
+            base,
+            on_source: RefCell::new(on_source),
+            foreign: None,
+        })
     });
     f.d.f.engine = NativeCoordination::provision(caller);
     (f, revoke)
@@ -390,6 +396,59 @@ fn unit() -> crate::coordination::native::EffectBudget {
         Arc::new(AtomicBool::new(false)),
     )
     .unwrap()
+}
+struct RetiringDomainClock {
+    owner:
+        RefCell<Option<crate::coordination::native::authority_domain::TrustedBootstrapSelection>>,
+    samples: Cell<usize>,
+}
+impl SemanticClock for RetiringDomainClock {
+    fn now_unix_ms(&self) -> crate::Result<u64> {
+        self.samples.set(self.samples.get() + 1);
+        // The enrolled clock retires before changing selected-owner lifetime.
+        drop(self.owner.borrow_mut().take());
+        Ok(10)
+    }
+}
+#[test]
+fn checked_semantic_enrolled_clock_retires_domain_before_final_sample_and_no_io_follows() {
+    let (mut f, _) = fixture(None);
+    let request = consume(&f, "a", "domain-clock-retirement", f.revision());
+    let (grant, _) = authority(&f, &request, 20);
+    let auth = SemanticAuthorization::Consume(&grant);
+    let clock = RetiringDomainClock {
+        owner: RefCell::new(None),
+        samples: Cell::new(0),
+    };
+    let budget = unit();
+    let context =
+        f.d.f
+            .engine
+            .controller_semantic_context(&request, auth, &clock, &budget)
+            .unwrap();
+    *clock.owner.borrow_mut() = Some(f.d.f.selected_domain);
+    assert_eq!(
+        context.check(&budget).unwrap_err().code(),
+        "scope_guard_retired"
+    );
+    let samples = clock.samples.get();
+    let io = crate::coordination::native::tests::controller_support::DomainCountIo(Cell::new(0));
+    assert_eq!(
+        f.d.f
+            .engine
+            .controller_service_current_with(&request, auth, &context, &budget, &io)
+            .unwrap_err()
+            .reason,
+        Reason::Unauthorized
+    );
+    assert_eq!(clock.samples.get(), samples);
+    assert_eq!(io.0.get(), 0);
+    assert_eq!(
+        auth.authorize(&request, f.d.f.engine.caller())
+            .unwrap_err()
+            .code(),
+        "scope_guard_retired"
+    );
 }
 struct SyncAction<'a, I> {
     inner: &'a I,
@@ -720,7 +779,9 @@ fn unsupported_checked_authority_is_default_deny_but_ordinary_service_stays_lega
     let (gb, _) = authority(&f, &b, 240010);
     let placeholder = NativeCoordination::provision(dummy_caller(&f.d));
     let mut caller = std::mem::replace(&mut f.d.f.engine, placeholder).into_caller();
-    caller.host = Box::new(LegacySelectionHost(caller.host));
+    caller
+        .host
+        .map_inner(|base| Box::new(LegacySelectionHost(base)));
     f.d.f.engine = NativeCoordination::provision(caller);
     let budget = unit();
     assert_eq!(
@@ -875,11 +936,13 @@ fn checked_semantic_foreign_selection_tuple_refuses_before_authority_callbacks_o
         }
         let placeholder = NativeCoordination::provision(dummy_caller(&f.d));
         let mut caller = std::mem::replace(&mut f.d.f.engine, placeholder).into_caller();
-        caller.host = Box::new(Registry {
-            epoch: ControllerSelectionGeneration::new(),
-            base: caller.host,
-            on_source: RefCell::new(None),
-            foreign: Some(foreign),
+        caller.host.map_inner(|base| {
+            Box::new(Registry {
+                epoch: ControllerSelectionGeneration::new(),
+                base,
+                on_source: RefCell::new(None),
+                foreign: Some(foreign),
+            })
         });
         f.d.f.engine = NativeCoordination::provision(caller);
         // Both retained approval and current host return the SAME live foreign

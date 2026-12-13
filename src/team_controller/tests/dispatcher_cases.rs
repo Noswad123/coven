@@ -10,6 +10,48 @@ struct Metadata {
     linked_probe: Option<Rc<LinkedProbe>>,
     inventory: Rc<InventoryCustody>,
 }
+thread_local! {
+    static RESTORED_CALLERS: Cell<usize> = const { Cell::new(0) };
+    static RESTORE_HOST_CALLBACKS: Cell<usize> = const { Cell::new(0) };
+}
+struct RestoreObservedHost(Host);
+impl CoordinationHost for RestoreObservedHost {
+    fn controller_selection_snapshot(
+        &self,
+        b: crate::coordination::native::SelectionBinding<'_>,
+    ) -> crate::Result<crate::coordination::native::ControllerSelectionSnapshot> {
+        RESTORE_HOST_CALLBACKS.with(|n| n.set(n.get() + 1));
+        self.0.controller_selection_snapshot(b)
+    }
+    fn receipt_response_bound(
+        &self,
+        p: &NativeProfile,
+        r: &Value,
+    ) -> crate::Result<crate::coordination::native::trust::ReceiptResponseBound> {
+        RESTORE_HOST_CALLBACKS.with(|n| n.set(n.get() + 1));
+        self.0.receipt_response_bound(p, r)
+    }
+    fn settlement_read_authority(&self) -> crate::Result<Rc<Cell<bool>>> {
+        RESTORE_HOST_CALLBACKS.with(|n| n.set(n.get() + 1));
+        self.0.settlement_read_authority()
+    }
+    fn authorize_control(&self, r: &Request, c: &Control) -> crate::Result<()> {
+        RESTORE_HOST_CALLBACKS.with(|n| n.set(n.get() + 1));
+        self.0.authorize_control(r, c)
+    }
+    fn authorize_read(&self, a: &str) -> crate::Result<()> {
+        RESTORE_HOST_CALLBACKS.with(|n| n.set(n.get() + 1));
+        self.0.authorize_read(a)
+    }
+    fn profile(&self, r: &ExactRef) -> crate::Result<&NativeProfile> {
+        RESTORE_HOST_CALLBACKS.with(|n| n.set(n.get() + 1));
+        self.0.profile(r)
+    }
+    fn sources(&self, c: &Caller, r: u64, n: u64) -> crate::Result<SelectedSources<'_>> {
+        RESTORE_HOST_CALLBACKS.with(|count| count.set(count.get() + 1));
+        self.0.sources(c, r, n)
+    }
+}
 struct InventoryCustody {
     path: PathBuf,
     directory: RefCell<Option<tempfile::TempDir>>,
@@ -286,16 +328,17 @@ impl t::SettlementSource for Metadata {
         let budget = ArtifactBudget::provision_inventory(guard, read_counts(&evidence["budget"]))?;
         let caller = TrustedCoordinationCaller::provision(
             guard,
+            self.original.selected_domain.fork()?,
             "authority".into(),
             serde_json::from_value(catalog["workspace"].clone())?,
             selected_batches(&catalog),
-            Box::new(Host {
+            Box::new(RestoreObservedHost(Host {
                 profiles: vec![],
                 sources: vec![],
                 authorized: Rc::new(Cell::new(true)),
                 twin: None,
                 choice: Rc::new(ProfileChoice::default()),
-            }),
+            })),
             match &self.linked_probe {
                 Some(probe) => Box::new(ArmLinkedInventory {
                     base: self.disk.clone(),
@@ -305,13 +348,134 @@ impl t::SettlementSource for Metadata {
             },
             budget,
         )?;
+        RESTORED_CALLERS.with(|n| n.set(n.get() + 1));
         unit.check()?;
         Ok(NativeCoordination::provision(caller))
     }
 }
+
+#[test]
+fn matrix_actual_settlement_source_restore_full_claim_positive_then_domain_retirement_denies() {
+    let mut fixture = Flow::from_durable(DurableFixture::from_fixture(
+        Fixture::with_selected_domain(None, true),
+        false,
+        None,
+    ));
+    fixture.prior_verifier_no_execution();
+    let root = fixture.d.f.dir.path().to_owned();
+    write_owned(
+        &root.join("normal-builds.json"),
+        &json!({"a":rf("djinn"),"b":rf("djinn"),"c":rf("djinn"),"d":rf("djinn")}),
+    );
+    write_owned(
+        &root.join("normal-operator.json"),
+        &json!({"commands":[],"fault":0}),
+    );
+    approvals::Record::enroll(&root, &fixture.d.disk.catalog().unwrap()).unwrap();
+    let (original, issuer) = Selected::restore_deferred(
+        &root,
+        fixture.d.f.selected_domain.member().unwrap(),
+        None,
+        true,
+    )
+    .unwrap();
+    let history = store::load(fixture.d.f.engine.caller()).unwrap();
+    let slot = history
+        .state
+        .slots
+        .values()
+        .find(|slot| slot.declaration.caller.attempt_id == "d-0")
+        .unwrap();
+    assert!(slot.proven_no_execution());
+    assert_eq!(slot.effects.len(), 1);
+    let effect = &slot.effects[0];
+    let callers = [slot.declaration.caller.clone()];
+    let claims = [crate::coordination::native::SettlementClaim {
+        caller: callers[0].clone(),
+        operation: effect.operation,
+        assignment_revision: effect.assignment_revision,
+        key: effect.request_ref.id.clone(),
+        digest: effect.request_sha256.clone(),
+        prepared: history.entries["prepare-prior-d"]
+            .stage
+            .receipt
+            .as_ref()
+            .unwrap()
+            .record_ref
+            .clone()
+            .unwrap(),
+        receipt: Some(
+            serde_json::from_value(
+                crate::coordination::wire::receipt_ref(&slot.facts.receipts[0]).unwrap(),
+            )
+            .unwrap(),
+        ),
+    }];
+    let inventory = tempfile::tempdir().unwrap();
+    let metadata = Metadata {
+        _fixture: None,
+        original,
+        _issuer_engine: issuer,
+        disk: fixture.d.disk.clone(),
+        closed: Rc::new(Cell::new(false)),
+        linked_probe: None,
+        inventory: Rc::new(InventoryCustody {
+            path: inventory.path().to_owned(),
+            directory: RefCell::new(Some(inventory)),
+        }),
+    };
+    let unit = t::ControlUnit::metadata().unwrap();
+    let guard = unit.guard(&root).unwrap();
+    RESTORED_CALLERS.with(|n| n.set(0));
+    RESTORE_HOST_CALLBACKS.with(|n| n.set(0));
+    // Invoke the ACTUAL trait implementation, not a parallel constructor helper.
+    let restored = t::SettlementSource::restore(&metadata, &guard, &unit).unwrap();
+    assert_eq!(RESTORED_CALLERS.with(Cell::get), 1);
+    let budget = EffectBudget::new(unit.deadline(), unit.stop().flag()).unwrap();
+    let proof = restored
+        .closed_scope_settlement(&callers, &claims, &guard, &budget)
+        .unwrap();
+    restored
+        .validate_closed_scope_settlement(&proof, &guard, &budget)
+        .unwrap();
+    assert!(RESTORE_HOST_CALLBACKS.with(Cell::get) > 0);
+    proof.check_domain().unwrap();
+    unit.check().unwrap();
+    fixture.d.f.selected_domain.select_intent().unwrap();
+    RESTORED_CALLERS.with(|n| n.set(0));
+    RESTORE_HOST_CALLBACKS.with(|n| n.set(0));
+    let before = snapshot(&root);
+    let usage = fixture.d.f.budget.inventory(&guard).unwrap();
+    assert_eq!(
+        t::SettlementSource::restore(&metadata, &guard, &unit)
+            .err()
+            .unwrap()
+            .code(),
+        "scope_guard_retired"
+    );
+    assert_eq!(
+        proof.check_domain().unwrap_err().code(),
+        "scope_guard_retired"
+    );
+    assert_eq!(
+        restored
+            .validate_closed_scope_settlement(&proof, &guard, &budget)
+            .unwrap_err()
+            .reason,
+        Reason::Unauthorized
+    );
+    unit.check().unwrap();
+    assert_eq!(RESTORED_CALLERS.with(Cell::get), 0);
+    assert_eq!(RESTORE_HOST_CALLBACKS.with(Cell::get), 0);
+    assert_eq!(fixture.d.f.budget.inventory(&guard).unwrap(), usage);
+    assert_eq!(snapshot(&root), before);
+}
 /// Assertion data only: no execution selection, profiles, consent, approvals,
 /// native evidence import/invocation, resource token or settlement proof.
-fn inspect_native_history(root: &Path) -> crate::Result<store::History> {
+fn inspect_native_history(
+    root: &Path,
+    domain: &crate::coordination::native::authority_domain::DomainCapability,
+) -> crate::Result<store::History> {
     let unit = t::ControlUnit::metadata()?;
     let guard = unit.guard(root)?;
     let capture =
@@ -328,6 +492,7 @@ fn inspect_native_history(root: &Path) -> crate::Result<store::History> {
         .to_owned();
     let caller = TrustedCoordinationCaller::provision(
         &guard,
+        domain.fork()?,
         authority.clone(),
         workspace,
         selected_batches(&catalog),
@@ -368,7 +533,8 @@ fn dispatcher_readonly_history_observer_uses_current_catalog_pins_and_rejects_ba
     // WRITER setup uses the ordinary trusted profile/source selection. The
     // observer below remains a separate empty-profile/source READ-ONLY caller.
     // No Run, Owner, reservation, admission or native invocation is performed.
-    let (mut writer, mut engine) = Selected::restore(&root, None).unwrap();
+    let (mut writer, mut engine) =
+        Selected::restore(&root, fixture.d.f.selected_domain.member().unwrap(), None).unwrap();
     let pin = selected_batches(&fixture.d.disk.catalog().unwrap())[0].pins[0].clone();
     assert_eq!(writer.batch.pins[0].profile_ref, pin.profile_ref);
     assert!(engine.caller().host.profile(&pin.profile_ref).is_ok());
@@ -427,7 +593,7 @@ fn dispatcher_readonly_history_observer_uses_current_catalog_pins_and_rejects_ba
     assert_eq!(declared.receipt.outcome, Outcome::Recorded);
     assert_eq!(declared.durability, Durability::Committed);
     declare_unit.check().unwrap();
-    let history = inspect_native_history(&root).unwrap();
+    let history = inspect_native_history(&root, &fixture.d.f.engine.caller().domain).unwrap();
     assert_eq!(history.frames, 4);
     assert_eq!(
         history
@@ -451,7 +617,7 @@ fn dispatcher_readonly_history_observer_uses_current_catalog_pins_and_rejects_ba
     bad["budget"]["retained"] = json!(0);
     fixture.d.disk.save(&bad);
     assert!(
-        inspect_native_history(&root).is_err(),
+        inspect_native_history(&root, &fixture.d.f.engine.caller().domain).is_err(),
         "bad current accounting cannot fall back to retained caller state"
     );
     drop(engine);
@@ -474,7 +640,8 @@ fn dispatcher_readonly_history_observer_keeps_valid_unsettled_history_as_data() 
         )
         .unwrap();
     assert_eq!(result.durability, Durability::DurabilityUncertain);
-    let history = inspect_native_history(fixture.f.dir.path()).unwrap();
+    let history =
+        inspect_native_history(fixture.f.dir.path(), &fixture.f.engine.caller().domain).unwrap();
     assert_eq!(history.frames, 1);
     assert_eq!(history.pending.as_deref(), Some("inspection-pending"));
     assert!(!history.entries["inspection-pending"].confirmed);
@@ -502,12 +669,16 @@ impl t::SettlementSource for WithheldMetadata {
         self.base.restore(guard, unit)
     }
 }
-fn import_new_qualified_terminal_observation(root: &Path) {
+fn import_new_qualified_terminal_observation(
+    root: &Path,
+    domain: &crate::coordination::native::authority_domain::DomainCapability,
+) {
     let unit = t::ControlUnit::metadata().unwrap();
     let budget = EffectBudget::new(unit.deadline(), unit.stop().flag()).unwrap();
     // Read-only restore: no execution install, semantic grants, consent refresh
     // or invocation permits. Only physically available original receipt bindings.
-    let (selected, engine) = Selected::restore(root, Some(&budget)).unwrap();
+    let (selected, engine) =
+        Selected::restore(root, domain.fork().unwrap(), Some(&budget)).unwrap();
     let mut caller = engine.into_caller();
     let history = store::load(&caller).unwrap();
     let slot = history.state.slot(&who("a")).unwrap();
@@ -541,10 +712,9 @@ fn import_new_qualified_terminal_observation(root: &Path) {
         ))
         .ok()
         .unwrap();
-    caller.host = Box::new(ReadHost {
-        base: caller.host,
-        reads,
-    });
+    caller
+        .host
+        .map_inner(|base| Box::new(ReadHost { base, reads }));
     let mut engine = NativeCoordination::provision(caller);
     let header = ImportHeader {
         contract: CONTRACT.into(),
@@ -636,13 +806,15 @@ fn prepared_selected(
         cap,
         true,
         linked.as_ref(),
+        fixture.d.f.selected_domain.member().unwrap(),
     )
     .unwrap();
     let unit = t::ControlUnit::metadata().unwrap();
     let capture =
         crate::read_fs::observed::Capture::begin(unit.deadline(), unit.stop().flag()).unwrap();
     t::OriginalQueuedEnrollment::observe_original_inputs(&root, &inventory.path, &unit).unwrap();
-    let (mut original, issuer_engine) = Selected::restore(&root, None).unwrap();
+    let (mut original, issuer_engine) =
+        Selected::restore(&root, fixture.d.f.selected_domain.member().unwrap(), None).unwrap();
     let consumed = capture.finish().unwrap();
     let enrollment = t::OriginalQueuedEnrollment::controlled_capture(
         &selection,
@@ -728,14 +900,22 @@ fn reselect(fixture: &ScopedFixture) -> t::PreparedTeam {
         .engine
         .enroll_journal_directory(&budget)
         .unwrap();
-    let selection =
-        t::prepare_dispatcher_selection(root, &fixture.inventory.path, plan, cap, false).unwrap();
+    let selection = t::prepare_dispatcher_selection(
+        root,
+        &fixture.inventory.path,
+        plan,
+        cap,
+        false,
+        fixture.d.f.selected_domain.member().unwrap(),
+    )
+    .unwrap();
     let unit = t::ControlUnit::metadata().unwrap();
     let capture =
         crate::read_fs::observed::Capture::begin(unit.deadline(), unit.stop().flag()).unwrap();
     t::OriginalQueuedEnrollment::observe_original_inputs(root, &fixture.inventory.path, &unit)
         .unwrap();
-    let (mut original, issuer_engine) = Selected::restore(root, None).unwrap();
+    let (mut original, issuer_engine) =
+        Selected::restore(root, fixture.d.f.selected_domain.member().unwrap(), None).unwrap();
     let consumed = capture.finish().unwrap();
     let enrollment = t::OriginalQueuedEnrollment::controlled_capture(
         &selection,
@@ -821,8 +1001,14 @@ fn dispatcher_inventory_layout_is_private_external_owned_and_stable_on_reselect(
         .enroll_journal_directory(&budget)
         .unwrap();
     fs::rename(inventory.join("catalog"), inventory.join("saved-catalog")).unwrap();
-    let missing =
-        t::prepare_dispatcher_selection(&root, &inventory, team.selection.plan.clone(), cap, false);
+    let missing = t::prepare_dispatcher_selection(
+        &root,
+        &inventory,
+        team.selection.plan.clone(),
+        cap,
+        false,
+        fixture.d.f.selected_domain.member().unwrap(),
+    );
     assert!(
         missing.is_err(),
         "create=false cannot discover or initialize a missing inventory catalog"
@@ -959,7 +1145,9 @@ fn queued_linked_case(fault: LinkedFault) {
     // Compare EVERY historical T native claim to EVERY actual K preparation,
     // including the rejected P0 verifier and the P1 replacement, not just latest
     // roles. These data assertions do not create any settlement authority.
-    let native = inspect_native_history(&root).unwrap();
+    let native =
+        inspect_native_history(&root, &fixture.as_ref().unwrap().d.f.engine.caller().domain)
+            .unwrap();
     assert_eq!(native.state.slots.len(), 5);
     let selected_callers = approved
         .plans
@@ -1174,7 +1362,11 @@ fn queued_linked_case(fault: LinkedFault) {
             }
             // Fresh qualified K replay/accounting, not an assertion that the
             // fault injector merely intended to leave K alone.
-            let after = inspect_native_history(&root).unwrap();
+            let after = inspect_native_history(
+                &root,
+                &fixture.as_ref().unwrap().d.f.engine.caller().domain,
+            )
+            .unwrap();
             assert_eq!(after.tip, native.tip);
             assert_eq!(after.frames, native.frames);
             assert_eq!(after.bytes, native.bytes);
@@ -1191,7 +1383,11 @@ fn queued_linked_case(fault: LinkedFault) {
             json!({"tip":after.tip,"frames":after.frames,"bytes":after.bytes,"time":after.time,"pending":after.pending,"original_stage_bytes_equal":true,"entries":after.entries.iter().map(|(key, entry)| json!({"key":key,"revision":entry.stage.revision,"stage_ref":entry.stage_ref,"confirmed":entry.confirmed,"stage_sha256":crate::native_delivery::raw_sha256(&entry.stage_bytes)})).collect::<Vec<_>>()})
         } else {
             assert!(
-                inspect_native_history(&root).is_err(),
+                inspect_native_history(
+                    &root,
+                    &fixture.as_ref().unwrap().d.f.engine.caller().domain
+                )
+                .is_err(),
                 "corrupt K has no qualified after-tip"
             );
             Value::Null
@@ -1399,9 +1595,13 @@ fn dispatcher_same_owner_unknown_settles_after_new_qualified_terminal_import_wit
         })
     };
     let before = counts();
-    let tip = inspect_native_history(&root).unwrap().tip;
-    import_new_qualified_terminal_observation(&root);
-    assert_ne!(inspect_native_history(&root).unwrap().tip, tip);
+    let selected_domain = &fixture.as_ref().unwrap().d.f.engine.caller().domain;
+    let tip = inspect_native_history(&root, selected_domain).unwrap().tip;
+    import_new_qualified_terminal_observation(&root, selected_domain);
+    assert_ne!(
+        inspect_native_history(&root, selected_domain).unwrap().tip,
+        tip
+    );
     assert_eq!(counts(), before);
     assert_eq!(dispatcher.occupied(), 1);
     available.set(true);
@@ -1758,7 +1958,9 @@ fn dispatcher_active_cancel_is_deny_only_and_native_unknown_keeps_occupancy() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(1));
     }
-    let history = inspect_native_history(&root).unwrap();
+    let history =
+        inspect_native_history(&root, &fixture.as_ref().unwrap().d.f.engine.caller().domain)
+            .unwrap();
     let slot = history.state.slot(&who("a")).unwrap();
     assert!(slot.facts.admission.is_some());
     assert_eq!(slot.facts.observation.as_ref().unwrap()["state"], "running");
@@ -1873,7 +2075,9 @@ fn dispatcher_owner_loss_after_actual_native_running_keeps_two_fences_and_discar
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(1));
     }
-    let history = inspect_native_history(&root).unwrap();
+    let history =
+        inspect_native_history(&root, &fixture.as_ref().unwrap().d.f.engine.caller().domain)
+            .unwrap();
     let slot = history.state.slot(&who("a")).unwrap();
     assert!(slot.facts.admission.is_some());
     assert_eq!(slot.facts.observation.as_ref().unwrap()["state"], "running");
@@ -2186,7 +2390,9 @@ fn dispatcher_actual_native_running_crashes_fill_two_fences_and_never_start_thir
             .join("dispatcher-native-running-imported")
             .exists()
     );
-    let history = inspect_native_history(&root).unwrap();
+    let history =
+        inspect_native_history(&root, &fixture.as_ref().unwrap().d.f.engine.caller().domain)
+            .unwrap();
     let slot = history.state.slot(&who("a")).unwrap();
     assert!(slot.facts.admission.is_some());
     assert_eq!(slot.facts.observation.as_ref().unwrap()["state"], "running");
@@ -2194,7 +2400,11 @@ fn dispatcher_actual_native_running_crashes_fill_two_fences_and_never_start_thir
     assert!(!dispatcher.controlled_closed_custody(0));
     assert!(dispatcher.try_settle(0).is_err());
     assert_eq!(dispatcher.occupied(), 2);
-    let history = inspect_native_history(&second_root).unwrap();
+    let history = inspect_native_history(
+        &second_root,
+        &second_fixture.as_ref().unwrap().d.f.engine.caller().domain,
+    )
+    .unwrap();
     let slot = history.state.slot(&who("a")).unwrap();
     assert!(slot.facts.admission.is_some());
     assert_eq!(slot.facts.observation.as_ref().unwrap()["state"], "running");

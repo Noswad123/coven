@@ -1,6 +1,10 @@
 //! Bounded native coordination metadata, never an execution permit.
 //! Provisioning is intentionally restricted to trusted in-crate host wiring.
 #![allow(dead_code)]
+mod authority_callbacks;
+pub(crate) mod authority_domain;
+#[cfg(all(test, unix))]
+pub(crate) mod bootstrap_transport;
 mod controller;
 #[cfg(unix)]
 mod directory;
@@ -13,6 +17,10 @@ pub(crate) use directory::controlled_directory_fds;
 #[cfg(all(test, unix))]
 pub(crate) use directory::controlled_directory_profile;
 mod imports;
+#[cfg(all(test, target_os = "linux"))]
+mod positive_inventory;
+#[cfg(all(test, target_os = "linux"))]
+mod positive_publisher;
 mod projection;
 mod reducer;
 mod responses;

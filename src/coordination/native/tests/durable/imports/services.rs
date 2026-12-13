@@ -421,25 +421,27 @@ impl Flow {
         let clock = Rc::new(Cell::new(10));
         let advance = Rc::new(Cell::new(None));
         let revoke = Rc::new(Cell::new(false));
-        caller.host = Box::new(ControllerHost {
-            epoch: crate::coordination::native::ControllerSelectionGeneration::new(),
-            base: caller.host,
-            consent: ControllerConsent {
-                request,
-                identity: crate::coordination::native::ConsentIdentity::controlled(),
-                generation: crate::coordination::native::ConsentGeneration::controlled(),
-                expires,
-            },
-            clock: clock.clone(),
-            advance: advance.clone(),
-            revoke: revoke.clone(),
-            switch,
-            use_b: Cell::new(false),
-            source_b: selected(
-                self.d.f.dir.path(),
-                "a",
-                &read_owned(&self.d.f.dir.path().join("flow-plans.json")).unwrap()["a"],
-            ),
+        caller.host.map_inner(|base| {
+            Box::new(ControllerHost {
+                epoch: crate::coordination::native::ControllerSelectionGeneration::new(),
+                base,
+                consent: ControllerConsent {
+                    request,
+                    identity: crate::coordination::native::ConsentIdentity::controlled(),
+                    generation: crate::coordination::native::ConsentGeneration::controlled(),
+                    expires,
+                },
+                clock: clock.clone(),
+                advance: advance.clone(),
+                revoke: revoke.clone(),
+                switch,
+                use_b: Cell::new(false),
+                source_b: selected(
+                    self.d.f.dir.path(),
+                    "a",
+                    &read_owned(&self.d.f.dir.path().join("flow-plans.json")).unwrap()["a"],
+                ),
+            })
         });
         self.d.f.engine = NativeCoordination::provision(caller);
         (clock, advance, revoke)
@@ -1062,9 +1064,13 @@ struct Grants {
     human: TrustedHumanDecision,
     owner: TrustedRunOwner,
 }
-struct FlowOwnership(DiskInventory);
+struct FlowOwnership(DiskInventory, crate::scope_guard::ScopePin);
 impl RawInventoryHost for FlowOwnership {
-    fn validate_owned(&self, r: &RawOwnershipRequirement<'_>) -> crate::Result<()> {
+    fn validate_owned(
+        &self,
+        r: &RawOwnershipRequirement<'_>,
+    ) -> crate::Result<native_sources::artifacts::OwnedArtifactStore> {
+        self.1.check()?;
         let catalog = self.0.catalog()?;
         let evidence = self.0.evidence()?;
         verify_raw(&self.0, &catalog, &evidence)?;
@@ -1094,7 +1100,8 @@ impl RawInventoryHost for FlowOwnership {
                 && r.leaves[0].committed
                 && published["durable"] == true,
             "owner_raw_restoration",
-        )
+        )?;
+        native_sources::artifacts::OwnedArtifactStore::trusted_approve(r, &self.1)
     }
 }
 fn policy(roots: Vec<String>) -> Value {
@@ -1133,6 +1140,15 @@ fn try_selected_for(
     name: &str,
     plan: &Value,
     caller: &Caller,
+) -> crate::Result<Sources> {
+    selected_with_host(root, name, plan, caller, |host| host)
+}
+fn selected_with_host(
+    root: &Path,
+    name: &str,
+    plan: &Value,
+    caller: &Caller,
+    wrap: impl FnOnce(Box<dyn SourceHost>) -> Box<dyn SourceHost>,
 ) -> crate::Result<Sources> {
     let roots = roots(root, name);
     let purpose = match name {
@@ -1277,7 +1293,7 @@ fn try_selected_for(
             vec![]
         },
     };
-    let resolver = SourceResolver::provision(Box::new(SourcesHost(host)), 240000)?;
+    let resolver = SourceResolver::provision(wrap(Box::new(SourcesHost(host))), 240000)?;
     let revision = plan["revision"].as_u64().unwrap();
     let (resolved, check) = resolver.resolve(
         caller,
@@ -1300,6 +1316,23 @@ impl Flow {
     fn linked_verifier_no_execution(
         &mut self,
         after_producers: bool,
+        before_bind: impl FnMut(&mut Self, &SelectedBatchAuthority, &Value),
+    ) {
+        self.linked_verifier_phase(after_producers, false, before_bind);
+    }
+    /// Metadata-only fixture pause with the genuine rejected-reservation proof
+    /// published, before the later bind/registry replacement can invalidate it.
+    fn linked_verifier_before_bind(
+        &mut self,
+        after_producers: bool,
+        before_bind: impl FnMut(&mut Self, &SelectedBatchAuthority, &Value),
+    ) {
+        self.linked_verifier_phase(after_producers, true, before_bind);
+    }
+    fn linked_verifier_phase(
+        &mut self,
+        after_producers: bool,
+        stop_before_bind: bool,
         mut before_bind: impl FnMut(&mut Self, &SelectedBatchAuthority, &Value),
     ) {
         self.d
@@ -1446,6 +1479,9 @@ impl Flow {
         );
         drop(proof);
         before_bind(self, &final_batch, &original);
+        if stop_before_bind {
+            return;
+        }
         self.d
             .f
             .engine
@@ -1679,7 +1715,8 @@ impl Flow {
                 }],
                 h.tip.as_ref().unwrap(),
                 f.d.f.budget.clone(),
-                &FlowOwnership(f.d.disk.clone()),
+                &f.d.f.selected_domain.pin().unwrap(),
+                &FlowOwnership(f.d.disk.clone(), f.d.f.selected_domain.pin().unwrap()),
             )
             .unwrap();
             f.stores.insert(name.into(), Rc::new(RefCell::new(store)));
@@ -1689,7 +1726,9 @@ impl Flow {
         f
     }
     fn new() -> Self {
-        let mut d = DurableFixture::new(false);
+        Self::from_durable(DurableFixture::new(false))
+    }
+    fn from_durable(mut d: DurableFixture) -> Self {
         install(&mut d, true);
         for name in ["c", "d"] {
             fs::create_dir(d.f.dir.path().join(name)).unwrap();
@@ -1822,14 +1861,14 @@ impl Flow {
             .collect();
         let replacement = NativeCoordination::provision(dummy_caller(&self.d));
         let mut caller = std::mem::replace(&mut self.d.f.engine, replacement).into_caller();
-        caller.host = Box::new(FlowHost {
+        caller.host.replace_inner(Box::new(FlowHost {
             epoch: crate::coordination::native::ControllerSelectionGeneration::new(),
             profiles,
             sources,
             stores: self.stores.clone(),
             consent: EffectConsent(requests),
             authorized: self.d.f.authorized.clone(),
-        });
+        }));
         self.d.f.engine = NativeCoordination::provision(caller);
     }
     fn revision(&self) -> u64 {
@@ -2044,7 +2083,7 @@ impl Flow {
             json!({"id":seal["result"]["id"],"sha256":seal["result"]["sha256"]}),
         )
         .unwrap();
-        let store = ArtifactStore::provision(
+        let store = ArtifactStore::provision_guarded(
             &guard,
             self.d.f.engine.caller().workspace.clone(),
             &format!("flow-{name}"),
@@ -2053,6 +2092,7 @@ impl Flow {
                 bytes: body.len(),
             }],
             self.d.f.budget.clone(),
+            self.d.f.selected_domain.pin().unwrap(),
         )
         .unwrap();
         self.stores
@@ -3273,10 +3313,12 @@ fn source_capability_identity_is_rechecked_after_the_last_authorization_callback
     let chosen = Rc::new(Cell::new(false));
     let replacement = NativeCoordination::provision(dummy_caller(&f.d));
     let mut caller = std::mem::replace(&mut f.d.f.engine, replacement).into_caller();
-    caller.host = Box::new(SourceSwapHost {
-        base: caller.host,
-        twins,
-        selected: chosen.clone(),
+    caller.host.map_inner(|base| {
+        Box::new(SourceSwapHost {
+            base,
+            twins,
+            selected: chosen.clone(),
+        })
     });
     f.d.f.engine = NativeCoordination::provision(caller);
     let guard = WorkspaceGuard::existing(f.d.f.dir.path(), Duration::ZERO).unwrap();

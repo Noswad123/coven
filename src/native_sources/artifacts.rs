@@ -2,10 +2,12 @@ use super::*;
 use crate::{
     context_packets, ledger,
     native_delivery::wire::Workspace,
-    storage::{self, Delivery, EvidenceIo, WorkspaceGuard},
+    scope_guard::{ScopeEntryLease, ScopePin},
+    storage::{self, Delivery, EvidenceIo, TemporaryOutcome, WorkspaceGuard},
 };
 use std::{
     cell::{Cell, RefCell},
+    fs::File,
     path::{Path, PathBuf},
     rc::Rc,
 };
@@ -16,6 +18,8 @@ use std::{
 /// Once a temp exists, a failed/uncertain write retains its final reservation.
 /// Temp space is released only after positive cleanup. Definite pre-creation
 /// failures restore their charge. No filesystem discovery or orphan adoption.
+/// Plain creation errors are UNKNOWN, not proof of absence: retain their temp
+/// and final holds and deny retry. Only explicit no-creation outcomes refund.
 #[derive(Clone)]
 pub(crate) struct ArtifactBudget(Rc<RefCell<BudgetState>>);
 /// Immutable accounting DATA, never a restart ownership attestation.
@@ -23,6 +27,8 @@ pub(crate) struct ArtifactBudget(Rc<RefCell<BudgetState>>);
 pub(crate) struct BudgetInventory {
     pub retained: usize,
     pub reserved: usize,
+    /// Actual temps plus conservative, non-recyclable pool slot promises.
+    /// Without a pool this retains its original actual/uncertain-temp meaning.
     pub temps: usize,
     /// Actual plus reserved final frame entries.
     pub frames: usize,
@@ -54,6 +60,41 @@ struct BudgetState {
     selected: (usize, usize),
 }
 impl ArtifactBudget {
+    /// Charge the WHOLE finite pool exactly once before enrollment/transaction
+    /// creation. Includes selector, namespace and bounded host-ledger overhead.
+    /// Claims exclude these bytes/frames from ordinary metadata leases. Drop
+    /// never refunds or exposes them to another live claimant.
+    pub(crate) fn reserve_pool(
+        &self,
+        guard: &WorkspaceGuard,
+        spec: PoolSpec,
+    ) -> Result<ArtifactPool> {
+        let mut b = self.0.borrow_mut();
+        guard.validate_for(&b.root)?;
+        require(
+            spec.bytes > 0
+                && b.retained
+                    .checked_add(b.reserved)
+                    .and_then(|n| n.checked_add(spec.bytes))
+                    .is_some_and(|n| n <= 64 * MIB)
+                && b.frames.checked_add(spec.frames).is_some_and(|n| n <= 256)
+                && b.temps
+                    .checked_add(spec.temp_slots)
+                    .is_some_and(|n| n <= 16),
+            "native_sources_storage_limit",
+        )?;
+        b.reserved += spec.bytes;
+        b.claimed_bytes += spec.bytes;
+        b.frames += spec.frames;
+        b.reserved_frames += spec.frames;
+        b.claimed_frames += spec.frames;
+        b.temps += spec.temp_slots;
+        Ok(ArtifactPool {
+            budget: self.clone(),
+            available: spec,
+            issued: false,
+        })
+    }
     pub(crate) fn inventory(&self, guard: &WorkspaceGuard) -> Result<BudgetInventory> {
         let b = self.0.borrow();
         guard.validate_for(&b.root)?;
@@ -242,6 +283,405 @@ impl ArtifactBudget {
         b.retained += bytes;
     }
 }
+/// Logical byte/frame/slot envelope, not filesystem block allocation. Temp slot
+/// promises remain charged after cleanup/spend; this fixed pool never recycles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PoolSpec {
+    pub bytes: usize,
+    pub frames: usize,
+    pub temp_slots: usize,
+}
+
+/// One live pool, not clonable or reconstructible from BudgetInventory DATA.
+pub(crate) struct ArtifactPool {
+    budget: ArtifactBudget,
+    available: PoolSpec,
+    issued: bool,
+}
+/// Bounded mutable/enrollment allocation. Retained is the conservative upper
+/// bound, NOT the observed physical length. Observation data never refunds it.
+pub(crate) struct PoolBound {
+    upper_bound: usize,
+    observed_len: Option<usize>,
+}
+impl PoolBound {
+    pub(crate) fn upper_bound(&self) -> usize {
+        self.upper_bound
+    }
+    pub(crate) fn observed_len(&self) -> Option<usize> {
+        self.observed_len
+    }
+    /// Trusted caller observation DATA, not an ACK or a durability capability.
+    pub(crate) fn record_observed_len(&mut self, len: usize) -> Result<()> {
+        require(len <= self.upper_bound, "native_sources_pool_bound")?;
+        self.observed_len = Some(len);
+        Ok(())
+    }
+}
+impl ArtifactPool {
+    pub(crate) fn require_budget(&self, budget: &ArtifactBudget) -> Result<()> {
+        require(
+            Rc::ptr_eq(&self.budget.0, &budget.0),
+            "native_sources_foreign_budget",
+        )
+    }
+    /// Permanently retain a worst-case directory/selector/control-ledger bound
+    /// BEFORE its first external effect. Core owns exact sizing and scope checks.
+    pub(crate) fn retain_bound(
+        &mut self,
+        guard: &WorkspaceGuard,
+        budget: &ArtifactBudget,
+        bytes: usize,
+    ) -> Result<PoolBound> {
+        self.require_budget(budget)?;
+        let mut b = self.budget.0.borrow_mut();
+        guard.validate_for(&b.root)?;
+        require(
+            bytes > 0 && bytes <= self.available.bytes,
+            "native_sources_pool_bound",
+        )?;
+        self.available.bytes -= bytes;
+        self.issued = true;
+        b.reserved -= bytes;
+        b.claimed_bytes -= bytes;
+        b.retained += bytes;
+        Ok(PoolBound {
+            upper_bound: bytes,
+            observed_len: None,
+        })
+    }
+    /// Select a single immutable publication. Both final and worst-case temp
+    /// bytes already belong to this pool. A token is never cloned/reconstituted.
+    pub(crate) fn publication(
+        &mut self,
+        guard: &WorkspaceGuard,
+        budget: &ArtifactBudget,
+        selected_scope: &ScopePin,
+        relative: &Path,
+        bytes: &[u8],
+        frame: bool,
+    ) -> Result<PoolPublication> {
+        let _entry = selected_scope.enter()?;
+        self.require_budget(budget)?;
+        guard.validate_for(&self.budget.0.borrow().root)?;
+        let total = bytes
+            .len()
+            .checked_mul(2)
+            .ok_or(crate::Error("native_sources_pool_bound"))?;
+        require(
+            bytes.len() <= 8 * MIB
+                && total <= self.available.bytes
+                && usize::from(frame) <= self.available.frames
+                && self.available.temp_slots > 0
+                && !relative.as_os_str().is_empty()
+                && relative
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_))),
+            "native_sources_pool_bound",
+        )?;
+        let root_identity = identity(guard.root())?;
+        let pin = selected_scope.fork()?;
+        self.available.bytes -= total;
+        self.available.frames -= usize::from(frame);
+        self.available.temp_slots -= 1;
+        self.issued = true;
+        Ok(PoolPublication {
+            budget: self.budget.clone(),
+            pin,
+            root_identity,
+            relative: relative.to_owned(),
+            bytes: bytes.to_vec(),
+            frame,
+            attempted: false,
+            temporary: false,
+            settled: false,
+            published: None,
+            custody: None,
+        })
+    }
+    /// The sole global refund: no allocation token/bound has ever been issued,
+    /// hence this API could not have started any filesystem effect.
+    pub(crate) fn rollback_uncreated(self, guard: &WorkspaceGuard) -> Result<()> {
+        let mut b = self.budget.0.borrow_mut();
+        guard.validate_for(&b.root)?;
+        require(!self.issued, "native_sources_pool_started")?;
+        b.reserved -= self.available.bytes;
+        b.claimed_bytes -= self.available.bytes;
+        b.frames -= self.available.frames;
+        b.reserved_frames -= self.available.frames;
+        b.claimed_frames -= self.available.frames;
+        b.temps -= self.available.temp_slots;
+        Ok(())
+    }
+}
+
+pub(crate) struct PoolPublication {
+    budget: ArtifactBudget,
+    pin: ScopePin,
+    root_identity: Value,
+    relative: PathBuf,
+    bytes: Vec<u8>,
+    frame: bool,
+    attempted: bool,
+    temporary: bool,
+    settled: bool,
+    published: Option<context_packets::SelectedFile>,
+    custody: Option<Rc<PublicationCustody>>,
+}
+struct PublicationCustody {
+    file: File,
+    source_live: Cell<bool>,
+    current: Cell<bool>,
+    file_ack: Cell<bool>,
+    directory_ack: Cell<bool>,
+    cleanup: CleanupDisposition,
+}
+/// Live proof from one actual publication token, never a reconstruction from
+/// its ledger DATA. Keeping this snapshot cannot keep its source token current.
+pub(crate) struct OwnedPoolPublicationSnapshot {
+    source: Rc<PublicationCustody>,
+    pin: ScopePin,
+    budget: ArtifactBudget,
+    data: Value,
+}
+impl OwnedPoolPublicationSnapshot {
+    pub(crate) fn data(&self) -> &Value {
+        &self.data
+    }
+    /// Pure final gate: no FS, callback, or clock after the core's final capture.
+    pub(crate) fn check(&self, expected: &ScopePin, budget: &ArtifactBudget) -> Result<()> {
+        expected.check()?;
+        self.pin.check()?;
+        require(
+            self.pin.matches(expected)
+                && Rc::ptr_eq(&self.budget.0, &budget.0)
+                && self.source.source_live.get()
+                && self.source.current.get()
+                && self.source.file_ack.get()
+                && self.source.directory_ack.get()
+                && self.source.cleanup == CleanupDisposition::Removed,
+            "native_sources_publication_snapshot",
+        )
+    }
+}
+impl Drop for PoolPublication {
+    fn drop(&mut self) {
+        if let Some(custody) = &self.custody {
+            custody.source_live.set(false);
+        }
+    }
+}
+impl PoolPublication {
+    pub(crate) fn owned_snapshot(
+        &self,
+        guard: &WorkspaceGuard,
+        budget: &ArtifactBudget,
+        selected_scope: &ScopePin,
+    ) -> Result<OwnedPoolPublicationSnapshot> {
+        let _entry = self.pin.enter()?;
+        let result = (|| {
+            self.require_scope(selected_scope)?;
+            self.validate(guard, budget)?;
+            let source = self
+                .custody
+                .as_ref()
+                .ok_or(crate::Error("native_sources_owned_descriptor"))?;
+            let original = self
+                .published
+                .as_ref()
+                .ok_or(crate::Error("native_sources_raw_not_owned"))?;
+            require(
+                self.settled && self.observe(guard)? == *original,
+                "native_sources_publication_snapshot",
+            )?;
+            let snapshot = OwnedPoolPublicationSnapshot {
+                source: source.clone(),
+                pin: selected_scope.fork()?,
+                budget: self.budget.clone(),
+                data: json!({
+                    "root":guard.root().to_str().ok_or(crate::Error("native_sources_storage_path"))?,
+                    "root_identity":self.root_identity,
+                    "relative":self.relative.to_str().ok_or(crate::Error("native_sources_storage_path"))?,
+                    "file_identity":inode_identity(&source.file)?,
+                    "bytes":self.bytes.len(),"sha256":codec::bytes_hash(&self.bytes),
+                    "payload_file_ack":source.file_ack.get(),"directory_ack":source.directory_ack.get(),
+                    "cleanup":"removed",
+                }),
+            };
+            snapshot.check(selected_scope, budget)?;
+            Ok(snapshot)
+        })();
+        if result.is_err() {
+            if let Some(source) = &self.custody {
+                source.current.set(false);
+            }
+        }
+        result
+    }
+    /// Pure association/currentness check for the owning core's final gate.
+    pub(crate) fn require_scope(&self, expected: &ScopePin) -> Result<()> {
+        expected.check()?;
+        self.pin.check()?;
+        require(
+            self.pin.matches(expected),
+            "native_sources_pool_scope_mismatch",
+        )
+    }
+    fn validate(&self, guard: &WorkspaceGuard, budget: &ArtifactBudget) -> Result<()> {
+        self.pin.admit()?;
+        require(
+            Rc::ptr_eq(&self.budget.0, &budget.0),
+            "native_sources_foreign_budget",
+        )?;
+        guard.validate_for(&self.budget.0.borrow().root)?;
+        require(
+            identity(guard.root())? == self.root_identity,
+            "native_sources_storage_identity",
+        )
+    }
+    fn observe(&self, guard: &WorkspaceGuard) -> Result<context_packets::SelectedFile> {
+        let source = self
+            .custody
+            .as_ref()
+            .ok_or(crate::Error("native_sources_owned_descriptor"))?;
+        let observed = observe_owned(
+            &source.file,
+            guard.root(),
+            &self.relative,
+            &self.bytes,
+            8 * MIB,
+        );
+        if observed.is_err() {
+            source.current.set(false);
+        }
+        observed
+    }
+    fn settle(&mut self) {
+        if !self.settled {
+            let mut b = self.budget.0.borrow_mut();
+            b.reserved -= self.bytes.len();
+            b.claimed_bytes -= self.bytes.len();
+            b.retained += self.bytes.len();
+            b.reserved_frames -= usize::from(self.frame);
+            b.claimed_frames -= usize::from(self.frame);
+            self.settled = true;
+        }
+    }
+    pub(crate) fn publish_new_with(
+        &mut self,
+        guard: &WorkspaceGuard,
+        budget: &ArtifactBudget,
+        io: &impl EvidenceIo,
+    ) -> Result<Delivery> {
+        let _entry = self.pin.enter()?;
+        self.validate(guard, budget)?;
+        require(!self.attempted, "native_sources_publication_unresolved")?;
+        let target = crate::read_fs::managed(guard.root(), &self.relative, false)?;
+        match std::fs::symlink_metadata(target) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(crate::Error("native_sources_foreign_leaf")),
+        }
+        self.pin.admit()?;
+        {
+            let mut b = self.budget.0.borrow_mut();
+            b.reserved -= self.bytes.len();
+            b.claimed_bytes -= self.bytes.len();
+            b.retained += self.bytes.len();
+        }
+        self.attempted = true;
+        self.temporary = true;
+        let tracked = TrackedIo::new(io, Some(&self.pin));
+        let result = storage::publish_new_with(guard, &self.relative, &self.bytes, &tracked);
+        if let Some(file) = tracked.created_file.borrow_mut().take() {
+            self.custody = Some(Rc::new(PublicationCustody {
+                file,
+                source_live: Cell::new(true),
+                current: Cell::new(false),
+                file_ack: Cell::new(tracked.file_ack.get()),
+                directory_ack: Cell::new(tracked.directory_ack.get()),
+                cleanup: tracked.cleanup.get(),
+            }));
+        }
+        let uncreated = result.is_err() && tracked.uncreated();
+        if uncreated || tracked.removed.get() {
+            // Positive cleanup returns bytes to the OWNED pool, never globally.
+            let mut b = self.budget.0.borrow_mut();
+            b.retained -= self.bytes.len();
+            b.reserved += self.bytes.len();
+            b.claimed_bytes += self.bytes.len();
+            self.temporary = false;
+        }
+        if uncreated {
+            self.attempted = false;
+        }
+        tracked.finish()?;
+        drop(tracked);
+        let delivery = result?;
+        self.validate(guard, budget)?;
+        let observed = self.observe(guard)?;
+        require(
+            observed.bytes == self.bytes && self.observe(guard)? == observed,
+            "native_sources_artifact_changed",
+        )?;
+        self.pin.check()?;
+        self.published = Some(observed);
+        if delivery == Delivery::Committed {
+            self.settle();
+            self.custody.as_ref().unwrap().current.set(true);
+        }
+        Ok(delivery)
+    }
+    /// Existing bytes must have been observed by THIS live publication token.
+    /// Filesystem discovery or a cold COMMIT cannot manufacture this capability.
+    pub(crate) fn confirm_existing_exact_bytes_with(
+        &mut self,
+        guard: &WorkspaceGuard,
+        budget: &ArtifactBudget,
+        io: &impl EvidenceIo,
+    ) -> Result<Delivery> {
+        let _entry = self.pin.enter()?;
+        if let Some(source) = &self.custody {
+            source.current.set(false);
+        }
+        self.validate(guard, budget)?;
+        let original = self
+            .published
+            .as_ref()
+            .ok_or(crate::Error("native_sources_raw_not_owned"))?;
+        require(
+            self.observe(guard)? == *original,
+            "native_sources_artifact_changed",
+        )?;
+        let source = self
+            .custody
+            .as_ref()
+            .ok_or(crate::Error("native_sources_owned_descriptor"))?;
+        let owned_path = guard.root().join(&self.relative);
+        let tracked =
+            TrackedIo::confirming(io, Some(&self.pin), &source.file, &owned_path, &self.bytes);
+        let result = storage::confirm_existing_with(guard, &self.relative, &self.bytes, &tracked);
+        tracked.finish()?;
+        if tracked.file_ack.get() {
+            source.file_ack.set(true);
+        }
+        if tracked.directory_ack.get() {
+            source.directory_ack.set(true);
+        }
+        drop(tracked);
+        let delivery = result?;
+        self.validate(guard, budget)?;
+        require(
+            self.observe(guard)? == *original,
+            "native_sources_artifact_changed",
+        )?;
+        self.pin.check()?;
+        if delivery == Delivery::Committed {
+            self.settle();
+            self.custody.as_ref().unwrap().current.set(true);
+        }
+        Ok(delivery)
+    }
+}
 impl BudgetReservation {
     /// The predecessor is now durable: even a definite pre-creation denial of
     /// its successor must preserve this already-retained completion reservation.
@@ -363,6 +803,7 @@ struct Leaf {
     published: Option<context_packets::SelectedFile>,
     attempted: bool,
     settled: bool,
+    owned: Option<File>,
 }
 /// An owned immutable leaf descriptor, NOT native evidence or result provenance.
 pub struct RawArtifact {
@@ -389,9 +830,32 @@ pub struct ArtifactStore {
     directory_identity: Value,
     leaves: Vec<Leaf>,
     budget: ArtifactBudget,
+    provenance: StoreProvenance,
+}
+enum StoreProvenance {
+    Unrelated,
+    Guarded(ScopePin),
+}
+impl StoreProvenance {
+    fn pin(&self) -> Option<&ScopePin> {
+        match self {
+            Self::Unrelated => None,
+            Self::Guarded(pin) => Some(pin),
+        }
+    }
+    fn check(&self) -> Result<()> {
+        self.pin().map_or(Ok(()), ScopePin::check)
+    }
+    fn admit(&self) -> Result<()> {
+        self.pin().map_or(Ok(()), ScopePin::admit)
+    }
+    fn enter(&self) -> Result<Option<ScopeEntryLease>> {
+        self.pin().map_or(Ok(None), ScopePin::enter)
+    }
 }
 /// Ownership DATA supplied to the independently selected durable owner host.
 /// Neither this value nor matching filesystem bytes can authorize restoration.
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct OwnedRawLeaf {
     pub reference: ExactRef,
     pub bytes: usize,
@@ -413,7 +877,63 @@ pub(crate) struct RawOwnershipRequirement<'a> {
 /// full frozen selection and exact causal tip. Catalogs, scans and names alone
 /// cannot establish prior ownership. Missing or unresolved ownership must fail.
 pub(crate) trait RawInventoryHost {
-    fn validate_owned(&self, required: &RawOwnershipRequirement<'_>) -> Result<()>;
+    fn validate_owned(&self, required: &RawOwnershipRequirement<'_>) -> Result<OwnedArtifactStore>;
+}
+
+#[derive(PartialEq, Eq)]
+struct OwnedRequest {
+    root: PathBuf,
+    workspace: Workspace,
+    authority: String,
+    root_identity: Value,
+    directory: PathBuf,
+    directory_identity: Value,
+    leaves: Vec<OwnedRawLeaf>,
+    history_tip: ExactRef,
+    inventory: BudgetInventory,
+}
+impl OwnedRequest {
+    fn capture(r: &RawOwnershipRequirement<'_>) -> Self {
+        Self {
+            root: r.root.to_owned(),
+            workspace: r.workspace.clone(),
+            authority: r.authority_id.to_owned(),
+            root_identity: r.root_identity.clone(),
+            directory: r.directory.to_owned(),
+            directory_identity: r.directory_identity.clone(),
+            leaves: r.leaves.to_vec(),
+            history_tip: r.history_tip.clone(),
+            inventory: r.inventory,
+        }
+    }
+}
+/// Sealed approval over one exact request and one live issuer. No DTO conversion,
+/// unguarded variant, Clone, or serde. Matching bytes alone never establish ownership.
+pub(crate) struct OwnedArtifactStore {
+    request: OwnedRequest,
+    pin: ScopePin,
+}
+impl OwnedArtifactStore {
+    /// Trusted host ONLY: independent complete durable ownership validation must
+    /// precede this call. This factory does not itself establish durable ownership.
+    pub(crate) fn trusted_approve(
+        required: &RawOwnershipRequirement<'_>,
+        selected_scope: &ScopePin,
+    ) -> Result<Self> {
+        selected_scope.admit()?;
+        Ok(Self {
+            request: OwnedRequest::capture(required),
+            pin: selected_scope.fork()?,
+        })
+    }
+    fn validate(&self, required: &RawOwnershipRequirement<'_>, selected: &ScopePin) -> Result<()> {
+        selected.check()?;
+        self.pin.check()?;
+        require(
+            self.pin.matches(selected) && self.request == OwnedRequest::capture(required),
+            "native_sources_owned_scope_mismatch",
+        )
+    }
 }
 fn identity(path: &Path) -> Result<Value> {
     #[cfg(unix)]
@@ -454,8 +974,10 @@ impl ArtifactStore {
         leaves: Vec<OwnedRawLeaf>,
         history_tip: &ExactRef,
         budget: ArtifactBudget,
+        selected_scope: &ScopePin,
         host: &impl RawInventoryHost,
     ) -> Result<Self> {
+        let _entry = selected_scope.enter()?;
         guard.validate_for(guard.root())?;
         binding(guard.root(), &expected)?;
         require(
@@ -506,6 +1028,12 @@ impl ArtifactStore {
                     && codec::bytes_hash(&selected.bytes) == leaf.reference.sha256,
                 "native_sources_artifact_changed",
             )?;
+            let owned = crate::platform::open_readonly(&guard.root().join(&relative))?;
+            owned_bytes(&owned, &guard.root().join(&relative), &selected.bytes)?;
+            require(
+                inode_identity(&owned)? == leaf.file_identity,
+                "native_sources_owned_inode",
+            )?;
             restored.push(Leaf {
                 selected: SelectedRaw {
                     reference: leaf.reference.clone(),
@@ -514,9 +1042,10 @@ impl ArtifactStore {
                 published: Some(selected),
                 attempted: true,
                 settled: leaf.committed,
+                owned: Some(owned),
             });
         }
-        host.validate_owned(&RawOwnershipRequirement {
+        let required = RawOwnershipRequirement {
             root: guard.root(),
             workspace: &expected,
             authority_id: authority,
@@ -526,7 +1055,34 @@ impl ArtifactStore {
             leaves: &leaves,
             history_tip,
             inventory,
-        })?;
+        };
+        selected_scope.admit()?;
+        let approval = host.validate_owned(&required);
+        selected_scope.admit()?;
+        let approval = approval?;
+        approval.validate(&required, selected_scope)?;
+        require(
+            budget.inventory(guard)? == inventory,
+            "native_sources_inventory_changed",
+        )?;
+        for (index, leaf) in restored.iter().enumerate() {
+            selected_scope.admit()?;
+            let relative = directory.join(format!("{index}.raw"));
+            let current = observe_owned(
+                leaf.owned
+                    .as_ref()
+                    .ok_or(crate::Error("native_sources_owned_descriptor"))?,
+                guard.root(),
+                &relative,
+                &leaf.published.as_ref().unwrap().bytes,
+                MIB,
+            )?;
+            require(
+                leaf.published.as_ref() == Some(&current),
+                "native_sources_artifact_changed",
+            )?;
+        }
+        selected_scope.check()?;
         let store = Self {
             root: guard.root().to_owned(),
             binding: expected,
@@ -535,8 +1091,10 @@ impl ArtifactStore {
             directory_identity: frozen_directory,
             leaves: restored,
             budget,
+            provenance: StoreProvenance::Guarded(approval.pin),
         };
         store.validate(guard)?;
+        store.provenance.check()?;
         Ok(store)
     }
     /// Explicit mutation only. The parent K directory and workspace/epoch must
@@ -548,6 +1106,41 @@ impl ArtifactStore {
         selected: Vec<SelectedRaw>,
         budget: ArtifactBudget,
     ) -> Result<Self> {
+        Self::provision_inner(
+            guard,
+            expected,
+            name,
+            selected,
+            budget,
+            StoreProvenance::Unrelated,
+        )
+    }
+    pub(crate) fn provision_guarded(
+        guard: &WorkspaceGuard,
+        expected: Workspace,
+        name: &str,
+        selected: Vec<SelectedRaw>,
+        budget: ArtifactBudget,
+        pin: ScopePin,
+    ) -> Result<Self> {
+        Self::provision_inner(
+            guard,
+            expected,
+            name,
+            selected,
+            budget,
+            StoreProvenance::Guarded(pin),
+        )
+    }
+    fn provision_inner(
+        guard: &WorkspaceGuard,
+        expected: Workspace,
+        name: &str,
+        selected: Vec<SelectedRaw>,
+        budget: ArtifactBudget,
+        provenance: StoreProvenance,
+    ) -> Result<Self> {
+        let _entry = provenance.enter()?;
         guard.validate_for(guard.root())?;
         guard.validate_for(&budget.0.borrow().root)?;
         binding(guard.root(), &expected)?;
@@ -578,14 +1171,17 @@ impl ArtifactStore {
             )?;
         }
         // mkdir, not prepare_directory's existing-directory behavior: no adoption.
+        provenance.admit()?;
         crate::platform::mkdir_private(&target)?;
         {
             let mut b = budget.0.borrow_mut();
             b.selected.0 += selected.len();
             b.selected.1 += selected_bytes;
         }
-        storage::prepare_directory(guard, &directory)?;
-        Ok(Self {
+        provenance.admit()?;
+        let tracked = TrackedIo::new(&storage::SystemEvidenceIo, provenance.pin());
+        storage::prepare_directory_with(guard, &directory, &tracked)?;
+        let store = Self {
             root: guard.root().to_owned(),
             binding: expected,
             root_identity: identity(guard.root())?,
@@ -598,12 +1194,34 @@ impl ArtifactStore {
                     published: None,
                     attempted: false,
                     settled: false,
+                    owned: None,
                 })
                 .collect(),
             budget,
-        })
+            provenance,
+        };
+        store.provenance.check()?;
+        Ok(store)
+    }
+    /// Positive policy lookup only. Unrelated stores can never be retrofitted.
+    pub(crate) fn require_scope(&self, expected: &ScopePin) -> Result<()> {
+        expected.check()?;
+        self.provenance.check()?;
+        require(
+            self.provenance
+                .pin()
+                .is_some_and(|pin| pin.matches(expected)),
+            "native_sources_store_scope_mismatch",
+        )
+    }
+    pub(crate) fn require_budget(&self, budget: &ArtifactBudget) -> Result<()> {
+        require(
+            Rc::ptr_eq(&self.budget.0, &budget.0),
+            "native_sources_foreign_budget",
+        )
     }
     fn validate(&self, guard: &WorkspaceGuard) -> Result<()> {
+        self.provenance.admit()?;
         guard.validate_for(&self.root)?;
         binding(&self.root, &self.binding)?;
         let directory = crate::read_fs::managed(&self.root, &self.directory, true)?;
@@ -628,6 +1246,7 @@ impl ArtifactStore {
         bytes: &[u8],
         io: &impl EvidenceIo,
     ) -> Result<(RawArtifact, Delivery)> {
+        let _entry = self.provenance.enter()?;
         self.materialize_inner(guard, index, bytes, io, None)
     }
     /// Transfer this exact shared-budget admission hold into a selected generic
@@ -655,6 +1274,7 @@ impl ArtifactStore {
         reservation: &mut BudgetReservation,
         io: &impl EvidenceIo,
     ) -> Result<(RawArtifact, Delivery)> {
+        let _entry = self.provenance.enter()?;
         require(
             Rc::ptr_eq(&self.budget.0, &reservation.budget.0),
             "native_sources_foreign_budget",
@@ -686,13 +1306,16 @@ impl ArtifactStore {
         bytes: &[u8],
         io: &impl EvidenceIo,
     ) -> Result<(RawArtifact, Delivery)> {
+        let _entry = self.provenance.enter()?;
         let index = self
             .leaves
             .iter()
             .position(|l| &l.selected.reference == reference && l.published.is_some())
             .ok_or(crate::Error("native_sources_raw_not_owned"))?;
-        self.materialize_with(guard, index, bytes, io)
+        self.materialize_inner(guard, index, bytes, io, None)
     }
+    /// Exactly one outer wrapper holds entry through all I/O and cleanup.
+    /// Internal validation is continuation-only; never acquire entry here.
     fn materialize_inner(
         &mut self,
         guard: &WorkspaceGuard,
@@ -713,29 +1336,33 @@ impl ArtifactStore {
             "native_sources_raw_mismatch",
         )?;
         let relative = self.directory.join(format!("{index}.raw"));
-        let root = self
-            .root
-            .to_str()
-            .ok_or(crate::Error("native_sources_storage_path"))?;
-        let path = relative
-            .to_str()
-            .ok_or(crate::Error("native_sources_storage_path"))?;
         let artifact = RawArtifact {
             reference: leaf.selected.reference.clone(),
             relative: relative.clone(),
             bytes: bytes.len(),
         };
         if let Some(original) = &leaf.published {
+            let owned = leaf
+                .owned
+                .as_ref()
+                .ok_or(crate::Error("native_sources_owned_descriptor"))?;
             require(
-                context_packets::read_selected(root, path, MIB)? == *original,
+                observe_owned(owned, &self.root, &relative, bytes, MIB)? == *original,
                 "native_sources_artifact_changed",
             )?;
-            let delivery = storage::confirm_existing_with(guard, &relative, bytes, io)?;
+            let owned_path = self.root.join(&relative);
+            let tracked =
+                TrackedIo::confirming(io, self.provenance.pin(), owned, &owned_path, bytes);
+            let confirmation = storage::confirm_existing_with(guard, &relative, bytes, &tracked);
+            tracked.finish()?;
+            drop(tracked);
+            let delivery = confirmation?;
             self.validate(guard)?;
             require(
-                context_packets::read_selected(root, path, MIB)? == *original,
+                observe_owned(owned, &self.root, &relative, bytes, MIB)? == *original,
                 "native_sources_artifact_changed",
             )?;
+            self.provenance.check()?;
             if delivery == Delivery::Committed && !leaf.settled {
                 self.budget.committed(bytes.len());
                 self.leaves[index].settled = true;
@@ -748,6 +1375,7 @@ impl ArtifactStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             _ => return Err(crate::Error("native_sources_foreign_leaf")),
         }
+        self.provenance.admit()?;
         let mut transferred = if let Some(reservation) = reservation {
             Some(reservation.publication(guard, bytes.len(), false)?)
         } else {
@@ -757,13 +1385,10 @@ impl ArtifactStore {
         self.leaves[index].attempted = true;
         // Track cleanup even on failed publication. The shared primitive otherwise
         // deliberately ignores cleanup errors, so assuming release would undercount.
-        let tracked = TrackedIo {
-            inner: io,
-            created: Cell::new(false),
-            removed: Cell::new(false),
-        };
+        let tracked = TrackedIo::new(io, self.provenance.pin());
         let publication = storage::publish_new_with(guard, &relative, bytes, &tracked);
-        if publication.is_err() && !tracked.created.get() {
+        self.leaves[index].owned = tracked.created_file.borrow_mut().take();
+        if publication.is_err() && tracked.uncreated() {
             // No entry or write was possible; undo only this attempt's charges.
             if let Some(charge) = transferred.take() {
                 charge.rollback_uncreated(guard)?;
@@ -779,14 +1404,20 @@ impl ArtifactStore {
                 self.budget.temp_removed(bytes.len());
             }
         }
+        tracked.finish()?;
+        drop(tracked);
         let delivery = publication?;
         self.validate(guard)?;
-        let observed = context_packets::read_selected(root, path, MIB)?;
-        require(observed.bytes == bytes, "native_sources_artifact_changed")?;
+        let owned = self.leaves[index]
+            .owned
+            .as_ref()
+            .ok_or(crate::Error("native_sources_owned_descriptor"))?;
+        let observed = observe_owned(owned, &self.root, &relative, bytes, MIB)?;
         require(
-            context_packets::read_selected(root, path, MIB)? == observed,
+            observe_owned(owned, &self.root, &relative, bytes, MIB)? == observed,
             "native_sources_artifact_changed",
         )?;
+        self.provenance.check()?;
         self.leaves[index].published = Some(observed);
         if delivery == Delivery::Committed {
             if let Some(charge) = &mut transferred {
@@ -799,36 +1430,379 @@ impl ArtifactStore {
         Ok((artifact, delivery))
     }
 }
+fn inode_identity(file: &File) -> Result<Value> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata()?;
+        require(
+            m.is_file() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o7777 == 0o600,
+            "native_sources_owned_inode",
+        )?;
+        Ok(json!({"device":m.dev().to_string(),"inode":m.ino().to_string()}))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Err(crate::Error("native_sources_platform"))
+    }
+}
+fn same_inode(original: &File, actual: &File) -> Result<()> {
+    require(
+        inode_identity(original)? == inode_identity(actual)?,
+        "native_sources_owned_inode",
+    )
+}
+fn owned_path(file: &File, path: &Path, final_leaf: bool) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let id = inode_identity(file)?;
+        let m = std::fs::symlink_metadata(path)?;
+        let fd = file.metadata()?;
+        require(
+            m.is_file()
+                && !m.file_type().is_symlink()
+                && m.uid() == unsafe { libc::geteuid() }
+                && m.mode() & 0o7777 == 0o600
+                && json!({"device":m.dev().to_string(),"inode":m.ino().to_string()}) == id
+                && m.nlink() == fd.nlink()
+                && if final_leaf {
+                    m.nlink() == 1
+                } else {
+                    (1..=2).contains(&m.nlink())
+                },
+            "native_sources_owned_inode",
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, path, final_leaf);
+        Err(crate::Error("native_sources_platform"))
+    }
+}
+fn owned_bytes(file: &File, path: &Path, expected: &[u8]) -> Result<()> {
+    owned_path(file, path, true)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileExt, MetadataExt};
+        let before = file.metadata()?;
+        require(
+            before.len() == expected.len() as u64,
+            "native_sources_artifact_changed",
+        )?;
+        let mut actual = vec![0; expected.len()];
+        file.read_exact_at(&mut actual, 0)?;
+        let after = file.metadata()?;
+        require(
+            actual == expected
+                && before.len() == after.len()
+                && before.mtime() == after.mtime()
+                && before.mtime_nsec() == after.mtime_nsec()
+                && before.ctime() == after.ctime()
+                && before.ctime_nsec() == after.ctime_nsec(),
+            "native_sources_artifact_changed",
+        )?;
+    }
+    owned_path(file, path, true)
+}
+fn observe_owned(
+    file: &File,
+    root: &Path,
+    relative: &Path,
+    bytes: &[u8],
+    limit: usize,
+) -> Result<context_packets::SelectedFile> {
+    let path = root.join(relative);
+    owned_bytes(file, &path, bytes)?;
+    let observed = context_packets::read_selected(
+        root.to_str()
+            .ok_or(crate::Error("native_sources_storage_path"))?,
+        relative
+            .to_str()
+            .ok_or(crate::Error("native_sources_storage_path"))?,
+        limit,
+    )?;
+    require(
+        observed.file_identity == inode_identity(file)? && observed.bytes == bytes,
+        "native_sources_owned_inode",
+    )?;
+    owned_bytes(file, &path, bytes)?;
+    Ok(observed)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CreationState {
+    NotAttempted,
+    ProvenUncreated,
+    Unknown,
+    Created,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CleanupDisposition {
+    NotAttempted,
+    Removed,
+    Uncertain,
+    RefusedIdentity,
+}
+
 struct TrackedIo<'a, T> {
     inner: &'a T,
-    created: Cell<bool>,
+    pin: Option<&'a ScopePin>,
+    creation: Cell<CreationState>,
+    created_file: RefCell<Option<File>>,
+    temp_path: RefCell<Option<PathBuf>>,
+    linked_path: RefCell<Option<PathBuf>>,
+    confirmation: Option<(&'a File, &'a Path, &'a [u8])>,
+    failure: Cell<Option<&'static str>>,
     removed: Cell<bool>,
+    cleanup: Cell<CleanupDisposition>,
+    file_ack: Cell<bool>,
+    directory_ack: Cell<bool>,
+}
+impl<'a, T> TrackedIo<'a, T> {
+    fn new(inner: &'a T, pin: Option<&'a ScopePin>) -> Self {
+        Self {
+            inner,
+            pin,
+            creation: Cell::new(CreationState::NotAttempted),
+            created_file: RefCell::new(None),
+            temp_path: RefCell::new(None),
+            linked_path: RefCell::new(None),
+            confirmation: None,
+            failure: Cell::new(None),
+            removed: Cell::new(false),
+            cleanup: Cell::new(CleanupDisposition::NotAttempted),
+            file_ack: Cell::new(false),
+            directory_ack: Cell::new(false),
+        }
+    }
+    fn confirming(
+        inner: &'a T,
+        pin: Option<&'a ScopePin>,
+        file: &'a File,
+        path: &'a Path,
+        bytes: &'a [u8],
+    ) -> Self {
+        let mut io = Self::new(inner, pin);
+        io.confirmation = Some((file, path, bytes));
+        io
+    }
+    fn record(&self, result: Result<()>) -> Result<()> {
+        if let Err(error) = &result {
+            self.failure.set(Some(error.code()));
+        }
+        result
+    }
+    /// Pure post-callback status; identity errors must not become uncertainty
+    /// merely because a generic storage primitive maps an open/sync error.
+    fn finish(&self) -> Result<()> {
+        self.pin.map_or(Ok(()), ScopePin::check)?;
+        if let Some(code) = self.failure.get() {
+            return Err(crate::Error(code));
+        }
+        Ok(())
+    }
+    fn check(&self) -> Result<()> {
+        self.pin.map_or(Ok(()), ScopePin::admit)?;
+        self.finish()?;
+        if let Some((file, path, bytes)) = self.confirmation {
+            self.record(owned_bytes(file, path, bytes))?;
+        }
+        Ok(())
+    }
+    fn check_io(&self) -> std::io::Result<()> {
+        self.check().map_err(|e| std::io::Error::other(e.code()))
+    }
+    fn uncreated(&self) -> bool {
+        matches!(
+            self.creation.get(),
+            CreationState::NotAttempted | CreationState::ProvenUncreated
+        )
+    }
+    fn actual_file(&self, actual: &File) -> Result<()> {
+        let files = self.created_file.borrow();
+        let original = self.confirmation.map(|c| c.0).or(files.as_ref());
+        self.record(
+            original
+                .ok_or(crate::Error("native_sources_owned_descriptor"))
+                .and_then(|original| same_inode(original, actual)),
+        )
+    }
+    fn publication_paths(&self) -> Result<()> {
+        let files = self.created_file.borrow();
+        if let Some(file) = files.as_ref() {
+            if let Some(path) = self.temp_path.borrow().as_ref() {
+                self.record(owned_path(file, path, false))?;
+            }
+            if let Some(path) = self.linked_path.borrow().as_ref() {
+                self.record(owned_path(file, path, false))?;
+            }
+        }
+        Ok(())
+    }
+    fn io_result(&self, result: Result<()>) -> std::io::Result<()> {
+        result.map_err(|e| std::io::Error::other(e.code()))
+    }
 }
 impl<T: EvidenceIo> EvidenceIo for TrackedIo<'_, T> {
+    fn read_for_sync(&self, p: &Path, limit: usize) -> Result<Vec<u8>> {
+        self.check()?;
+        let result = self.inner.read_for_sync(p, limit);
+        self.check()?;
+        result
+    }
+    fn open_for_sync(&self, p: &Path) -> std::io::Result<File> {
+        self.check_io()?;
+        let result = self.inner.open_for_sync(p);
+        self.check_io()?;
+        let file = result?;
+        self.io_result(self.actual_file(&file))?;
+        Ok(file)
+    }
+    fn regular_for_sync(&self, f: &File) -> std::io::Result<bool> {
+        self.check_io()?;
+        self.io_result(self.actual_file(f))?;
+        let result = self.inner.regular_for_sync(f);
+        self.check_io()?;
+        self.io_result(self.actual_file(f))?;
+        result
+    }
+    fn mkdir(&self, p: &Path) -> std::io::Result<()> {
+        self.check_io()?;
+        let result = self.inner.mkdir(p);
+        self.check_io()?;
+        result
+    }
     fn temporary(&self, p: &Path) -> std::io::Result<tempfile::NamedTempFile> {
-        let temp = self.inner.temporary(p)?;
-        self.created.set(true);
+        self.check_io()?;
+        self.creation.set(CreationState::Unknown);
+        let temp = match self.inner.temporary_outcome(p) {
+            TemporaryOutcome::Created(temp) => temp,
+            TemporaryOutcome::ProvenUncreated(error) => {
+                self.creation.set(CreationState::ProvenUncreated);
+                self.check_io()?;
+                return Err(error);
+            }
+            TemporaryOutcome::Unknown(error) => {
+                self.check_io()?;
+                return Err(error);
+            }
+        };
+        self.creation.set(CreationState::Created);
+        *self.temp_path.borrow_mut() = Some(temp.path().to_owned());
+        match temp.as_file().try_clone() {
+            Ok(file) => *self.created_file.borrow_mut() = Some(file),
+            Err(_) => {
+                // FD exhaustion must not destroy custody or accidentally unlink
+                // a path substituted by the creation callback.
+                let mut temp = temp;
+                temp.disable_cleanup(true);
+                let (file, path) = temp.into_parts();
+                *self.created_file.borrow_mut() = Some(file);
+                drop(path);
+                self.failure.set(Some("native_sources_owned_descriptor"));
+                let _ = self.check_io();
+                return Err(std::io::Error::other("native_sources_owned_descriptor"));
+            }
+        }
+        let _ = self.publication_paths();
+        // Custody must reach the storage primitive even on post-creation denial;
+        // the next write refuses and the positively owned cleanup still runs.
+        let _ = self.check_io();
         Ok(temp)
     }
-    fn write(&self, f: &mut std::fs::File, b: &[u8]) -> std::io::Result<()> {
-        self.inner.write(f, b)
+    fn write(&self, f: &mut File, b: &[u8]) -> std::io::Result<()> {
+        self.check_io()?;
+        self.io_result(self.actual_file(f))?;
+        self.io_result(self.publication_paths())?;
+        let result = self.inner.write(f, b);
+        self.check_io()?;
+        self.io_result(self.actual_file(f))?;
+        self.io_result(self.publication_paths())?;
+        result
     }
-    fn sync_file(&self, f: &std::fs::File) -> std::io::Result<()> {
-        self.inner.sync_file(f)
+    fn sync_file(&self, f: &File) -> std::io::Result<()> {
+        self.check_io()?;
+        self.io_result(self.actual_file(f))?;
+        self.io_result(self.publication_paths())?;
+        let result = self.inner.sync_file(f);
+        self.check_io()?;
+        self.io_result(self.actual_file(f))?;
+        self.io_result(self.publication_paths())?;
+        if result.is_ok() {
+            self.file_ack.set(true);
+        }
+        result
     }
     fn link(&self, a: &Path, b: &Path) -> std::io::Result<()> {
-        self.inner.link(a, b)
+        self.check_io()?;
+        self.io_result(self.publication_paths())?;
+        let result = self.inner.link(a, b);
+        if result.is_ok() {
+            *self.linked_path.borrow_mut() = Some(b.to_owned());
+        }
+        self.check_io()?;
+        self.io_result(self.publication_paths())?;
+        result
     }
     fn sync_dir(&self, p: &Path) -> std::io::Result<()> {
-        self.inner.sync_dir(p)
+        self.check_io()?;
+        self.io_result(self.publication_paths())?;
+        let result = self.inner.sync_dir(p);
+        self.check_io()?;
+        self.io_result(self.publication_paths())?;
+        if result.is_ok() {
+            self.directory_ack.set(true);
+        }
+        result
     }
-    fn cleanup(&self, t: tempfile::NamedTempFile) -> std::io::Result<()> {
+    fn cleanup(&self, mut t: tempfile::NamedTempFile) -> std::io::Result<()> {
+        // Check-then-unlink requires a serialized trusted parent/cleanup owner;
+        // this is not atomic exclusion against arbitrary same-UID renames.
+        // Failed admission retires the scope but cannot abandon owned cleanup.
+        let _ = self.pin.map_or(Ok(()), ScopePin::admit);
+        let safe =
+            owned_path(t.as_file(), t.path(), false).and_then(|()| self.actual_file(t.as_file()));
+        if safe.is_err() {
+            t.disable_cleanup(true);
+            self.cleanup.set(CleanupDisposition::RefusedIdentity);
+            self.failure.set(Some("native_sources_temporary_identity"));
+            return Err(std::io::Error::other("native_sources_temporary_identity"));
+        }
         let result = self.inner.cleanup(t);
         self.removed.set(result.is_ok());
+        self.cleanup.set(if result.is_ok() {
+            CleanupDisposition::Removed
+        } else {
+            CleanupDisposition::Uncertain
+        });
+        let _ = self.pin.map_or(Ok(()), ScopePin::admit);
+        if result.is_ok() {
+            if let (Some(file), Some(path)) = (
+                self.created_file.borrow().as_ref(),
+                self.linked_path.borrow().as_ref(),
+            ) {
+                self.io_result(self.record(owned_path(file, path, true)))?;
+            }
+        }
+        self.check_io()?;
         result
     }
 }
 
+#[cfg(all(test, unix))]
+#[path = "artifact_admission_tests.rs"]
+mod admission_tests;
+#[cfg(all(test, unix))]
+#[path = "artifact_fault_tests.rs"]
+mod fault_tests;
+#[cfg(test)]
+#[path = "artifact_guard_tests.rs"]
+mod guard_tests;
+#[cfg(test)]
+#[path = "artifact_pool_tests.rs"]
+mod pool_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -982,6 +1956,10 @@ mod tests {
     }
     struct TemporaryFailure;
     impl EvidenceIo for TemporaryFailure {
+        fn temporary_outcome(&self, _: &Path) -> TemporaryOutcome {
+            // This fixture refuses before invoking ANY creation operation.
+            TemporaryOutcome::ProvenUncreated(std::io::Error::other("injected before creation"))
+        }
         fn temporary(&self, _: &Path) -> std::io::Result<tempfile::NamedTempFile> {
             Err(std::io::Error::other("injected before creation"))
         }

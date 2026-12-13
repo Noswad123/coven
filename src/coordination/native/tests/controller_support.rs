@@ -4,6 +4,10 @@ use super::*;
 use crate::coordination::native::{
     ConsentBinding, ConsentGeneration, ConsentIdentity, ConsentSnapshot, EffectBudget,
 };
+use std::cell::RefCell;
+#[cfg(unix)]
+#[path = "selected_domain_matrix_tests.rs"]
+mod selected_domain_matrix_tests;
 
 struct Consent {
     identity: ConsentIdentity,
@@ -393,6 +397,814 @@ fn effect_budget() -> EffectBudget {
     .unwrap()
 }
 
+pub(super) struct DomainCountIo(pub(super) Cell<usize>);
+impl EvidenceIo for DomainCountIo {
+    fn mkdir(&self, p: &Path) -> std::io::Result<()> {
+        self.0.set(self.0.get() + 1);
+        storage::SystemEvidenceIo.mkdir(p)
+    }
+    fn temporary(&self, p: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+        self.0.set(self.0.get() + 1);
+        storage::SystemEvidenceIo.temporary(p)
+    }
+    fn write(&self, f: &mut File, b: &[u8]) -> std::io::Result<()> {
+        self.0.set(self.0.get() + 1);
+        storage::SystemEvidenceIo.write(f, b)
+    }
+    fn sync_file(&self, f: &File) -> std::io::Result<()> {
+        self.0.set(self.0.get() + 1);
+        storage::SystemEvidenceIo.sync_file(f)
+    }
+    fn link(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        self.0.set(self.0.get() + 1);
+        storage::SystemEvidenceIo.link(a, b)
+    }
+    fn sync_dir(&self, p: &Path) -> std::io::Result<()> {
+        self.0.set(self.0.get() + 1);
+        storage::SystemEvidenceIo.sync_dir(p)
+    }
+    fn cleanup(&self, t: tempfile::NamedTempFile) -> std::io::Result<()> {
+        self.0.set(self.0.get() + 1);
+        storage::SystemEvidenceIo.cleanup(t)
+    }
+}
+
+#[test]
+fn selected_domain_actual_apply_and_confirmed_replay_deny_before_any_io() {
+    let mut f = Fixture::with_selected_domain(None, true);
+    let historical = f.bind("domain-historical", 0, 10);
+    assert_eq!(f.apply(&historical).durability, Durability::Committed);
+    let fresh = f.bind("domain-fresh", 2, 10);
+    let reads = f.calls.load(Ordering::SeqCst);
+    let usage = f.usage();
+    f.selected_domain.select_intent().unwrap();
+    let before = snapshot(f.dir.path());
+    let io = DomainCountIo(Cell::new(0));
+    for request in [&historical, &fresh] {
+        let bytes = encode(request).unwrap();
+        assert_eq!(
+            f.engine.apply_with(&bytes, &io).unwrap_err().reason,
+            Reason::Unauthorized
+        );
+        assert_eq!(
+            f.engine
+                .controller_apply_with(&bytes, &effect_budget(), &io)
+                .unwrap_err()
+                .reason,
+            Reason::Unauthorized
+        );
+        assert_eq!(
+            f.engine.apply(&bytes).unwrap_err().reason,
+            Reason::Unauthorized
+        );
+    }
+    assert_eq!(io.0.get(), 0);
+    assert_eq!(f.calls.load(Ordering::SeqCst), reads);
+    assert_eq!(f.usage(), usage);
+    assert_eq!(snapshot(f.dir.path()), before);
+}
+
+#[test]
+fn selected_domain_actual_retained_effect_projection_and_reporting_retire() {
+    let mut f = Fixture::with_selected_domain(None, true);
+    f.initialize();
+    let declare = f.declare("c", 2, 10);
+    f.apply(&declare);
+    let request = prepare_composer(&f, "domain-current");
+    let report = f.apply(&request);
+    let prepared = report.receipt.record_ref.as_ref().unwrap();
+    let budget = effect_budget();
+    let effect = f
+        .engine
+        .controller_current_effect(&request.request_id, prepared, 10, &budget)
+        .unwrap();
+    let selector = crate::native_profile::ProofSelector::decode(
+        &encode(&json!({"kind":"receipt","request":effect.request()})).unwrap(),
+    )
+    .unwrap();
+    let header = ImportHeader {
+        contract: CONTRACT.into(),
+        authority_id: "authority".into(),
+        request_id: "domain-native-verify".into(),
+        expected_revision: 6,
+        at_unix_ms: 10,
+        caller: who("c"),
+        assignment_revision: 1,
+        source_manifest_ref: None,
+        profile_ref: f.pins[2].profile_ref.clone(),
+    };
+    let query = ProgressQuery {
+        contract: CONTRACT.into(),
+        authority_id: "authority".into(),
+        batch_ref: f.batch.batch_ref.clone(),
+        now_unix_ms: 10,
+        max_age_ms: 240000,
+    };
+    let projection = f.engine.controller_projection(&query, &budget).unwrap();
+    let guard = budget.guard(f.dir.path()).unwrap();
+    let material = store::reporting_snapshot_with_guard(
+        f.dir.path(),
+        &encode(&query).unwrap(),
+        &guard,
+        f.engine.caller(),
+    )
+    .unwrap();
+    effect.check(10, &budget).unwrap();
+    projection.check().unwrap();
+    f.selected_domain.select_intent().unwrap();
+    assert_eq!(
+        effect.check(10, &budget).unwrap_err().code(),
+        "scope_guard_retired"
+    );
+    assert_eq!(
+        projection.check().unwrap_err().code(),
+        "scope_guard_retired"
+    );
+    assert!(!material.valid_at(10));
+    assert_eq!(
+        f.engine
+            .controller_validate_projection(&projection, &guard, &budget)
+            .unwrap_err()
+            .reason,
+        Reason::Unauthorized
+    );
+    assert_eq!(
+        f.engine
+            .controller_current_effect(&request.request_id, prepared, 10, &budget)
+            .err()
+            .unwrap()
+            .reason,
+        Reason::Unauthorized
+    );
+    let reads = f.calls.load(Ordering::SeqCst);
+    assert_eq!(
+        f.engine
+            .controller_verify_native(&header, selector, &budget)
+            .err()
+            .unwrap()
+            .reason,
+        Reason::Unauthorized
+    );
+    assert_eq!(f.calls.load(Ordering::SeqCst), reads);
+    assert_eq!(
+        store::progress_with_guard(
+            f.dir.path(),
+            &encode(&query).unwrap(),
+            &guard,
+            f.engine.caller()
+        )
+        .err()
+        .unwrap()
+        .reason,
+        Reason::Unauthorized
+    );
+    assert_eq!(
+        f.engine
+            .controller_original_request(prepared, &budget)
+            .err()
+            .unwrap()
+            .reason,
+        Reason::Unauthorized
+    );
+}
+
+struct DomainCountHost(Rc<Cell<usize>>);
+impl CoordinationHost for DomainCountHost {
+    fn authorize_control(&self, _: &Request, _: &Control) -> crate::Result<()> {
+        self.0.set(self.0.get() + 1);
+        Ok(())
+    }
+    fn authorize_read(&self, _: &str) -> crate::Result<()> {
+        self.0.set(self.0.get() + 1);
+        Ok(())
+    }
+    fn profile(&self, _: &ExactRef) -> crate::Result<&NativeProfile> {
+        self.0.set(self.0.get() + 1);
+        Err(crate::Error("domain_test_callback"))
+    }
+    fn sources(&self, _: &Caller, _: u64, _: u64) -> crate::Result<SelectedSources<'_>> {
+        self.0.set(self.0.get() + 1);
+        Err(crate::Error("domain_test_callback"))
+    }
+}
+struct DomainInventoryAction {
+    base: Box<dyn InventoryHost>,
+    action: RefCell<Option<Box<dyn FnOnce()>>>,
+}
+impl InventoryHost for DomainInventoryAction {
+    fn validate(
+        &self,
+        r: &InventoryRequirement<'_>,
+        a: BudgetInventory,
+    ) -> crate::Result<Vec<u64>> {
+        let result = self.base.validate(r, a)?;
+        if let Some(action) = self.action.borrow_mut().take() {
+            action();
+        }
+        Ok(result)
+    }
+}
+#[test]
+fn selected_domain_inventory_selector_loss_refuses_bind_and_sticks_after_repair() {
+    let mut f = Fixture::new();
+    let member = f.selected_domain.member().unwrap();
+    let path = f.selected_domain.selected_path().to_owned();
+    let saved = path.with_extension("saved");
+    let (lose, restore) = (path.clone(), saved.clone());
+    let mut caller = f.engine.into_caller();
+    caller.inventory.map_inner(|base| {
+        Box::new(DomainInventoryAction {
+            base,
+            action: RefCell::new(Some(Box::new(move || fs::rename(lose, restore).unwrap()))),
+        })
+    });
+    f.engine = NativeCoordination::provision(caller);
+    let request = f.bind("missing-selector-bind", 0, 10);
+    let usage = f.usage();
+    let io = DomainCountIo(Cell::new(0));
+    assert_eq!(
+        f.engine
+            .apply_with(&encode(&request).unwrap(), &io)
+            .unwrap_err()
+            .reason,
+        Reason::StorageUncertain
+    );
+    assert_eq!(io.0.get(), 0);
+    assert_eq!(f.usage(), usage);
+    assert!(!f.dir.path().join("state/coordination-native-v1").exists());
+    fs::rename(saved, path).unwrap();
+    assert_eq!(member.admit().err().unwrap().code(), "scope_guard_retired");
+    let guard = WorkspaceGuard::existing(f.dir.path(), Duration::ZERO).unwrap();
+    let old = f.engine.caller();
+    let callbacks = Rc::new(Cell::new(0));
+    let restored = TrustedCoordinationCaller::provision(
+        &guard,
+        member,
+        old.authority.clone(),
+        old.workspace.clone(),
+        old.batches.clone(),
+        Box::new(DomainCountHost(callbacks.clone())),
+        Box::new(LiveInventory {
+            root: old.root.clone(),
+            workspace: old.workspace.clone(),
+            identity: old.root_identity.clone(),
+            complete: Rc::new(Cell::new(true)),
+        }),
+        old.budget.clone(),
+    );
+    assert_eq!(restored.err().unwrap().code(), "scope_guard_retired");
+    assert_eq!(callbacks.get(), 0);
+}
+
+struct DomainSourceAction {
+    selection: HostSelection,
+    armed: Rc<Cell<bool>>,
+    action: Box<dyn Fn()>,
+}
+impl SourceHost for DomainSourceAction {
+    fn select(&self, _: &Caller, _: u64) -> crate::Result<HostSelection> {
+        if self.armed.get() {
+            (self.action)();
+        }
+        Ok(self.selection.clone())
+    }
+}
+struct DomainSourceHost {
+    base: Box<dyn CoordinationHost>,
+    source: Sources,
+}
+impl CoordinationHost for DomainSourceHost {
+    fn authorize_control(&self, r: &Request, c: &Control) -> crate::Result<()> {
+        self.base.authorize_control(r, c)
+    }
+    fn authorize_read(&self, a: &str) -> crate::Result<()> {
+        self.base.authorize_read(a)
+    }
+    fn profile(&self, r: &ExactRef) -> crate::Result<&NativeProfile> {
+        self.base.profile(r)
+    }
+    fn sources(&self, c: &Caller, r: u64, n: u64) -> crate::Result<SelectedSources<'_>> {
+        if c == &self.source.caller {
+            return Ok(SelectedSources {
+                resolver: &self.source.resolver,
+                resolved: &self.source.resolved,
+                check: &self.source.check,
+            });
+        }
+        self.base.sources(c, r, n)
+    }
+}
+fn domain_source_callback_case(lose_selector: bool) {
+    let mut f = Fixture::new();
+    f.initialize();
+    let declaration = f.declare("a", 2, 10);
+    f.apply(&declaration);
+    let callbacks = Rc::new(Cell::new(0));
+    let source_calls = Rc::new(Cell::new(0));
+    let guard = WorkspaceGuard::existing(f.dir.path(), Duration::ZERO).unwrap();
+    let old = f.engine.caller();
+    let retained = Rc::new(
+        TrustedCoordinationCaller::provision(
+            &guard,
+            f.selected_domain.member().unwrap(),
+            old.authority.clone(),
+            old.workspace.clone(),
+            old.batches.clone(),
+            Box::new(DomainCountHost(callbacks.clone())),
+            Box::new(LiveInventory {
+                root: old.root.clone(),
+                workspace: old.workspace.clone(),
+                identity: old.root_identity.clone(),
+                complete: Rc::new(Cell::new(true)),
+            }),
+            old.budget.clone(),
+        )
+        .unwrap(),
+    );
+    drop(guard);
+    let armed = Rc::new(Cell::new(false));
+    let path = f.selected_domain.selected_path().to_owned();
+    let saved = path.with_extension("saved");
+    let (lose, restore) = (path.clone(), saved.clone());
+    let entered = source_calls.clone();
+    let resolver = SourceResolver::provision(
+        Box::new(DomainSourceAction {
+            selection: source_selection(&f.dir.path().join("a")),
+            armed: armed.clone(),
+            action: Box::new(move || {
+                let first = entered.get() == 0;
+                entered.set(entered.get() + 1);
+                assert_eq!(
+                    retained
+                        .host
+                        .authorize_read("authority")
+                        .unwrap_err()
+                        .code(),
+                    "selected_domain_busy"
+                );
+                assert_eq!(
+                    retained
+                        .host
+                        .profile(&rf("retained-profile"))
+                        .err()
+                        .unwrap()
+                        .code(),
+                    "selected_domain_busy"
+                );
+                if lose_selector && first {
+                    fs::rename(&lose, &restore).unwrap();
+                }
+            }),
+        }),
+        240000,
+    )
+    .unwrap();
+    let (resolved, check) = resolver
+        .resolve(&who("a"), 1, "bounded controlled task", 10)
+        .unwrap();
+    let mut caller = f.engine.into_caller();
+    caller.host.map_inner(|base| {
+        Box::new(DomainSourceHost {
+            base,
+            source: Sources {
+                caller: who("a"),
+                revision: 1,
+                resolver,
+                resolved,
+                check,
+            },
+        })
+    });
+    f.engine = NativeCoordination::provision(caller);
+    armed.set(true);
+    let query = ProgressQuery {
+        contract: CONTRACT.into(),
+        authority_id: "authority".into(),
+        batch_ref: f.batch.batch_ref.clone(),
+        now_unix_ms: 10,
+        max_age_ms: 240000,
+    };
+    let result = f.engine.controller_projection(&query, &effect_budget());
+    assert!(source_calls.get() > 0);
+    assert_eq!(
+        callbacks.get(),
+        0,
+        "retained qualified Host must not reach its base from SourceHost.validate"
+    );
+    if lose_selector {
+        assert_eq!(result.err().unwrap().reason, Reason::Unauthorized);
+        fs::rename(saved, path).unwrap();
+        assert_eq!(
+            f.engine.caller().domain.admit().err().unwrap().code(),
+            "scope_guard_retired"
+        );
+    } else {
+        result.unwrap().check().unwrap();
+    }
+}
+#[test]
+fn selected_domain_source_validate_reentry_denies_retained_qualified_host() {
+    domain_source_callback_case(false);
+}
+#[test]
+fn selected_domain_source_selector_loss_retires_before_projection_and_stays_retired() {
+    domain_source_callback_case(true);
+}
+#[test]
+fn selected_domain_actual_caller_constructor_and_retained_host_fallback_have_zero_callbacks() {
+    let f = Fixture::with_selected_domain(None, true);
+    let guard = WorkspaceGuard::existing(f.dir.path(), Duration::ZERO).unwrap();
+    let calls = Rc::new(Cell::new(0));
+    let old = f.engine.caller();
+    let member = f.selected_domain.member().unwrap();
+    let caller = TrustedCoordinationCaller::provision(
+        &guard,
+        member.fork().unwrap(),
+        old.authority.clone(),
+        old.workspace.clone(),
+        old.batches.clone(),
+        Box::new(DomainCountHost(calls.clone())),
+        Box::new(LiveInventory {
+            root: old.root.clone(),
+            workspace: old.workspace.clone(),
+            identity: old.root_identity.clone(),
+            complete: Rc::new(Cell::new(true)),
+        }),
+        old.budget.clone(),
+    )
+    .unwrap();
+    f.selected_domain.select_intent().unwrap();
+    assert_eq!(
+        caller.host.authorize_read("authority").unwrap_err().code(),
+        "scope_guard_retired"
+    );
+    assert_eq!(
+        caller
+            .host
+            .profile(&f.pins[0].profile_ref)
+            .err()
+            .unwrap()
+            .code(),
+        "scope_guard_retired"
+    );
+    let control = f.bind("domain-fallback", 0, 10).control;
+    assert_eq!(
+        caller
+            .host
+            .selected_profile(&control, &f.pins[0].profile_ref)
+            .err()
+            .unwrap()
+            .code(),
+        "scope_guard_retired"
+    );
+    let result = TrustedCoordinationCaller::provision(
+        &guard,
+        member,
+        old.authority.clone(),
+        old.workspace.clone(),
+        old.batches.clone(),
+        Box::new(DomainCountHost(calls.clone())),
+        Box::new(LiveInventory {
+            root: old.root.clone(),
+            workspace: old.workspace.clone(),
+            identity: old.root_identity.clone(),
+            complete: Rc::new(Cell::new(true)),
+        }),
+        old.budget.clone(),
+    );
+    assert_eq!(result.err().unwrap().code(), "scope_guard_retired");
+    assert_eq!(calls.get(), 0);
+}
+
+#[test]
+fn selected_domain_actual_public_reentry_denies_without_blocking_other_authority() {
+    let f = Fixture::with_selected_domain(None, true);
+    let mut other = Fixture::new();
+    other.initialize();
+    let query = ProgressQuery {
+        contract: CONTRACT.into(),
+        authority_id: "authority".into(),
+        batch_ref: f.batch.batch_ref.clone(),
+        now_unix_ms: 10,
+        max_age_ms: 240000,
+    };
+    let member = f.selected_domain.member().unwrap();
+    member
+        .callback(|| {
+            assert_eq!(
+                f.engine
+                    .controller_projection(&query, &effect_budget())
+                    .err()
+                    .unwrap()
+                    .reason,
+                Reason::Unauthorized
+            );
+            let mut independent_query = query.clone();
+            independent_query.batch_ref = other.batch.batch_ref.clone();
+            other
+                .engine
+                .controller_projection(&independent_query, &effect_budget())
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn selected_domain_owned_socket_receipt_is_pending_without_issuer() {
+    use crate::coordination::native::bootstrap_transport;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::net::UnixStream;
+    let f = Fixture::new();
+    let (parent, child) = UnixStream::pair().unwrap();
+    let unit = crate::team_controller::ControlUnit::metadata().unwrap();
+    let binding = b"owned bootstrap binding with original nonce";
+    let member = f.selected_domain.member().unwrap();
+    bootstrap_transport::send(&parent, &member, binding, &unit).unwrap();
+    let selected_parent = File::open(f.dir.path().join("state")).unwrap();
+    let received = bootstrap_transport::receive(
+        &child,
+        f.dir.path(),
+        f.engine.caller().workspace.clone(),
+        "authority",
+        &selected_parent,
+        &unit,
+    )
+    .unwrap();
+    received
+        .validate_context(
+            f.dir.path(),
+            &f.engine.caller().workspace,
+            "authority",
+            &identity(&selected_parent).unwrap(),
+            &Sha256::digest(binding).into(),
+        )
+        .unwrap();
+    assert_eq!(
+        received
+            .validate_context(
+                f.dir.path(),
+                &f.engine.caller().workspace,
+                "authority",
+                &identity(&selected_parent).unwrap(),
+                &[0; 32]
+            )
+            .unwrap_err()
+            .code(),
+        "selected_bootstrap_binding"
+    );
+    // PendingSelection has neither member() nor an issuer. Receipt and data
+    // validation cannot retire or replace the original selected owner.
+    drop(received);
+    member.admit().unwrap().check().unwrap();
+}
+
+struct DomainReenterHost {
+    base: Box<dyn CoordinationHost>,
+    action: Box<dyn Fn()>,
+}
+impl CoordinationHost for DomainReenterHost {
+    fn authorize_control(&self, r: &Request, c: &Control) -> crate::Result<()> {
+        (self.action)();
+        self.base.authorize_control(r, c)
+    }
+    fn authorize_read(&self, a: &str) -> crate::Result<()> {
+        self.base.authorize_read(a)
+    }
+    fn profile(&self, r: &ExactRef) -> crate::Result<&NativeProfile> {
+        self.base.profile(r)
+    }
+    fn sources(&self, c: &Caller, r: u64, n: u64) -> crate::Result<SelectedSources<'_>> {
+        self.base.sources(c, r, n)
+    }
+}
+
+#[test]
+fn selected_domain_actual_outer_host_callback_reentry_denies_before_guard_acquisition() {
+    let mut f = Fixture::with_selected_domain(None, true);
+    let mut other = Fixture::new();
+    other.initialize();
+    let query = ProgressQuery {
+        contract: CONTRACT.into(),
+        authority_id: "authority".into(),
+        batch_ref: f.batch.batch_ref.clone(),
+        now_unix_ms: 10,
+        max_age_ms: 240000,
+    };
+    let guard = WorkspaceGuard::existing(f.dir.path(), Duration::ZERO).unwrap();
+    let old = f.engine.caller();
+    let retained_callbacks = Rc::new(Cell::new(0));
+    let second = NativeCoordination::provision(
+        TrustedCoordinationCaller::provision(
+            &guard,
+            f.selected_domain.member().unwrap(),
+            old.authority.clone(),
+            old.workspace.clone(),
+            old.batches.clone(),
+            Box::new(DomainCountHost(retained_callbacks.clone())),
+            Box::new(LiveInventory {
+                root: old.root.clone(),
+                workspace: old.workspace.clone(),
+                identity: old.root_identity.clone(),
+                complete: Rc::new(Cell::new(true)),
+            }),
+            old.budget.clone(),
+        )
+        .unwrap(),
+    );
+    drop(guard);
+    let calls = Rc::new(Cell::new(0));
+    let count = calls.clone();
+    let mut caller = f.engine.into_caller();
+    caller.host.map_inner(|base| {
+        Box::new(DomainReenterHost {
+            base,
+            action: Box::new(move || {
+                count.set(count.get() + 1);
+                assert_eq!(
+                    second
+                        .caller()
+                        .host
+                        .authorize_read("authority")
+                        .unwrap_err()
+                        .code(),
+                    "selected_domain_busy"
+                );
+                assert_eq!(
+                    second
+                        .controller_projection(&query, &effect_budget())
+                        .err()
+                        .unwrap()
+                        .reason,
+                    Reason::Unauthorized
+                );
+                let mut independent = query.clone();
+                independent.batch_ref = other.batch.batch_ref.clone();
+                other
+                    .engine
+                    .controller_projection(&independent, &effect_budget())
+                    .unwrap();
+            }),
+        })
+    });
+    f.engine = NativeCoordination::provision(caller);
+    let request = f.bind("domain-real-callback", 0, 10);
+    assert_eq!(f.apply(&request).durability, Durability::Committed);
+    assert_eq!(calls.get(), 1);
+    assert_eq!(retained_callbacks.get(), 0);
+}
+
+#[test]
+fn selected_domain_controlled_parent_refuses_actual_socket_transfer_before_send() {
+    use crate::coordination::native::bootstrap_transport;
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    let f = Fixture::with_selected_domain(None, true);
+    let (parent, mut child) = UnixStream::pair().unwrap();
+    let unit = crate::team_controller::ControlUnit::metadata().unwrap();
+    assert_eq!(
+        bootstrap_transport::send(
+            &parent,
+            &f.selected_domain.member().unwrap(),
+            b"binding",
+            &unit
+        )
+        .unwrap_err()
+        .code(),
+        "selected_domain_transfer_cold"
+    );
+    child.set_nonblocking(true).unwrap();
+    assert_eq!(
+        child.read(&mut [0]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn selected_domain_authorize_callback_raw_alias_entry_is_busy_before_io_or_budget() {
+    use crate::native_sources::artifacts::{ArtifactStore, SelectedRaw};
+    struct Reenter {
+        base: Box<dyn CoordinationHost>,
+        action: Box<dyn Fn() -> crate::Result<()>>,
+    }
+    impl CoordinationHost for Reenter {
+        fn authorize_control(&self, r: &Request, c: &Control) -> crate::Result<()> {
+            (self.action)()?;
+            self.base.authorize_control(r, c)
+        }
+        fn authorize_read(&self, a: &str) -> crate::Result<()> {
+            self.base.authorize_read(a)
+        }
+        fn profile(&self, r: &ExactRef) -> crate::Result<&NativeProfile> {
+            self.base.profile(r)
+        }
+        fn sources(&self, c: &Caller, r: u64, n: u64) -> crate::Result<SelectedSources<'_>> {
+            self.base.sources(c, r, n)
+        }
+    }
+    let mut f = Fixture::new();
+    let root = f.dir.path().to_owned();
+    let body = b"raw callback entry";
+    let reference = ExactRef {
+        id: "raw-callback".into(),
+        sha256: codec::bytes_hash(body),
+    };
+    let guard = WorkspaceGuard::existing(&root, Duration::ZERO).unwrap();
+    storage::prepare_directory(&guard, Path::new("state/coordination-native-v1")).unwrap();
+    let raw = Rc::new(std::cell::RefCell::new(
+        ArtifactStore::provision_guarded(
+            &guard,
+            f.engine.caller().workspace.clone(),
+            "callback-entry",
+            vec![SelectedRaw {
+                reference: reference.clone(),
+                bytes: body.len(),
+            }],
+            f.budget.clone(),
+            f.selected_domain.pin().unwrap(),
+        )
+        .unwrap(),
+    ));
+    let reservation = Rc::new(std::cell::RefCell::new(
+        f.budget.reserve_metadata(&guard, body.len(), 0).unwrap(),
+    ));
+    let usage = f.budget.inventory(&guard).unwrap();
+    drop(guard);
+    let delegate = Rc::new(DomainCountIo(Cell::new(0)));
+    let callbacks = Rc::new(Cell::new(0));
+    let alias = raw.clone();
+    let budget = f.budget.clone();
+    let (path, io, entered) = (root.clone(), delegate.clone(), callbacks.clone());
+    let mut caller = f.engine.into_caller();
+    caller.host.map_inner(|base| {
+        Box::new(Reenter {
+            base,
+            action: Box::new(move || {
+                entered.set(entered.get() + 1);
+                // This succeeds only before common apply acquires its native guard.
+                let guard = WorkspaceGuard::existing(&path, Duration::ZERO)?;
+                let before = budget.inventory(&guard)?;
+                assert_eq!(
+                    alias
+                        .borrow_mut()
+                        .materialize(&guard, 0, body)
+                        .err()
+                        .unwrap()
+                        .code(),
+                    "scope_guard_busy"
+                );
+                assert_eq!(
+                    alias
+                        .borrow_mut()
+                        .materialize_reserved_with(
+                            &guard,
+                            &reference,
+                            body,
+                            &mut reservation.borrow_mut(),
+                            io.as_ref()
+                        )
+                        .err()
+                        .unwrap()
+                        .code(),
+                    "scope_guard_busy"
+                );
+                assert_eq!(io.0.get(), 0);
+                assert_eq!(budget.inventory(&guard)?, before);
+                Err(crate::Error("raw_reentry_outer_refusal"))
+            }),
+        })
+    });
+    f.engine = NativeCoordination::provision(caller);
+    let request = f.bind("raw-reentry-bind", 0, 10);
+    let native_io = DomainCountIo(Cell::new(0));
+    assert_eq!(
+        f.engine
+            .apply_with(&encode(&request).unwrap(), &native_io)
+            .unwrap_err()
+            .reason,
+        Reason::Unauthorized
+    );
+    assert_eq!(callbacks.get(), 1);
+    assert_eq!(native_io.0.get(), 0);
+    assert_eq!(delegate.0.get(), 0);
+    assert_eq!(f.usage(), usage);
+    assert_eq!(store::load(f.engine.caller()).unwrap().frames, 0);
+    assert!(
+        !root
+            .join("state/coordination-native-v1/raw-callback-entry/0.raw")
+            .exists()
+    );
+    // Busy refusal is transient: the same live domain and retained raw alias
+    // can progress after the callback guard releases, without a fresh issuer.
+    f.engine.caller().domain.admit().unwrap().check().unwrap();
+    let guard = WorkspaceGuard::existing(&root, Duration::ZERO).unwrap();
+    assert_eq!(
+        raw.borrow_mut().materialize(&guard, 0, body).unwrap().1,
+        storage::Delivery::Committed
+    );
+    assert_eq!(store::load(f.engine.caller()).unwrap().frames, 0);
+}
+
 #[test]
 fn current_effect_requires_exact_confirmed_preparation_and_fresh_eligibility() {
     let mut f = Fixture::new();
@@ -571,7 +1383,7 @@ fn missing_selection_epoch_enrollment_is_default_deny_not_a_pointer_fallback() {
     let preparation = prepare_composer(&f, "legacy-prepared");
     let report = f.apply(&preparation);
     let mut caller = f.engine.into_caller();
-    caller.host = Box::new(Legacy(caller.host));
+    caller.host.map_inner(|base| Box::new(Legacy(base)));
     let engine = NativeCoordination::provision(caller);
     assert!(
         matches!(engine.controller_current_effect(&preparation.request_id, report.receipt.record_ref.as_ref().unwrap(), 10, &effect_budget()), Err(e) if e.reason == Reason::ProfileUnqualified)
@@ -624,11 +1436,13 @@ fn controller_and_reporting_projection_allow_guarded_bounded_local_source_reads_
     let guarded = Rc::new(std::cell::RefCell::new(vec![]));
     let drift = Rc::new(Cell::new(false));
     let mut caller = f.engine.into_caller();
-    caller.host = Box::new(Probe {
-        base: caller.host,
-        root: f.dir.path().into(),
-        guarded: guarded.clone(),
-        drift: drift.clone(),
+    caller.host.map_inner(|base| {
+        Box::new(Probe {
+            base,
+            root: f.dir.path().into(),
+            guarded: guarded.clone(),
+            drift: drift.clone(),
+        })
     });
     // Establish that the probe itself can acquire the isolated workspace lock.
     caller.host.sources(&who("a"), 1, 10).unwrap();

@@ -74,7 +74,7 @@ impl crate::team_controller::CoordinationPort for EpochLossPort<'_> {
         if self.calls == 2 {
             let mut caller =
                 std::mem::replace(engine, self.placeholder.take().unwrap()).into_caller();
-            caller.host = Box::new(HistoricalOnlyHost); // drops/invalidate the original selected registry
+            caller.host.replace_inner(Box::new(HistoricalOnlyHost)); // drops/invalidate the original selected registry
             *engine = NativeCoordination::provision(caller);
         }
         Ok(result)
@@ -323,15 +323,17 @@ fn short_a1(f: &mut Flow) {
     assert_eq!(check.data()["valid_until_unix_ms"], 14);
     let placeholder = NativeCoordination::provision(dummy_caller(&f.d));
     let mut caller = std::mem::replace(&mut f.d.f.engine, placeholder).into_caller();
-    caller.host = Box::new(ShortConsumptionSource {
-        base: caller.host,
-        source: Sources {
-            caller: who("a"),
-            revision: 1,
-            resolver,
-            resolved,
-            check,
-        },
+    caller.host.map_inner(|base| {
+        Box::new(ShortConsumptionSource {
+            base,
+            source: Sources {
+                caller: who("a"),
+                revision: 1,
+                resolver,
+                resolved,
+                check,
+            },
+        })
     });
     f.d.f.engine = NativeCoordination::provision(caller);
     assert_eq!(
@@ -671,10 +673,12 @@ fn after_inventory(d: &mut DurableFixture, action: impl FnOnce() + 'static) -> R
     let placeholder = NativeCoordination::provision(dummy_caller(d));
     let mut caller = std::mem::replace(&mut d.f.engine, placeholder).into_caller();
     let witnessed = Rc::new(Cell::new(false));
-    caller.inventory = Box::new(AfterInventory {
-        base: caller.inventory,
-        action: RefCell::new(Some(Box::new(action))),
-        witnessed: witnessed.clone(),
+    caller.inventory.map_inner(|base| {
+        Box::new(AfterInventory {
+            base,
+            action: RefCell::new(Some(Box::new(action))),
+            witnessed: witnessed.clone(),
+        })
     });
     d.f.engine = NativeCoordination::provision(caller);
     witnessed
@@ -713,6 +717,39 @@ fn dispatcher_native_settlement_rejects_inventory_callback_drift_after_proof() {
     assert!(
         witnessed.get(),
         "must reach the actual independent inventory callback"
+    );
+}
+
+#[test]
+fn retained_native_settlement_and_read_observation_cannot_survive_selected_owner_drop() {
+    let mut d = DurableFixture::new(false);
+    d.initialize();
+    let root = d.f.dir.path().to_owned();
+    let guard = WorkspaceGuard::existing(&root, Duration::ZERO).unwrap();
+    let proof =
+        d.f.engine
+            .closed_scope_settlement(&[], &[], &guard, &budget())
+            .unwrap();
+    proof.check_domain().unwrap();
+    drop(d.f.selected_domain);
+    assert_eq!(
+        proof.check_domain().unwrap_err().code(),
+        "scope_guard_retired"
+    );
+    assert_eq!(
+        d.f.engine
+            .validate_closed_scope_settlement(&proof, &guard, &budget())
+            .unwrap_err()
+            .reason,
+        Reason::Unauthorized
+    );
+    assert_eq!(
+        d.f.engine
+            .closed_scope_settlement(&[], &[], &guard, &budget())
+            .err()
+            .unwrap()
+            .reason,
+        Reason::Unauthorized
     );
 }
 #[test]
@@ -824,7 +861,9 @@ fn historical_observation_reuses_one_replay_with_full_reread_and_inert_links() {
         let reads = Rc::new(Cell::new(0));
         let placeholder = NativeCoordination::provision(dummy_caller(&d));
         let mut caller = std::mem::replace(&mut d.f.engine, placeholder).into_caller();
-        caller.host = Box::new(HistoricalReadProbe(reads.clone()));
+        caller
+            .host
+            .replace_inner(Box::new(HistoricalReadProbe(reads.clone())));
         d.f.engine = NativeCoordination::provision(caller);
         let witnessed = after_inventory(&mut d, || {});
         let frames = d.disk.evidence().unwrap()["frames"]
@@ -839,7 +878,7 @@ fn historical_observation_reuses_one_replay_with_full_reread_and_inert_links() {
                 .controller_linked_selection(selected, Mode::Historical, 0, &budget())
                 .unwrap();
         let counts = store::read_trace::counts();
-        assert!(proof.selection_records().is_some());
+        assert!(proof.selection_records().unwrap().is_some());
         assert!(witnessed.get());
         assert_eq!(
             reads.get(),
@@ -1060,7 +1099,10 @@ fn live_linked_modes_keep_two_full_loader_replays() {
                 .engine
                 .controller_linked_selection(selected, mode, 10, &budget())
                 .unwrap();
-        assert_eq!(proof.selection_records().is_some(), mode == Mode::Current);
+        assert_eq!(
+            proof.selection_records().unwrap().is_some(),
+            mode == Mode::Current
+        );
         let counts = store::read_trace::counts();
         assert_eq!(counts.observations, 2);
         assert_eq!(counts.frame_reads, 2 * frames);
@@ -1173,7 +1215,7 @@ fn linked_history_requires_actual_bind_declaration_and_preserves_later_history_w
             .controller_linked_selection(selected.clone(), Mode::Historical, 0, &budget())
             .unwrap();
     let history = store::load(f.d.f.engine.caller()).unwrap();
-    let (bind, declaration, revision) = proof.selection_records().unwrap();
+    let (bind, declaration, revision) = proof.selection_records().unwrap().unwrap();
     assert_eq!(
         Some(bind),
         history.entries["bind-final"]
@@ -1246,6 +1288,34 @@ fn linked_history_requires_actual_bind_declaration_and_preserves_later_history_w
 }
 
 #[test]
+fn retained_genuine_history_source_cannot_feed_journal_after_domain_retirement() {
+    let mut f = Flow::new();
+    f.prior_verifier_no_execution();
+    let selected = scope(&f);
+    let mut declaration = f.d.f.declare("d", f.revision(), 10);
+    declaration.request_id = "retained-linked-declaration".into();
+    if let Control::DeclareSlot(p) = &mut declaration.control {
+        p.previous_attempt_id = Some("d-0".into());
+    }
+    assert_eq!(f.d.apply(&declaration).receipt.outcome, Outcome::Recorded);
+    let proof =
+        f.d.f
+            .engine
+            .controller_linked_selection(selected, Mode::Historical, 0, &budget())
+            .unwrap();
+    assert!(proof.selection_records().unwrap().is_some());
+    let root = f.d.f.dir.path().to_owned();
+    let owner = f.d.f.selected_domain;
+    let error = crate::team_controller::controlled_retired_history_consumer(
+        &root,
+        proof,
+        Box::new(move || drop(owner)),
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), "scope_guard_retired");
+}
+
+#[test]
 fn linked_predecessor_after_three_producer_admissions_and_live_tip_source_epoch_fences() {
     let mut f = Flow::new();
     let mut predecessor = None;
@@ -1277,7 +1347,14 @@ fn linked_predecessor_after_three_producer_admissions_and_live_tip_source_epoch_
             .unwrap()
             .validate_with_guard(&f.d.f.engine, &guard, 10, &budget())
             .unwrap();
-        assert!(predecessor.as_ref().unwrap().selection_records().is_none());
+        assert!(
+            predecessor
+                .as_ref()
+                .unwrap()
+                .selection_records()
+                .unwrap()
+                .is_none()
+        );
     });
     f.declare("d");
     let proof =
@@ -1426,7 +1503,7 @@ fn linked_live_metadata_is_default_unsupported_and_foreign_guard_or_advanced_tip
     drop(guard);
     let replacement = NativeCoordination::provision(dummy_caller(&f.d));
     let mut caller = std::mem::replace(&mut f.d.f.engine, replacement).into_caller();
-    caller.host = Box::new(ReadOnlyHost);
+    caller.host.replace_inner(Box::new(ReadOnlyHost));
     f.d.f.engine = NativeCoordination::provision(caller);
     assert!(
         f.d.f

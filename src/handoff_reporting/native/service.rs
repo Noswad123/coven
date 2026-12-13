@@ -50,6 +50,7 @@ impl<'a> ReportingCaller<'a> {
         host: Box<dyn ReportingHost>,
         budget: Option<&CallBudget>,
     ) -> Result<Self> {
+        let domain = coordination.domain.admit()?;
         check_budget(budget)?;
         // The first guarded derivation authenticates the sealed K caller and
         // selected batch. Labels and parsed progress are never accepted.
@@ -66,6 +67,7 @@ impl<'a> ReportingCaller<'a> {
             .fill(&mut identity)
             .map_err(|_| crate::Error("owner_unavailable"))?;
         check_budget(budget)?;
+        domain.check()?;
         Ok(Self {
             root: guard.root().into(),
             coordination,
@@ -75,14 +77,21 @@ impl<'a> ReportingCaller<'a> {
         })
     }
     fn report(&self, guard: &WorkspaceGuard) -> Result<n::wire::Report> {
+        let domain = self.coordination.domain.admit()?;
         let mut query = n::parse_json(&self.query)?;
-        query["now_unix_ms"] = serde_json::json!(self.host.now_unix_ms()?);
-        derive_report(&self.root, &encode(&query)?, self.coordination, guard)
+        query["now_unix_ms"] = serde_json::json!(domain.clock(|| self.host.now_unix_ms())?);
+        let result = derive_report(&self.root, &encode(&query)?, self.coordination, guard);
+        domain.check()?;
+        result
     }
     fn snapshot(&self, guard: &WorkspaceGuard) -> Result<(n::wire::Report, k::KReportingSnapshot)> {
+        let domain = self.coordination.domain.admit()?;
         let mut query = n::parse_json(&self.query)?;
-        query["now_unix_ms"] = serde_json::json!(self.host.now_unix_ms()?);
-        report::derive_snapshot(&self.root, &encode(&query)?, self.coordination, guard)
+        query["now_unix_ms"] = serde_json::json!(domain.clock(|| self.host.now_unix_ms())?);
+        let result =
+            report::derive_snapshot(&self.root, &encode(&query)?, self.coordination, guard);
+        domain.check()?;
+        result
     }
 }
 
@@ -121,8 +130,19 @@ pub(super) struct NativeReporting<'a> {
     journal: Journal,
     caller: ReportingCaller<'a>,
     channel: SelectedChannel,
+    #[cfg(test)]
+    after_receive: std::cell::RefCell<Option<AfterReceive>>,
 }
+#[cfg(test)]
+type AfterReceive = Box<dyn FnOnce(&n::wire::Reply)>;
 impl<'a> NativeReporting<'a> {
+    #[cfg(test)]
+    pub(super) fn after_receive_for_test(
+        &mut self,
+        action: impl FnOnce(&n::wire::Reply) + 'static,
+    ) {
+        *self.after_receive.get_mut() = Some(Box::new(action));
+    }
     #[cfg(test)]
     pub(super) fn into_controlled_store(self) -> (Journal, SelectedChannel) {
         (self.journal, self.channel)
@@ -136,6 +156,8 @@ impl<'a> NativeReporting<'a> {
             journal,
             caller,
             channel,
+            #[cfg(test)]
+            after_receive: std::cell::RefCell::new(None),
         }
     }
     pub(super) fn provision(
@@ -147,6 +169,8 @@ impl<'a> NativeReporting<'a> {
             journal: Journal::new(ownership),
             caller,
             channel,
+            #[cfg(test)]
+            after_receive: std::cell::RefCell::new(None),
         }
     }
     fn guard(&self) -> Result<WorkspaceGuard> {
@@ -166,11 +190,13 @@ impl<'a> NativeReporting<'a> {
         key: &str,
         budget: Option<&CallBudget>,
     ) -> Result<Lookup> {
+        let domain = self.caller.coordination.domain.admit()?;
         check_budget(budget)?;
-        self.caller.host.authorize_read(None)?;
+        domain.callback(|| self.caller.host.authorize_read(None))?;
         check_budget(budget)?;
         let result = self.journal.lookup(key, &self.budget_guard(budget)?)?;
         check_budget(budget)?;
+        domain.check()?;
         Ok(result)
     }
     pub(super) fn status(&self, intent: &ExactRef) -> Result<StatusView> {
@@ -181,11 +207,13 @@ impl<'a> NativeReporting<'a> {
         intent: &ExactRef,
         budget: Option<&CallBudget>,
     ) -> Result<StatusView> {
+        let domain = self.caller.coordination.domain.admit()?;
         check_budget(budget)?;
-        self.caller.host.authorize_read(Some(intent))?;
+        domain.callback(|| self.caller.host.authorize_read(Some(intent)))?;
         check_budget(budget)?;
         let result = self.journal.status(intent, &self.budget_guard(budget)?)?;
         check_budget(budget)?;
+        domain.check()?;
         Ok(result)
     }
     pub(super) fn pending_request(&self, intent: &ExactRef) -> Result<Option<Request>> {
@@ -196,13 +224,15 @@ impl<'a> NativeReporting<'a> {
         intent: &ExactRef,
         budget: Option<&CallBudget>,
     ) -> Result<Option<Request>> {
+        let domain = self.caller.coordination.domain.admit()?;
         check_budget(budget)?;
-        self.caller.host.authorize_read(Some(intent))?;
+        domain.callback(|| self.caller.host.authorize_read(Some(intent)))?;
         check_budget(budget)?;
         let result = self
             .journal
             .pending_request(intent, &self.budget_guard(budget)?)?;
         check_budget(budget)?;
+        domain.check()?;
         Ok(result)
     }
     fn replay(
@@ -211,10 +241,11 @@ impl<'a> NativeReporting<'a> {
         guard: &WorkspaceGuard,
         budget: Option<&CallBudget>,
     ) -> Result<Option<MutationResult>> {
+        let domain = self.caller.coordination.domain.admit()?;
         if let Some(budget) = budget {
             budget.check()?;
         }
-        self.caller.host.authorize(request, true)?;
+        domain.callback(|| self.caller.host.authorize(request, true))?;
         if let Some(budget) = budget {
             budget.check()?;
         }
@@ -234,6 +265,7 @@ impl<'a> NativeReporting<'a> {
             budget,
         )?;
         require(!fresh, "binding_mismatch")?;
+        domain.check()?;
         Ok(Some(result))
     }
     pub(super) fn prepare(&self, request: &Request) -> Result<MutationResult> {
@@ -244,6 +276,7 @@ impl<'a> NativeReporting<'a> {
         request: &Request,
         budget: Option<&CallBudget>,
     ) -> Result<MutationResult> {
+        let domain = self.caller.coordination.domain.admit()?;
         check_budget(budget)?;
         require(
             matches!(request.operation, Operation::Prepare(_)),
@@ -254,14 +287,15 @@ impl<'a> NativeReporting<'a> {
             check_budget(budget)?;
             return Ok(result);
         }
-        self.caller.host.authorize(request, false)?;
+        domain.callback(|| self.caller.host.authorize(request, false))?;
         check_budget(budget)?;
         let Operation::Prepare(p) = &request.operation else {
             unreachable!()
         };
         require(self.caller.report(&guard)? == p.report, "source_blocked")?;
         check_budget(budget)?;
-        self.channel.preflight_receive(&p.receive)?;
+        self.channel
+            .preflight_receive_scoped(&p.receive, &domain, budget)?;
         check_budget(budget)?;
         let intent = Intent {
             report: p.report.clone(),
@@ -283,6 +317,7 @@ impl<'a> NativeReporting<'a> {
             )?
             .0;
         check_budget(budget)?;
+        domain.check()?;
         Ok(result)
     }
     pub(super) fn claim(
@@ -304,6 +339,7 @@ impl<'a> NativeReporting<'a> {
         budget: Option<&CallBudget>,
         io: &impl crate::storage::EvidenceIo,
     ) -> Result<(MutationResult, Option<DispatchPermit>)> {
+        let domain = self.caller.coordination.domain.admit()?;
         check_budget(budget)?;
         let Operation::Claim(selector) = &request.operation else {
             return Err(crate::Error("schema_invalid"));
@@ -313,12 +349,12 @@ impl<'a> NativeReporting<'a> {
             check_budget(budget)?;
             return Ok((result, None));
         }
-        self.caller.host.authorize(request, false)?;
+        domain.callback(|| self.caller.host.authorize(request, false))?;
         check_budget(budget)?;
-        let generation = self.caller.host.owner_generation()?;
+        let generation = domain.callback(|| self.caller.host.owner_generation())?;
         check_budget(budget)?;
         schema::id(&generation)?;
-        self.caller.host.current(&generation)?;
+        domain.callback(|| self.caller.host.current(&generation))?;
         check_budget(budget)?;
         let mut intent = self.journal.status(&selector.intent_ref, &guard)?.intent;
         check_budget(budget)?;
@@ -327,7 +363,8 @@ impl<'a> NativeReporting<'a> {
             "source_blocked",
         )?;
         check_budget(budget)?;
-        self.channel.preflight_receive(&intent.receive)?;
+        self.channel
+            .preflight_receive_scoped(&intent.receive, &domain, budget)?;
         check_budget(budget)?;
         let mut secret = [0; 32];
         use ring::rand::SecureRandom;
@@ -364,6 +401,7 @@ impl<'a> NativeReporting<'a> {
             secret.fill(0);
             None
         };
+        domain.check()?;
         Ok((result, permit))
     }
     /// The permit is moved, even if a gate fails. Connecting and all socket I/O
@@ -376,13 +414,14 @@ impl<'a> NativeReporting<'a> {
         selector: &Selector,
         budget: &CallBudget,
     ) -> Result<n::wire::Reply> {
+        let domain = self.caller.coordination.domain.admit()?;
         require(
             permit.channel_identity == self.channel.identity()
                 && permit.caller_identity == self.caller.identity,
             "owner_unavailable",
         )?;
         budget.check()?;
-        self.caller.host.authorize_read(Some(&permit.intent_ref))?;
+        domain.callback(|| self.caller.host.authorize_read(Some(&permit.intent_ref)))?;
         let intent = self
             .journal
             .status(&permit.intent_ref, &budget.guard(&self.caller.root)?)?
@@ -395,18 +434,22 @@ impl<'a> NativeReporting<'a> {
         };
         let claim_ref = reference(Domain::Claim, &permit.claim)?;
         let intent_ref = permit.intent_ref.clone();
-        let result = self
-            .channel
-            .receive(&request, budget, permit, |permit, channel_gate| {
-                self.caller.host.current(&permit.claim.owner_generation)?;
+        let result = self.channel.receive_scoped(
+            &request,
+            budget,
+            permit,
+            |permit, channel_gate| {
+                domain.callback(|| self.caller.host.current(&permit.claim.owner_generation))?;
                 require(
-                    self.caller.host.owner_generation()? == permit.claim.owner_generation,
+                    domain.callback(|| self.caller.host.owner_generation())?
+                        == permit.claim.owner_generation,
                     "owner_unavailable",
                 )?;
-                let owner = self
-                    .caller
-                    .host
-                    .release_snapshot(&permit.claim.owner_generation)?;
+                let owner = domain.callback(|| {
+                    self.caller
+                        .host
+                        .release_snapshot(&permit.claim.owner_generation)
+                })?;
                 let channel = channel_gate()?;
                 let guard = budget.guard(&self.caller.root)?;
                 let current = self.journal.status(&permit.intent_ref, &guard)?.intent;
@@ -420,20 +463,40 @@ impl<'a> NativeReporting<'a> {
                 // Afterwards only captured latch/clock checks may run.
                 let (report, material) = self.caller.snapshot(&guard)?;
                 require(report == current.report, "source_blocked")?;
-                owner.check()?;
+                domain.clock(|| owner.check())?;
                 budget.check()?;
-                let final_now = channel.check(&self.channel, &current.receive)?;
+                let final_now =
+                    channel.check_scoped(&self.channel, &current.receive, &domain, budget)?;
                 require(material.valid_at(final_now), "source_blocked")?;
+                domain.check()?;
                 Ok(())
-            });
+            },
+            &domain,
+        );
+        #[cfg(test)]
+        if let Ok(reply) = &result {
+            if let Some(action) = self.after_receive.borrow_mut().take() {
+                action(reply);
+            }
+        }
+        // Both successful and failed exchanges lose all tail authority on
+        // retirement. `and` preserves an existing transport error unchanged.
+        if let Err(error) = crate::scope_guard::ScopePin::check(&domain) {
+            return result.and(Err(error));
+        }
         // Cancellation/deadline leaves the durable claim fence intact. Never
         // acquire independent settlement locks after a preempted exchange.
         budget.check()?;
         let verified = result.as_ref().ok().and_then(|reply| {
             self.channel
-                .verify_received(&intent, selector, reply, budget)
+                .verify_received_scoped(&intent, selector, reply, budget, &domain)
                 .ok()
         });
+        // Ordinary verification failure remains UNKNOWN, but retirement cannot
+        // be swallowed by .ok() and authorize a journal read or failure append.
+        if let Err(error) = crate::scope_guard::ScopePin::check(&domain) {
+            return result.and(Err(error));
+        }
         let state = if verified.is_some() {
             RecordState::Received
         } else if result.as_ref().is_ok_and(|reply| {
@@ -454,12 +517,17 @@ impl<'a> NativeReporting<'a> {
         budget.check()?;
         let guard = budget.guard(&self.caller.root)?;
         let (revision, time) = self.journal.head(&guard)?;
+        let now = domain.clock(|| {
+            budget.check()?;
+            self.caller.host.now_unix_ms()
+        })?;
+        budget.check()?;
         let record = Request {
             contract: CONTRACT.into(),
             authority_id: intent.receive.sender.controller_authority_id.clone(),
             request_id: format!("dispatch-{}", claim_ref.sha256),
             expected_revision: revision,
-            at_unix_ms: self.caller.host.now_unix_ms()?.max(time),
+            at_unix_ms: now.max(time),
             operation: Operation::Record(RecordOutcome {
                 intent_ref,
                 evidence_ref: verified
@@ -490,10 +558,12 @@ impl<'a> NativeReporting<'a> {
         verified: Option<&VerifiedDeliveryEvidence>,
         budget: &CallBudget,
     ) -> Result<MutationResult> {
+        let domain = self.caller.coordination.domain.admit()?;
         budget.check()?;
         let guard = budget.guard(&self.caller.root)?;
         let result = self.record_with_guard(request, verified, &guard, budget)?;
         budget.check()?;
+        domain.check()?;
         Ok(result)
     }
     fn record_with_guard(
@@ -503,6 +573,7 @@ impl<'a> NativeReporting<'a> {
         guard: &WorkspaceGuard,
         budget: &CallBudget,
     ) -> Result<MutationResult> {
+        let domain = self.caller.coordination.domain.admit()?;
         budget.check()?;
         let Operation::Record(p) = &request.operation else {
             return Err(crate::Error("schema_invalid"));
@@ -510,7 +581,7 @@ impl<'a> NativeReporting<'a> {
         if let Some(result) = self.replay(request, guard, Some(budget))? {
             return Ok(result);
         }
-        self.caller.host.authorize(request, true)?;
+        domain.callback(|| self.caller.host.authorize(request, true))?;
         budget.check()?;
         // Reconcile already published this selected-source proof causally. The
         // controller's explicit Record continuation is data-only, not a new fact.
@@ -532,6 +603,7 @@ impl<'a> NativeReporting<'a> {
                     && retained.receipt.as_ref() == Some(&result.receipt),
                 "binding_mismatch",
             )?;
+            domain.check()?;
             return Ok(result.clone());
         }
         let mut intent = self.journal.status(&p.intent_ref, guard)?.intent;
@@ -555,7 +627,8 @@ impl<'a> NativeReporting<'a> {
             }
         }
         budget.check()?;
-        Ok(self
+        domain.check()?;
+        let result = self
             .journal
             .apply_with_budget(
                 request,
@@ -565,7 +638,10 @@ impl<'a> NativeReporting<'a> {
                 &SystemEvidenceIo,
                 Some(budget),
             )?
-            .0)
+            .0;
+        budget.check()?;
+        domain.check()?;
+        Ok(result)
     }
     /// Explicit N reads only. A new reconcile never settles a pending stage;
     /// exact retained original request data must be resubmitted separately first.
@@ -595,11 +671,12 @@ impl<'a> NativeReporting<'a> {
         budget: &CallBudget,
         io: &impl crate::storage::EvidenceIo,
     ) -> Result<Option<VerifiedDeliveryEvidence>> {
+        let domain = self.caller.coordination.domain.admit()?;
         budget.check()?;
         let Operation::Reconcile(_) = &request.operation else {
             return Err(crate::Error("schema_invalid"));
         };
-        self.caller.host.authorize(request, true)?;
+        domain.callback(|| self.caller.host.authorize(request, true))?;
         budget.check()?;
         let snapshot = {
             let guard = budget.guard(&self.caller.root)?;
@@ -618,10 +695,10 @@ impl<'a> NativeReporting<'a> {
         )?;
         let mut verified = self
             .channel
-            .read_evidence(intent, selector, lookup_id, status_id, budget)?;
+            .read_evidence_scoped(intent, selector, lookup_id, status_id, budget, &domain)?;
         budget.check()?;
         let guard = budget.guard(&self.caller.root)?;
-        self.caller.host.authorize(request, true)?;
+        domain.callback(|| self.caller.host.authorize(request, true))?;
         budget.check()?;
         let result = self.journal.reconcile_commit(
             request,
@@ -643,6 +720,7 @@ impl<'a> NativeReporting<'a> {
         if let Some(evidence) = &mut verified {
             evidence.reconciled = Some((request.clone(), result));
         }
+        domain.check()?;
         Ok(verified)
     }
 }

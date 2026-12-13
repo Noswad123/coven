@@ -1,4 +1,119 @@
 use super::*;
+/// Metadata-only proof of the real Journal history consumer. No Run or worker.
+pub(crate) fn controlled_retired_history_consumer(
+    root: &Path,
+    proof: k::LinkedSelectionProof,
+    retire: Box<dyn FnOnce()>,
+) -> Result<()> {
+    struct Retained {
+        proof: RefCell<Option<k::LinkedSelectionProof>>,
+        retire: RefCell<Option<Box<dyn FnOnce()>>>,
+        calls: Rc<Cell<usize>>,
+    }
+    impl super::super::selection::LinkedHistorySource for Retained {
+        fn history(
+            &self,
+            _: &super::super::selection::SelectedPlanLineage,
+            _: &WorkspaceGuard,
+            _: &ControlUnit,
+        ) -> Result<k::LinkedSelectionProof> {
+            self.calls.set(self.calls.get() + 1);
+            let proof = self
+                .proof
+                .borrow_mut()
+                .take()
+                .ok_or(crate::Error("retained_history_spent"))?;
+            self.retire.borrow_mut().take().unwrap()();
+            assert_eq!(
+                proof.selection_records().err().unwrap().code(),
+                "scope_guard_retired"
+            );
+            Ok(proof)
+        }
+    }
+    let scope = proof.scope().clone();
+    let revision = proof
+        .selection_records()?
+        .ok_or(crate::Error("retained_history_unqualified"))?
+        .2;
+    let mut old = plan(root);
+    old.batch_ref = scope.old_batch_ref.clone();
+    old.authorized_batch_vector_ref = scope.old_vector_ref.clone();
+    for pin in &scope.unaffected {
+        let role = old
+            .roles
+            .iter_mut()
+            .find(|r| r.caller.assignment_id == pin.role.caller.assignment_id)
+            .unwrap();
+        role.caller = pin.role.caller.clone();
+        role.ticket_ref = pin.role.task_ref.clone();
+        role.ticket_revision = pin.ticket_revision;
+        role.scope_ref = pin.scope_ref.clone();
+        role.source_basis_ref = pin.role.source_constraints_ref.clone();
+    }
+    old.roles
+        .iter_mut()
+        .find(|r| r.caller.assignment_id == scope.predecessor.assignment_id)
+        .unwrap()
+        .caller = scope.predecessor.clone();
+    let mut next = old.clone();
+    next.batch_ref = scope.new_batch_ref.clone();
+    next.authorized_batch_vector_ref = scope.new_vector_ref.clone();
+    next.selection_authority_ref = rf("retained-history-selection");
+    let changed = next
+        .roles
+        .iter_mut()
+        .find(|r| r.caller == scope.predecessor)
+        .unwrap();
+    changed.caller = scope.replacement.clone();
+    changed.keys = RoleKeys {
+        reserve: "retained-new-reserve".into(),
+        admit: "retained-new-admit".into(),
+        cancel: "retained-new-cancel".into(),
+    };
+    next.roles.sort_by(|a, b| a.caller.cmp(&b.caller));
+    let source = FixtureSelectionSource(vec![old.clone(), next.clone()]);
+    let edge = source.lineage();
+    let count = Rc::new(Cell::new(0));
+    let history = Rc::new(Retained {
+        proof: RefCell::new(Some(proof)),
+        retire: RefCell::new(Some(retire)),
+        calls: count.clone(),
+    });
+    let inventory = tempfile::tempdir().unwrap();
+    let journal = Journal::new(TrustedControllerCaller::controlled_linked(
+        root,
+        inventory.path(),
+        vec![old, next.clone()],
+        vec![source.lineage()],
+        Some(history),
+        true,
+    )?);
+    let request = Request {
+        contract: CONTRACT.into(),
+        authority_id: next.authority_id.clone(),
+        request_id: "retained-history-data".into(),
+        expected_revision: 0,
+        at_unix_ms: 10,
+        operation: Operation::Run,
+        payload: RequestPayload::Run(PlanSelector {
+            plan_ref: reference(Domain::Plan, &next)?,
+        }),
+    };
+    let (mut record, _) = starting(&next, request)?;
+    record
+        .checkpoint
+        .roles
+        .iter_mut()
+        .find(|r| r.caller == scope.replacement)
+        .unwrap()
+        .assignment_revision = revision;
+    let unit = ControlUnit::metadata()?;
+    let guard = unit.guard(root)?;
+    let result = journal.test_history_selection(&edge, &record, &guard, &unit);
+    assert_eq!(count.get(), 1);
+    result
+}
 use crate::coordination::native::{self as k, EffectBudget};
 use crate::team_controller::selection::{PlanEdge, SelectedPlanLineage, TrustedSelectionHost};
 use std::{cell::RefCell, rc::Rc, sync::atomic::AtomicBool};
@@ -497,7 +612,7 @@ pub(crate) fn exercise_linked_transition(
                 )
                 .expect("setup did not finish the actual K linked history before DATA recovery");
             assert!(
-                proof.selection_records().is_some(),
+                proof.selection_records().unwrap().is_some(),
                 "setup did not reach both K mutators before DATA recovery"
             );
             drop(history_guard);

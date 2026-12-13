@@ -211,6 +211,7 @@ pub(crate) trait SemanticAuthority {
     }
 }
 struct SemanticGrant {
+    scope: std::sync::Arc<super::authority_domain::AssociationPin>,
     root: PathBuf,
     workspace: Workspace,
     root_identity: crate::native_profile::FileIdentity,
@@ -218,6 +219,35 @@ struct SemanticGrant {
     batch_ref: ExactRef,
     operator_ref: ExactRef,
     host: Box<dyn SemanticAuthority>,
+}
+impl SemanticGrant {
+    fn capture(
+        scope: std::sync::Arc<super::authority_domain::AssociationPin>,
+        guard: &WorkspaceGuard,
+        caller: &TrustedCoordinationCaller,
+        batch_ref: ExactRef,
+        operator_ref: ExactRef,
+        host: Box<dyn SemanticAuthority>,
+    ) -> crate::Result<Self> {
+        caller.binding(guard)?;
+        batch_ref.validate()?;
+        operator_ref.validate()?;
+        require(
+            caller.batch(&batch_ref).is_some() && scope.matches(caller.domain.raw_pin()),
+            "unauthorized",
+        )?;
+        scope.check()?;
+        Ok(Self {
+            scope,
+            root: caller.root.clone(),
+            workspace: caller.workspace.clone(),
+            root_identity: caller.root_identity.clone(),
+            authority: caller.authority.clone(),
+            batch_ref,
+            operator_ref,
+            host,
+        })
+    }
 }
 macro_rules! grant {
     ($name:ident) => {
@@ -230,19 +260,15 @@ macro_rules! grant {
                 operator_ref: ExactRef,
                 host: Box<dyn SemanticAuthority>,
             ) -> crate::Result<Self> {
-                caller.binding(guard)?;
-                batch_ref.validate()?;
-                operator_ref.validate()?;
-                require(caller.batch(&batch_ref).is_some(), "unauthorized")?;
-                Ok(Self(SemanticGrant {
-                    root: caller.root.clone(),
-                    workspace: caller.workspace.clone(),
-                    root_identity: caller.root_identity.clone(),
-                    authority: caller.authority.clone(),
+                let scope = caller.domain.admit()?;
+                Ok(Self(SemanticGrant::capture(
+                    scope,
+                    guard,
+                    caller,
                     batch_ref,
                     operator_ref,
                     host,
-                }))
+                )?))
             }
         }
     };
@@ -251,6 +277,31 @@ grant!(TrustedContributionReview);
 grant!(TrustedIndependentReview);
 grant!(TrustedHumanDecision);
 grant!(TrustedRunOwner);
+#[cfg(all(test, target_os = "linux"))]
+impl TrustedContributionReview {
+    pub(super) fn provision_consume(
+        guard: &WorkspaceGuard,
+        caller: &TrustedCoordinationCaller,
+        request: &Request,
+        batch_ref: ExactRef,
+        operator_ref: ExactRef,
+        host: Box<dyn SemanticAuthority>,
+        budget: &super::controller::EffectBudget,
+    ) -> crate::Result<Self> {
+        caller.domain.require_original_budget(budget)?;
+        let scope = caller.domain.admit_consume(request)?;
+        let grant = Self(SemanticGrant::capture(
+            scope,
+            guard,
+            caller,
+            batch_ref,
+            operator_ref,
+            host,
+        )?);
+        SemanticAuthorization::Consume(&grant).authorize(request, caller)?;
+        Ok(grant)
+    }
+}
 #[derive(Clone, Copy)]
 pub(crate) enum SemanticAuthorization<'a> {
     Consume(&'a TrustedContributionReview),
@@ -264,14 +315,21 @@ impl SemanticAuthorization<'_> {
         r: &Request,
         caller: &TrustedCoordinationCaller,
     ) -> crate::Result<super::controller::SemanticSnapshot> {
+        let pin = caller.domain.admit_semantic(r)?;
+        self.grant().scope.check()?;
         require(
             r.contract == CONTRACT && r.authority_id == caller.authority,
             "controller_semantic_binding",
         )?;
         self.authorize(r, caller)?;
-        let identity = self.grant().host.controller_identity()?;
-        let snapshot = self.grant().host.controller_snapshot(r)?;
+        let identity = caller
+            .domain
+            .callback(|| self.grant().host.controller_identity())?;
+        let snapshot = caller
+            .domain
+            .callback(|| self.grant().host.controller_snapshot(r))?;
         snapshot.bind(r, identity)?;
+        pin.check()?;
         Ok(snapshot)
     }
     fn grant(&self) -> &SemanticGrant {
@@ -283,7 +341,13 @@ impl SemanticAuthorization<'_> {
         }
     }
     pub fn authorize(&self, r: &Request, caller: &TrustedCoordinationCaller) -> crate::Result<()> {
+        let pin = caller.domain.admit_semantic(r)?;
         let g = self.grant();
+        g.scope.check()?;
+        require(
+            g.scope.matches(caller.domain.raw_pin()),
+            "selected_domain_binding",
+        )?;
         require(
             matches!(
                 (self, &r.control),
@@ -297,7 +361,9 @@ impl SemanticAuthorization<'_> {
                 && g.authority == r.authority_id,
             "unauthorized",
         )?;
-        g.host.authorize(r)
+        let result = caller.domain.callback(|| g.host.authorize(r));
+        pin.check()?;
+        result
     }
     pub fn operator(&self) -> &ExactRef {
         &self.grant().operator_ref
@@ -324,6 +390,14 @@ pub(crate) struct InventoryRequirement<'a> {
     pub inert_temps: usize,
 }
 pub(crate) trait InventoryHost {
+    /// Original-owner selected descriptors, not paths discovered by scanning.
+    /// Called only after complete legacy inventory validation under its guard.
+    #[cfg(all(test, target_os = "linux"))]
+    fn original_owned_files(
+        &self,
+    ) -> crate::Result<Vec<super::positive_inventory::OriginalOwnedFile>> {
+        Err(crate::Error("candidate_original_inventory_unsupported"))
+    }
     /// Validate a COMPLETE inventory against durable selected host records and
     /// verified causal history. Absence/uncertainty MUST fail closed. This is not
     /// satisfied by returning the supplied process-local counts unchanged.
@@ -355,13 +429,16 @@ pub(crate) trait InventoryHost {
 /// let _: TrustedCoordinationCaller = serde_json::from_str("{}").unwrap();
 /// ```
 pub struct TrustedCoordinationCaller {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) candidate_hooks: Option<std::rc::Rc<dyn super::positive_publisher::PositiveHooks>>,
+    pub(crate) domain: std::sync::Arc<super::authority_domain::DomainCapability>,
     pub(super) root: PathBuf,
     pub(super) workspace: Workspace,
     pub(super) root_identity: crate::native_profile::FileIdentity,
     pub(super) authority: String,
     pub(super) batches: Vec<SelectedBatchAuthority>,
-    pub(super) host: Box<dyn CoordinationHost>,
-    pub(super) inventory: Box<dyn InventoryHost>,
+    pub(super) host: super::authority_callbacks::DomainHost,
+    pub(super) inventory: super::authority_callbacks::DomainInventory,
     pub(super) budget: ArtifactBudget,
     #[cfg(unix)]
     pub(super) journal_directory:
@@ -391,21 +468,53 @@ pub(super) fn root_identity(
     }
 }
 impl TrustedCoordinationCaller {
+    pub(super) fn admit_native(
+        &self,
+    ) -> super::types::NativeResult<std::sync::Arc<super::authority_domain::AssociationPin>> {
+        self.admit_native_in(None)
+    }
+    pub(super) fn admit_native_in(
+        &self,
+        budget: Option<&super::controller::EffectBudget>,
+    ) -> super::types::NativeResult<std::sync::Arc<super::authority_domain::AssociationPin>> {
+        let check = || {
+            budget
+                .map_or(Ok(()), |budget| budget.check())
+                .map_err(|_| super::types::Error::new(super::types::Reason::StorageUncertain))
+        };
+        check()?;
+        let pin = self.domain.admit().map_err(|error| {
+            #[cfg(all(test, target_os = "linux"))]
+            if let Some(hooks) = &self.candidate_hooks {
+                hooks.public_admission_denied(error.code());
+            }
+            let _ = error;
+            super::types::Error::new(super::types::Reason::Unauthorized)
+        })?;
+        check()?;
+        Ok(pin)
+    }
     pub(crate) fn controller_queue_scope(
         &self,
         guard: &WorkspaceGuard,
         workspace: &Workspace,
         authority: &str,
     ) -> crate::Result<()> {
+        let pin = self.domain.admit()?;
         self.binding(guard)?;
         require(
             &self.workspace == workspace && self.authority == authority,
             "dispatcher_queue_scope",
         )?;
-        self.host.authorize_read(&self.authority)
+        self.host.authorize_read(&self.authority)?;
+        pin.check()
     }
+    /// Domain, authority, workspace, batches, callbacks, inventory and budget are
+    /// separate mandatory bindings; none is inferred from another's labels.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn provision(
         guard: &WorkspaceGuard,
+        domain: super::authority_domain::DomainCapability,
         authority: String,
         workspace: Workspace,
         batches: Vec<SelectedBatchAuthority>,
@@ -413,6 +522,8 @@ impl TrustedCoordinationCaller {
         inventory: Box<dyn InventoryHost>,
         budget: ArtifactBudget,
     ) -> crate::Result<Self> {
+        let pin = domain.admit()?;
+        domain.binding(guard.root(), &workspace, &authority)?;
         guard.validate_for(guard.root())?;
         crate::coordination::codec::id(&serde_json::json!(authority))?;
         workspace.validate()?;
@@ -430,22 +541,29 @@ impl TrustedCoordinationCaller {
             "binding_mismatch",
         )?;
         budget.inventory(guard)?;
+        let domain = std::sync::Arc::new(domain);
         let s = Self {
+            #[cfg(all(test, target_os = "linux"))]
+            candidate_hooks: None,
+            host: super::authority_callbacks::DomainHost::new(host, domain.clone(), budget.clone()),
+            inventory: super::authority_callbacks::DomainInventory::new(inventory, domain.clone()),
+            domain,
             root: guard.root().to_owned(),
             workspace,
             root_identity: root_identity(guard.root())?,
             authority,
             batches,
-            host,
-            inventory,
             budget,
             #[cfg(unix)]
             journal_directory: None,
         };
         s.binding(guard)?;
+        pin.check()?;
         Ok(s)
     }
     pub(super) fn binding(&self, guard: &WorkspaceGuard) -> crate::Result<()> {
+        self.domain
+            .binding(&self.root, &self.workspace, &self.authority)?;
         guard.validate_for(&self.root)?;
         let view = crate::ledger::read(&self.root)?.ok_or(crate::Error("authority_unknown"))?;
         require(
@@ -466,6 +584,7 @@ impl TrustedCoordinationCaller {
         directory: super::directory::EnrolledJournalDirectory,
         budget: &super::controller::EffectBudget,
     ) -> crate::Result<()> {
+        let domain = self.domain.admit()?;
         budget.check()?;
         require(
             self.journal_directory.is_none(),
@@ -477,15 +596,16 @@ impl TrustedCoordinationCaller {
         budget.check()?;
         self.journal_directory = Some(std::sync::Arc::new(directory));
         self.qualify_directory_callbacks();
-        Ok(())
+        domain.check()
     }
     #[cfg(unix)]
     pub(super) fn qualify_directory_host(&mut self) {
         if let Some(directory) = &self.journal_directory {
-            let base = std::mem::replace(&mut self.host, Box::new(super::directory::Unavailable));
-            self.host = Box::new(super::directory::DirectoryHost {
-                base,
-                directory: directory.clone(),
+            self.host.map_inner(|base| {
+                Box::new(super::directory::DirectoryHost {
+                    base,
+                    directory: directory.clone(),
+                })
             });
         }
     }
@@ -493,11 +613,11 @@ impl TrustedCoordinationCaller {
     pub(super) fn qualify_directory_callbacks(&mut self) {
         self.qualify_directory_host();
         if let Some(directory) = &self.journal_directory {
-            let base =
-                std::mem::replace(&mut self.inventory, Box::new(super::directory::Unavailable));
-            self.inventory = Box::new(super::directory::DirectoryInventory {
-                base,
-                directory: directory.clone(),
+            self.inventory.map_inner(|base| {
+                Box::new(super::directory::DirectoryInventory {
+                    base,
+                    directory: directory.clone(),
+                })
             });
         }
     }

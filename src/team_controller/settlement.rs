@@ -220,7 +220,8 @@ impl SettledScope<'_> {
             )
             .map_err(|_| crate::Error("dispatcher_native_history_changed"))?;
         self.reads.check()?;
-        self.unit.check()
+        self.unit.check()?;
+        self.native.check_domain()
     }
     pub(super) fn validate_for(&self, store: &FenceStore) -> Result<usize> {
         require(

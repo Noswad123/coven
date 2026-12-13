@@ -134,6 +134,10 @@ pub(crate) fn exercise_current_cancel(
 #[cfg(all(test, unix))]
 pub(crate) use budget::ControlUnit;
 #[cfg(all(test, unix))]
+pub(crate) use host::AuthenticatedSelectionSeal;
+#[cfg(all(test, unix))]
+pub(crate) use host::receive_selected_domain;
+#[cfg(all(test, unix))]
 pub(crate) fn controlled_cleanup_bound() -> std::time::Duration {
     budget::cleanup_bound()
 }
@@ -168,4 +172,6 @@ pub(crate) use tests::normal::prepare_dispatcher_selection_with_linked;
 #[cfg(all(test, unix))]
 pub(crate) use tests::normal::{NormalSelection, exercise_owned_normal_selected};
 #[cfg(all(test, unix))]
-pub(crate) use tests::{controlled_native_entry, exercise_owned_normal};
+pub(crate) use tests::rework::controlled_retired_history_consumer;
+#[cfg(all(test, unix))]
+pub(crate) use tests::{controlled_native_entry, controlled_native_program, exercise_owned_normal};

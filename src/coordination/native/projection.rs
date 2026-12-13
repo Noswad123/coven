@@ -134,9 +134,12 @@ pub(super) fn project_with_window(
                                     == serde_json::json!(check.decision_refs)
                                 && *live.resolved.manifest_ref() == check.source_manifest_ref =>
                         {
-                            let valid = live
-                                .resolver
-                                .validate(live.resolved, live.check, q.now_unix_ms)
+                            let valid = caller
+                                .domain
+                                .callback(|| {
+                                    live.resolver
+                                        .validate(live.resolved, live.check, q.now_unix_ms)
+                                })
                                 .is_ok();
                             sources.row_validated(&pin.role.caller, s.revision, valid);
                             if !valid {

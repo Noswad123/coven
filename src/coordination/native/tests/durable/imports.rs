@@ -423,11 +423,13 @@ fn install_with_store(d: &mut DurableFixture, create: bool, store: Option<Artifa
     let consent =
         (!runtime["admit_request"].is_null()).then(|| Consent(runtime["admit_request"].clone()));
     let store = store.or_else(|| restore_store(d));
-    caller.host = Box::new(ImportHost {
-        base: caller.host,
-        profiles,
-        store: store.map(RefCell::new),
-        consent,
+    caller.host.map_inner(|base| {
+        Box::new(ImportHost {
+            base,
+            profiles,
+            store: store.map(RefCell::new),
+            consent,
+        })
     });
     d.f.engine = NativeCoordination::provision(caller);
 }
@@ -439,6 +441,7 @@ fn dummy_caller(d: &DurableFixture) -> TrustedCoordinationCaller {
     let guard = WorkspaceGuard::existing(d.f.dir.path(), Duration::ZERO).unwrap();
     TrustedCoordinationCaller::provision(
         &guard,
+        old.domain.fork().unwrap(),
         old.authority.clone(),
         old.workspace.clone(),
         old.batches.clone(),
@@ -642,9 +645,13 @@ pub(super) fn verify_raw(
     check_leaf(&disk.root, &publication["leaf"])?;
     Ok((bytes, 1, bytes))
 }
-struct RawOwner(DiskInventory);
+struct RawOwner(DiskInventory, crate::scope_guard::ScopePin);
 impl RawInventoryHost for RawOwner {
-    fn validate_owned(&self, r: &RawOwnershipRequirement<'_>) -> crate::Result<()> {
+    fn validate_owned(
+        &self,
+        r: &RawOwnershipRequirement<'_>,
+    ) -> crate::Result<native_sources::artifacts::OwnedArtifactStore> {
+        self.1.check()?;
         let catalog = self.0.catalog()?;
         let evidence = self.0.evidence()?;
         let selected = &catalog["raw_selection"];
@@ -666,7 +673,8 @@ impl RawInventoryHost for RawOwner {
                 && r.leaves[0].committed
                 && published["durable"] == true,
             "owner_raw_restoration",
-        )
+        )?;
+        native_sources::artifacts::OwnedArtifactStore::trusted_approve(r, &self.1)
     }
 }
 fn restore_store(d: &DurableFixture) -> Option<ArtifactStore> {
@@ -724,7 +732,8 @@ fn restore_store(d: &DurableFixture) -> Option<ArtifactStore> {
             }],
             history.tip.as_ref().unwrap(),
             d.f.budget.clone(),
-            &RawOwner(d.disk.clone()),
+            &d.f.selected_domain.pin().unwrap(),
+            &RawOwner(d.disk.clone(), d.f.selected_domain.pin().unwrap()),
         )
         .unwrap(),
     )
@@ -801,7 +810,7 @@ fn result_scenario(d: &mut DurableFixture) {
         json!({"id":seal["result"]["id"],"sha256":seal["result"]["sha256"]}),
     )
     .unwrap();
-    let store = ArtifactStore::provision(
+    let store = ArtifactStore::provision_guarded(
         &guard,
         d.f.engine.caller().workspace.clone(),
         "import-result",
@@ -810,6 +819,7 @@ fn result_scenario(d: &mut DurableFixture) {
             bytes: body.len(),
         }],
         d.f.budget.clone(),
+        d.f.selected_domain.pin().unwrap(),
     )
     .unwrap();
     let directory = "state/coordination-native-v1/raw-import-result";
@@ -951,7 +961,8 @@ fn result_raw_transfer_and_all_three_stable_kinds_restart_original_record() {
                         }],
                         &tip,
                         d.f.budget.clone(),
-                        &RawOwner(d.disk.clone())
+                        &d.f.selected_domain.pin().unwrap(),
+                        &RawOwner(d.disk.clone(), d.f.selected_domain.pin().unwrap())
                     )
                     .is_err()
                 );
@@ -1019,6 +1030,63 @@ fn result_raw_transfer_and_all_three_stable_kinds_restart_original_record() {
             d.f.progress().attempts[0].observation.as_ref().unwrap()["terminal_cause"],
             "completed"
         );
+    }
+}
+
+#[test]
+fn selected_domain_genuine_fresh_and_confirmed_imports_deny_before_native_or_io() {
+    for confirmed in [false, true] {
+        let mut d = DurableFixture::new(false);
+        install(&mut d, true);
+        d.initialize();
+        let declaration = d.f.declare("c", 2, 10);
+        d.apply(&declaration);
+        prepare(&mut d, "c", 4);
+        let header = header(&d, "domain-import", "c", 6);
+        let evidence = proof(&d, "receipt", "c", 10);
+        if confirmed {
+            assert_eq!(
+                import(
+                    &mut d,
+                    header.clone(),
+                    &evidence,
+                    &storage::SystemEvidenceIo
+                )
+                .unwrap()
+                .durability,
+                Durability::Committed
+            );
+        }
+        let root = d.f.dir.path().to_owned();
+        let before = snapshot(&root);
+        let usage = d.f.usage();
+        let owner = d.f.selected_domain;
+        drop(owner);
+        let io =
+            crate::coordination::native::tests::controller_support::DomainCountIo(Cell::new(0));
+        assert_eq!(
+            d.f.engine
+                .import_with(header.clone(), &evidence, &io)
+                .unwrap_err()
+                .reason,
+            Reason::Unauthorized
+        );
+        let budget = crate::coordination::native::EffectBudget::new(
+            std::time::Instant::now() + Duration::from_secs(3),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert_eq!(
+            d.f.engine
+                .controller_import_with(header, &evidence, &budget, &io)
+                .unwrap_err()
+                .reason,
+            Reason::Unauthorized
+        );
+        assert_eq!(io.0.get(), 0);
+        let guard = WorkspaceGuard::existing(&root, Duration::ZERO).unwrap();
+        assert_eq!(d.f.budget.inventory(&guard).unwrap(), usage);
+        assert_eq!(snapshot(&root), before);
     }
 }
 
@@ -1468,15 +1536,16 @@ fn import_capability_identity_is_pinned_after_inventory_for_new_and_historical_k
                 .profile_ref()
         );
         let selected = Rc::new(Cell::new(false));
-        caller.host = Box::new(SwitchingHost {
-            base: caller.host,
-            twin,
-            selected: selected.clone(),
+        caller.host.map_inner(|base| {
+            Box::new(SwitchingHost {
+                base,
+                twin,
+                selected: selected.clone(),
+            })
         });
-        caller.inventory = Box::new(SwitchingInventory {
-            base: caller.inventory,
-            selected,
-        });
+        caller
+            .inventory
+            .map_inner(|base| Box::new(SwitchingInventory { base, selected }));
         d.f.engine = NativeCoordination::provision(caller);
         let before = snapshot(d.f.dir.path());
         let counts = d.f.usage();

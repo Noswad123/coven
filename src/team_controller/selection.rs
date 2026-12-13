@@ -180,7 +180,7 @@ impl SelectionStage<'_> {
     ) -> Result<()> {
         self.edge.matches_scope(self.proof.scope())?;
         require(
-            self.proof.selection_records().is_none(),
+            self.proof.selection_records()?.is_none(),
             "team_controller_selection_binding",
         )?;
         self.proof

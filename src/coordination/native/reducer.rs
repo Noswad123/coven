@@ -721,9 +721,13 @@ pub(super) fn selected_checks_captured<'a>(
         resolved: selected.resolved,
         check: selected.check,
     });
-    selected
-        .resolver
-        .validate(selected.resolved, selected.check, r.at_unix_ms)
+    caller
+        .domain
+        .callback(|| {
+            selected
+                .resolver
+                .validate(selected.resolved, selected.check, r.at_unix_ms)
+        })
         .map_err(|_| Reason::SourceBlocked)?;
     let manifest = selected.resolved.manifest();
     let packet = selected.resolved.packet();

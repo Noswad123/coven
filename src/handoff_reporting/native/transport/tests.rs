@@ -449,29 +449,48 @@ struct LiveReportingHost {
     release: std::rc::Rc<super::super::release::ReleaseAuthority>,
     clock_hook: SourceHook,
     authorizations: std::rc::Rc<std::cell::Cell<usize>>,
+    eye: Option<crate::coordination::native::ReportingClock>,
 }
 impl super::super::service::ReportingHost for LiveReportingHost {
     fn release_snapshot(&self, generation: &str) -> Result<super::super::release::ReleaseSnapshot> {
+        if let Some(eye) = &self.eye {
+            eye.observe_callback();
+        }
         self.current(generation)?;
         self.release.snapshot()
     }
     fn now_unix_ms(&self) -> Result<u64> {
+        if let Some(eye) = &self.eye {
+            eye.observe_callback();
+        }
         if let Some(action) = self.clock_hook.borrow_mut().take() {
             action();
         }
         Ok(self.now.get())
     }
     fn authorize(&self, _: &types::Request, _: bool) -> Result<()> {
+        if let Some(eye) = &self.eye {
+            eye.observe_callback();
+        }
         self.authorizations.set(self.authorizations.get() + 1);
         Ok(())
     }
     fn authorize_read(&self, _: Option<&ExactRef>) -> Result<()> {
+        if let Some(eye) = &self.eye {
+            eye.observe_callback();
+        }
         Ok(())
     }
     fn owner_generation(&self) -> Result<String> {
+        if let Some(eye) = &self.eye {
+            eye.observe_callback();
+        }
         Ok(self.generation.borrow().clone())
     }
     fn current(&self, generation: &str) -> Result<()> {
+        if let Some(eye) = &self.eye {
+            eye.observe_callback();
+        }
         require(*self.generation.borrow() == generation, "owner_unavailable")
     }
 }
@@ -483,23 +502,43 @@ struct LiveChannelHost {
     release: std::rc::Rc<super::super::release::ReleaseAuthority>,
     receive_hook: ReceiveHook,
     source_hook: SourceHook,
+    after_source: SourceHook,
+    source_reads: std::rc::Rc<std::cell::Cell<usize>>,
+    eye: Option<crate::coordination::native::ReportingClock>,
+    readiness: std::rc::Rc<std::cell::Cell<bool>>,
 }
 type ReceiveHook = std::rc::Rc<std::cell::RefCell<Option<(usize, Box<dyn FnMut()>)>>>;
 type SourceHook = std::rc::Rc<std::cell::RefCell<Option<Box<dyn FnOnce()>>>>;
 impl ChannelHost for LiveChannelHost {
     fn release_snapshot(&self) -> Result<super::super::release::ReleaseSnapshot> {
+        if let Some(eye) = &self.eye {
+            eye.observe_callback();
+        }
+        self.readiness.set(true);
         self.release.snapshot()
     }
     fn now_unix_ms(&self) -> Result<u64> {
+        if let Some(eye) = &self.eye {
+            eye.observe_callback();
+        }
         Ok(self.now.get())
     }
     fn current(&self, _: &ChannelSelection, _: u64) -> Result<()> {
+        if let Some(eye) = &self.eye {
+            eye.observe_callback();
+        }
         Ok(())
     }
     fn consent(&self, _: &Receive) -> Result<&ConsentRecord> {
+        if let Some(eye) = &self.eye {
+            eye.observe_callback();
+        }
         Ok(&self.consent)
     }
     fn read_authority(&self, _: &Selector) -> Result<&ReadAuthority> {
+        if let Some(eye) = &self.eye {
+            eye.observe_callback();
+        }
         Ok(&self.read)
     }
     fn authorize_receive(
@@ -509,6 +548,9 @@ impl ChannelHost for LiveChannelHost {
         _: &ConsentRecord,
         _: u64,
     ) -> Result<()> {
+        if let Some(eye) = &self.eye {
+            eye.observe_callback();
+        }
         let action = {
             let mut hook = self.receive_hook.borrow_mut();
             if let Some((remaining, _)) = hook.as_mut() {
@@ -532,17 +574,27 @@ impl ChannelHost for LiveChannelHost {
         _: &ReadAuthority,
         _: u64,
     ) -> Result<()> {
+        if let Some(eye) = &self.eye {
+            eye.observe_callback();
+        }
         Ok(())
     }
     fn approve_source(&self, selection: &ChannelSelection) -> Result<()> {
+        if let Some(eye) = &self.eye {
+            eye.observe_callback();
+        }
         require(selection.origin == Origin::Controlled, "source_unqualified")
     }
     fn delivery_source(&self, _: &ChannelSelection, _: &Selector) -> Result<DeliverySource> {
+        if let Some(eye) = &self.eye {
+            eye.observe_callback();
+        }
+        self.source_reads.set(self.source_reads.get() + 1);
         if let Some(action) = self.source_hook.borrow_mut().take() {
             action();
         }
         let v = n::parse_json(&crate::read_fs::read_regular(&self.source, MIB)?)?;
-        Ok(DeliverySource {
+        let source = DeliverySource {
             receipt: serde_json::from_value(v["receipt"].clone())?,
             status: serde_json::from_value(v["status"].clone())?,
             request_message: serde_json::from_value(v["message"].clone())?,
@@ -553,7 +605,11 @@ impl ChannelHost for LiveChannelHost {
                 sequence: v["events"][index]["sequence"].as_u64().unwrap(),
                 payload: v["events"][index]["payload"].clone(),
             }),
-        })
+        };
+        if let Some(action) = self.after_source.borrow_mut().take() {
+            action();
+        }
+        Ok(source)
     }
 }
 
@@ -599,8 +655,41 @@ impl crate::storage::EvidenceIo for ReconcileIo {
         Ok(())
     }
 }
+/// Explicit test-only byte inspection, never an ownership/admission factory.
+fn reporting_files(
+    root: &Path,
+    owner: &Path,
+) -> std::collections::BTreeMap<(String, std::ffi::OsString), Vec<u8>> {
+    let mut snapshot = std::collections::BTreeMap::new();
+    let mut total = 0usize;
+    for (label, directory) in [
+        ("journal", root.join(DIRECTORY)),
+        ("ownership", owner.to_owned()),
+    ] {
+        for entry in fs::read_dir(directory).unwrap().take(275) {
+            let entry = entry.unwrap();
+            let metadata = fs::symlink_metadata(entry.path()).unwrap();
+            assert!(metadata.is_file() && !metadata.file_type().is_symlink());
+            let data = crate::read_fs::read_regular(&entry.path(), 16 * MIB).unwrap();
+            total += data.len();
+            assert!(total <= 32 * MIB && snapshot.len() < 274);
+            assert!(
+                snapshot
+                    .insert((label.into(), entry.file_name()), data)
+                    .is_none()
+            );
+        }
+    }
+    snapshot
+}
 fn run_delivery(mode: u8) {
-    if matches!(mode, 20..=22) {
+    if matches!(mode, 76..=79) {
+        crate::coordination::native::ReportingClock::with_controlled_fixture(
+            |root, caller, query, workspace, clock| {
+                run_fixture_domain(mode, root, caller, query, workspace, None, Some(clock));
+            },
+        );
+    } else if matches!(mode, 20..=22) {
         crate::coordination::native::with_reporting_temporal_fixture(
             |root, caller, query, workspace, clock| {
                 run_temporal_fixture(mode, root, caller, query, workspace, clock)
@@ -629,6 +718,17 @@ fn run_fixture(
     query: Vec<u8>,
     workspace: Workspace,
     temporal: Option<crate::coordination::native::ReportingClock>,
+) {
+    run_fixture_domain(mode, root, caller, query, workspace, temporal, None);
+}
+fn run_fixture_domain(
+    mode: u8,
+    root: &Path,
+    caller: &crate::coordination::native::TrustedCoordinationCaller,
+    query: Vec<u8>,
+    workspace: Workspace,
+    temporal: Option<crate::coordination::native::ReportingClock>,
+    domain_clock: Option<crate::coordination::native::ReportingClock>,
 ) {
     use crate::handoff_reporting::native::{
         journal::KnownOwnership,
@@ -860,9 +960,34 @@ fn run_fixture(
         .map(|c| c.now.clone())
         .unwrap_or_else(|| std::rc::Rc::new(std::cell::Cell::new(1100)));
     let owner_release = super::super::release::ReleaseAuthority::controlled(now.clone());
-    let channel_release = super::super::release::ReleaseAuthority::controlled(now.clone());
+    let readiness = std::rc::Rc::new(std::cell::Cell::new(false));
+    let final_clocks = std::rc::Rc::new(std::cell::Cell::new(0));
+    let final_samples = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let channel_release = if mode == 76 {
+        let control = domain_clock.as_ref().unwrap();
+        let (control, ready, calls) = (control.clone(), readiness.clone(), final_clocks.clone());
+        super::super::release::ReleaseAuthority::controlled_with_sample_hook(
+            now.clone(),
+            Box::new(move || {
+                calls.set(calls.get() + 1);
+                if calls.get() == 2 {
+                    assert!(
+                        ready.get(),
+                        "actual receive readiness must precede the final clock"
+                    );
+                    control.retire_selected_domain().unwrap();
+                    control.final_sampled.set(true);
+                }
+            }),
+            final_samples.clone(),
+        )
+    } else {
+        super::super::release::ReleaseAuthority::controlled(now.clone())
+    };
     let receive_hook: ReceiveHook = Default::default();
     let source_hook: SourceHook = Default::default();
+    let after_source: SourceHook = Default::default();
+    let source_reads = std::rc::Rc::new(std::cell::Cell::new(0));
     let clock_hook: SourceHook = Default::default();
     let channel = SelectedChannel::provision(
         selection,
@@ -874,6 +999,10 @@ fn run_fixture(
             release: channel_release,
             receive_hook: receive_hook.clone(),
             source_hook: source_hook.clone(),
+            after_source: after_source.clone(),
+            source_reads: source_reads.clone(),
+            eye: domain_clock.clone(),
+            readiness: readiness.clone(),
         }),
     )
     .unwrap();
@@ -893,10 +1022,11 @@ fn run_fixture(
             release: owner_release.clone(),
             clock_hook: clock_hook.clone(),
             authorizations: authorizations.clone(),
+            eye: domain_clock.clone(),
         }),
     )
     .unwrap();
-    let reporting = NativeReporting::provision(ownership, reporting_caller, channel);
+    let mut reporting = NativeReporting::provision(ownership, reporting_caller, channel);
     let mut request = types::Request {
         contract: CONTRACT.into(),
         authority_id: "authority".into(),
@@ -1025,22 +1155,176 @@ fn run_fixture(
         let release = owner_release.clone();
         *clock_hook.borrow_mut() = Some(Box::new(move || release.invalidate()));
     }
+    let domain_loss = std::rc::Rc::new(std::cell::Cell::new(0));
+    let selected_path = caller.domain.selected_path().to_owned();
+    let saved_selector = selected_path.with_extension("saved");
+    if mode == 75 {
+        let reached = domain_loss.clone();
+        let (path, saved) = (selected_path.clone(), saved_selector.clone());
+        *receive_hook.borrow_mut() = Some((
+            3,
+            Box::new(move || {
+                reached.set(reached.get() + 1);
+                fs::rename(&path, &saved).unwrap();
+            }),
+        ));
+    }
+    let tail_guard = std::rc::Rc::new(std::cell::RefCell::new(None::<WorkspaceGuard>));
+    let after_receive = std::rc::Rc::new(std::cell::Cell::new(0));
+    let retired_at_source = std::rc::Rc::new(std::cell::Cell::new(0));
+    let retired_at_tail_clock = std::rc::Rc::new(std::cell::Cell::new(0));
+    let journal_before = matches!(mode, 77..=79).then(|| reporting_files(root, owner.path()));
+    let claimed_before = matches!(mode, 77..=79).then(|| reporting.status(&intent).unwrap().intent);
+    if matches!(mode, 77..=79) {
+        let control = domain_clock.as_ref().unwrap().clone();
+        let (reached, guard, receive_root) =
+            (after_receive.clone(), tail_guard.clone(), root.to_owned());
+        reporting.after_receive_for_test(move |reply| {
+            assert!(
+                matches!(reply.result.as_deref(), Some(Success::Received { .. })),
+                "the physical receive must succeed first"
+            );
+            reached.set(reached.get() + 1);
+            if mode == 78 {
+                *guard.borrow_mut() =
+                    Some(WorkspaceGuard::existing(&receive_root, Duration::ZERO).unwrap());
+                control.retire_selected_domain().unwrap();
+                control.final_sampled.set(true);
+            }
+        });
+        if mode == 77 {
+            let control = domain_clock.as_ref().unwrap().clone();
+            let (reached, guard, root) = (
+                retired_at_source.clone(),
+                tail_guard.clone(),
+                root.to_owned(),
+            );
+            *after_source.borrow_mut() = Some(Box::new(move || {
+                *guard.borrow_mut() =
+                    Some(WorkspaceGuard::existing(&root, Duration::ZERO).unwrap());
+                control.retire_selected_domain().unwrap();
+                control.final_sampled.set(true);
+                reached.set(reached.get() + 1);
+            }));
+        } else if mode == 79 {
+            let control = domain_clock.as_ref().unwrap().clone();
+            let (hook, reached) = (clock_hook.clone(), retired_at_tail_clock.clone());
+            *after_source.borrow_mut() = Some(Box::new(move || {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    control.retire_selected_domain().unwrap();
+                    control.final_sampled.set(true);
+                    reached.set(reached.get() + 1);
+                }));
+            }));
+        }
+    }
     let started = Instant::now();
+    let retained_domain = domain_clock.as_ref().map(|control| {
+        control.check_selected_member().unwrap();
+        caller.domain.admit().unwrap()
+    });
+    let dispatch_budget = budget(
+        if mode == 7 {
+            350
+        } else if lost_ack {
+            250
+        } else {
+            5000
+        },
+        stopped,
+    );
+    dispatch_budget.check().unwrap();
     let result = reporting.dispatch(
         permit,
         "00000000-0000-4000-8000-000000000011".into(),
         &selector,
-        &budget(
-            if mode == 7 {
-                350
-            } else if lost_ack {
-                250
-            } else {
-                5000
-            },
-            stopped,
-        ),
+        &dispatch_budget,
     );
+    if matches!(mode, 77..=79) {
+        let control = domain_clock.as_ref().unwrap();
+        dispatch_budget.check().unwrap(); // No deadline/quota false pass.
+        assert_eq!(after_receive.get(), 1);
+        assert_eq!(result.unwrap_err().code(), "scope_guard_retired");
+        assert!(
+            peer.bytes.load(Ordering::SeqCst) > 0,
+            "these are post-send retirements, not zero-send proofs"
+        );
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
+        assert_eq!(source_reads.get(), usize::from(mode != 78));
+        assert_eq!(retired_at_source.get(), usize::from(mode == 77));
+        assert_eq!(retired_at_tail_clock.get(), usize::from(mode == 79));
+        assert!(control.final_sampled.get());
+        assert_eq!(
+            control.callbacks_after_final.get(),
+            0,
+            "no host callback may follow retirement"
+        );
+        assert_eq!(
+            retained_domain.unwrap().check().unwrap_err().code(),
+            "scope_guard_retired"
+        );
+        assert_eq!(
+            reporting_files(root, owner.path()),
+            journal_before.unwrap(),
+            "claim frames and ownership/holds must remain byte-identical"
+        );
+        // The held guard makes an erroneous automatic tail acquisition exhaust
+        // the original budget. Explicit test-only inspection happens afterwards.
+        drop(tail_guard.borrow_mut().take());
+        let (journal, _) = reporting.into_controlled_store();
+        let guard = WorkspaceGuard::existing(root, Duration::ZERO).unwrap();
+        assert_eq!(journal.head(&guard).unwrap().0, 4);
+        let retained = journal.status(&intent, &guard).unwrap().intent;
+        assert_eq!(retained, claimed_before.unwrap());
+        assert_eq!(retained.state, State::Claimed);
+        assert!(retained.evidence_refs.is_empty());
+        return;
+    }
+    if mode == 76 {
+        let control = domain_clock.as_ref().unwrap();
+        dispatch_budget.check().unwrap();
+        assert!(readiness.get());
+        assert!(control.final_sampled.get());
+        assert_eq!(final_clocks.get(), 2);
+        assert_eq!(
+            &*final_samples.borrow(),
+            &[1100, 1100],
+            "sampled values are captured after the retirement hook returns"
+        );
+        assert_eq!(result.unwrap_err().code(), "scope_guard_retired");
+        assert_eq!(peer.bytes.load(Ordering::SeqCst), 0);
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            retained_domain.unwrap().check().unwrap_err().code(),
+            "scope_guard_retired"
+        );
+        assert_eq!(
+            control.check_selected_member().unwrap_err().code(),
+            "selected_domain_retired"
+        );
+        assert_eq!(
+            control.callbacks_after_final.get(),
+            0,
+            "no source/host callback may follow the final release sample"
+        );
+        return;
+    }
+    if mode == 75 {
+        assert_eq!(domain_loss.get(), 1);
+        assert_eq!(result.unwrap_err().code(), "scope_guard_retired");
+        assert_eq!(peer.bytes.load(Ordering::SeqCst), 0);
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
+        fs::rename(saved_selector, selected_path).unwrap();
+        assert_eq!(
+            caller.domain.admit().err().unwrap().code(),
+            "scope_guard_retired"
+        );
+        assert_eq!(
+            reporting.claim(&request).err().unwrap().code(),
+            "scope_guard_retired"
+        );
+        return;
+    }
     if let Some(clock) = temporal {
         assert!(
             clock.calls.get() > 0,
@@ -1941,6 +2225,108 @@ fn check_status_transition(
 #[test]
 fn dispatch_successful_channel_callback_source_change_closes_captured_selection() {
     run_delivery(4);
+}
+#[test]
+fn dispatch_readiness_selector_loss_retires_k_domain_and_sends_zero_bytes() {
+    run_delivery(75);
+}
+#[test]
+fn matrix_final_reporting_clock_retires_actual_k_domain_before_sample_and_sends_no_bytes() {
+    run_delivery(76);
+}
+#[test]
+fn matrix_successful_receive_source_retirement_stops_before_next_callback_or_journal_tail() {
+    run_delivery(77);
+}
+#[test]
+fn matrix_successful_receive_retirement_before_tail_skips_all_verification_and_journal_io() {
+    run_delivery(78);
+}
+#[test]
+fn matrix_successful_receive_tail_clock_retirement_preserves_claim_without_received_record() {
+    run_delivery(79);
+}
+#[test]
+fn matrix_live_legacy_reporting_scoped_receive_and_verification_commits_received() {
+    run_delivery(0);
+}
+
+#[test]
+fn matrix_reporting_caller_provision_selector_loss_denies_before_reporting_callbacks() {
+    use super::super::service::{ReportingCaller, ReportingHost};
+    use std::{cell::Cell, rc::Rc};
+    struct ConstructorHost(Rc<Cell<usize>>);
+    impl ReportingHost for ConstructorHost {
+        fn now_unix_ms(&self) -> Result<u64> {
+            self.0.set(self.0.get() + 1);
+            Err(crate::Error("matrix_unexpected_reporting_callback"))
+        }
+        fn authorize(&self, _: &types::Request, _: bool) -> Result<()> {
+            self.0.set(self.0.get() + 1);
+            Err(crate::Error("matrix_unexpected_reporting_callback"))
+        }
+        fn authorize_read(&self, _: Option<&ExactRef>) -> Result<()> {
+            self.0.set(self.0.get() + 1);
+            Err(crate::Error("matrix_unexpected_reporting_callback"))
+        }
+        fn owner_generation(&self) -> Result<String> {
+            self.0.set(self.0.get() + 1);
+            Err(crate::Error("matrix_unexpected_reporting_callback"))
+        }
+        fn current(&self, _: &str) -> Result<()> {
+            self.0.set(self.0.get() + 1);
+            Err(crate::Error("matrix_unexpected_reporting_callback"))
+        }
+    }
+    crate::coordination::native::with_reporting_fixture(|root, caller, query, _| {
+        let calls = Rc::new(Cell::new(0));
+        let unit = budget(5000, Arc::new(AtomicBool::new(false)));
+        // This is the actual ReportingCaller constructor over the real legacy K
+        // fixture, not an injected denied facade or malformed query.
+        let positive = ReportingCaller::provision_with_budget(
+            root,
+            caller,
+            query.clone(),
+            Box::new(ConstructorHost(calls.clone())),
+            Some(&unit),
+        )
+        .unwrap();
+        drop(positive);
+        assert_eq!(calls.get(), 0);
+        let path = caller.domain.selected_path().to_owned();
+        let saved = path.with_extension("matrix-reporting-saved");
+        fs::rename(&path, &saved).unwrap();
+        unit.check().unwrap();
+        assert_eq!(
+            ReportingCaller::provision_with_budget(
+                root,
+                caller,
+                query.clone(),
+                Box::new(ConstructorHost(calls.clone())),
+                Some(&unit)
+            )
+            .err()
+            .unwrap()
+            .code(),
+            "scope_guard_retired"
+        );
+        fs::rename(saved, path).unwrap();
+        assert_eq!(
+            ReportingCaller::provision_with_budget(
+                root,
+                caller,
+                query,
+                Box::new(ConstructorHost(calls.clone())),
+                Some(&unit)
+            )
+            .err()
+            .unwrap()
+            .code(),
+            "scope_guard_retired"
+        );
+        unit.check().unwrap();
+        assert_eq!(calls.get(), 0);
+    });
 }
 #[test]
 fn dispatch_successful_channel_callback_changing_actual_guarded_k_basis_sends_zero_bytes() {

@@ -21,6 +21,58 @@ use std::{
 const MAX_WIRE: usize = 512 * 1024;
 const SLICE: Duration = Duration::from_millis(10);
 
+use crate::coordination::native::authority_domain::AssociationPin;
+
+/// Direct channel consumers and K-backed reporting are explicit, separate
+/// entries. A missing budget never removes the mandatory K scope.
+#[derive(Clone, Copy)]
+enum ChannelCallbacks<'a> {
+    Direct,
+    Scoped {
+        domain: &'a AssociationPin,
+        budget: Option<&'a CallBudget>,
+    },
+}
+impl ChannelCallbacks<'_> {
+    fn check(self) -> Result<()> {
+        if let Self::Scoped { domain, budget } = self {
+            crate::scope_guard::ScopePin::check(domain)?;
+            if let Some(budget) = budget {
+                budget.check()?;
+            }
+        }
+        Ok(())
+    }
+    fn call<T>(self, callback: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.check()?;
+        let result = match self {
+            Self::Direct => callback(),
+            Self::Scoped { domain, .. } => domain.callback(|| {
+                self.check()?;
+                let result = callback();
+                self.check()?;
+                result
+            }),
+        };
+        self.check()?;
+        result
+    }
+    fn clock<T>(self, callback: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.check()?;
+        let result = match self {
+            Self::Direct => callback(),
+            Self::Scoped { domain, .. } => domain.clock(|| {
+                self.check()?;
+                let result = callback();
+                self.check()?;
+                result
+            }),
+        };
+        self.check()?;
+        result
+    }
+}
+
 /// A stop gate is irrevocable, shared with the owner, and checked around every
 /// potentially waiting operation. No worker thread or async task is detached.
 pub(super) struct CallBudget {
@@ -197,13 +249,41 @@ pub(super) struct ReceiveRelease {
     channel_identity: [u8; 32],
 }
 impl ReceiveRelease {
-    pub(super) fn check(&self, channel: &SelectedChannel, receive: &Receive) -> Result<u64> {
+    fn check(&self, channel: &SelectedChannel, receive: &Receive) -> Result<u64> {
+        self.check_with(channel, receive, ChannelCallbacks::Direct)
+    }
+    pub(super) fn check_scoped(
+        &self,
+        channel: &SelectedChannel,
+        receive: &Receive,
+        domain: &AssociationPin,
+        budget: &CallBudget,
+    ) -> Result<u64> {
+        self.check_with(
+            channel,
+            receive,
+            ChannelCallbacks::Scoped {
+                domain,
+                budget: Some(budget),
+            },
+        )
+    }
+    fn check_with(
+        &self,
+        channel: &SelectedChannel,
+        receive: &Receive,
+        callbacks: ChannelCallbacks<'_>,
+    ) -> Result<u64> {
         require(
             self.channel_identity == channel.identity,
             "owner_unavailable",
         )?;
-        check_consent(receive, &self.consent, self.live.check()?)?;
-        let fresh = self.live.check()?;
+        check_consent(
+            receive,
+            &self.consent,
+            callbacks.clock(|| self.live.check())?,
+        )?;
+        let fresh = callbacks.clock(|| self.live.check())?;
         require(
             self.consent.grant.not_before_unix_ms <= fresh
                 && fresh < self.consent.grant.expires_at_unix_ms,
@@ -213,7 +293,22 @@ impl ReceiveRelease {
     }
 }
 impl SelectedChannel {
-    pub(super) fn preflight_receive(&self, receive: &Receive) -> Result<()> {
+    fn preflight_receive(&self, receive: &Receive) -> Result<()> {
+        self.preflight_receive_with(receive, ChannelCallbacks::Direct)
+    }
+    pub(super) fn preflight_receive_scoped(
+        &self,
+        receive: &Receive,
+        domain: &AssociationPin,
+        budget: Option<&CallBudget>,
+    ) -> Result<()> {
+        self.preflight_receive_with(receive, ChannelCallbacks::Scoped { domain, budget })
+    }
+    fn preflight_receive_with(
+        &self,
+        receive: &Receive,
+        callbacks: ChannelCallbacks<'_>,
+    ) -> Result<()> {
         let request = n::wire::Request {
             version: 1,
             id: "00000000-0000-4000-8000-000000000001".into(),
@@ -225,9 +320,10 @@ impl SelectedChannel {
             receive.destination == self.selection.destination,
             "binding_mismatch",
         )?;
-        self.authorize(&request)?;
+        self.authorize_with(&request, callbacks)?;
+        callbacks.check()?;
         self.paths()?;
-        Ok(())
+        callbacks.check()
     }
     pub(super) fn provision(
         selection: ChannelSelection,
@@ -270,21 +366,30 @@ impl SelectedChannel {
         self.identity
     }
     fn authorize(&self, request: &n::wire::Request) -> Result<()> {
-        let now = self.host.now_unix_ms()?;
+        self.authorize_with(request, ChannelCallbacks::Direct)
+    }
+    fn authorize_with(
+        &self,
+        request: &n::wire::Request,
+        callbacks: ChannelCallbacks<'_>,
+    ) -> Result<()> {
+        let now = callbacks.clock(|| self.host.now_unix_ms())?;
         require(now <= SAFE, "native_reporting_clock")?;
-        self.host.current(&self.selection, now)?;
+        callbacks.call(|| self.host.current(&self.selection, now))?;
         match &request.params {
             Parameters::Receive(r) => {
-                let consent = self.host.consent(r)?;
+                let consent = callbacks.call(|| self.host.consent(r))?;
                 check_consent(r, consent, now)?;
-                self.host
-                    .authorize_receive(&self.selection, r, consent, now)?;
+                callbacks.call(|| {
+                    self.host
+                        .authorize_receive(&self.selection, r, consent, now)
+                })?;
                 // Callback work can cross wall-clock expiry even when it succeeds.
-                let fresh = self.host.now_unix_ms()?;
+                let fresh = callbacks.clock(|| self.host.now_unix_ms())?;
                 check_consent(r, consent, fresh)?;
             }
             Parameters::Selector(s) => {
-                let authority = self.host.read_authority(s)?;
+                let authority = callbacks.call(|| self.host.read_authority(s))?;
                 authority.validate()?;
                 require(
                     authority.not_before_unix_ms <= now
@@ -300,11 +405,10 @@ impl SelectedChannel {
                             )?,
                     "native_reporting_read_unavailable",
                 )?;
-                self.host
-                    .authorize_read(&self.selection, s, authority, now)?;
+                callbacks.call(|| self.host.authorize_read(&self.selection, s, authority, now))?;
             }
         }
-        Ok(())
+        callbacks.check()
     }
     fn paths(&self) -> Result<PathBuf> {
         let s = &self.selection;
@@ -441,7 +545,7 @@ impl SelectedChannel {
     /// Historical reads only; receive uses the separate owned-permit entry point.
     /// Accepts no raw bytes and calls the final gate after connect and callbacks,
     /// immediately before the first byte. No retry occurs after a partial write.
-    pub(super) fn exchange(
+    fn exchange(
         &self,
         request: &n::wire::Request,
         budget: &CallBudget,
@@ -451,9 +555,29 @@ impl SelectedChannel {
             matches!(request.params, Parameters::Selector(_)),
             "native_reporting_dispatch_unavailable",
         )?;
-        self.exchange_inner(request, budget, |_| final_gate())
+        self.exchange_inner(request, budget, |_| final_gate(), ChannelCallbacks::Direct)
     }
-    pub(super) fn receive(
+    fn exchange_scoped(
+        &self,
+        request: &n::wire::Request,
+        budget: &CallBudget,
+        domain: &AssociationPin,
+    ) -> Result<n::wire::Reply> {
+        require(
+            matches!(request.params, Parameters::Selector(_)),
+            "native_reporting_dispatch_unavailable",
+        )?;
+        self.exchange_inner(
+            request,
+            budget,
+            |_| Ok(()),
+            ChannelCallbacks::Scoped {
+                domain,
+                budget: Some(budget),
+            },
+        )
+    }
+    fn receive(
         &self,
         request: &n::wire::Request,
         budget: &CallBudget,
@@ -463,42 +587,91 @@ impl SelectedChannel {
             &dyn Fn() -> Result<ReceiveRelease>,
         ) -> Result<()>,
     ) -> Result<n::wire::Reply> {
+        self.receive_with(
+            request,
+            budget,
+            permit,
+            final_gate,
+            ChannelCallbacks::Direct,
+        )
+    }
+    pub(super) fn receive_scoped(
+        &self,
+        request: &n::wire::Request,
+        budget: &CallBudget,
+        permit: super::service::DispatchPermit,
+        final_gate: impl FnOnce(
+            super::service::DispatchPermit,
+            &dyn Fn() -> Result<ReceiveRelease>,
+        ) -> Result<()>,
+        domain: &AssociationPin,
+    ) -> Result<n::wire::Reply> {
+        self.receive_with(
+            request,
+            budget,
+            permit,
+            final_gate,
+            ChannelCallbacks::Scoped {
+                domain,
+                budget: Some(budget),
+            },
+        )
+    }
+    fn receive_with(
+        &self,
+        request: &n::wire::Request,
+        budget: &CallBudget,
+        permit: super::service::DispatchPermit,
+        final_gate: impl FnOnce(
+            super::service::DispatchPermit,
+            &dyn Fn() -> Result<ReceiveRelease>,
+        ) -> Result<()>,
+        callbacks: ChannelCallbacks<'_>,
+    ) -> Result<n::wire::Reply> {
         require(
             matches!(request.params, Parameters::Receive(_)),
             "binding_mismatch",
         )?;
-        self.exchange_inner(request, budget, |stream| {
-            final_gate(permit, &|| {
-                self.authorize(request)?;
-                self.paths()?;
-                self.peer(stream)?;
-                budget.check()?;
-                let Parameters::Receive(receive) = &request.params else {
-                    unreachable!()
-                };
-                let consent = self.host.consent(receive)?.clone();
-                let live = self.host.release_snapshot()?;
-                Ok(ReceiveRelease {
-                    live,
-                    consent,
-                    channel_identity: self.identity,
+        self.exchange_inner(
+            request,
+            budget,
+            |stream| {
+                final_gate(permit, &|| {
+                    self.authorize_with(request, callbacks)?;
+                    callbacks.check()?;
+                    self.paths()?;
+                    self.peer(stream)?;
+                    budget.check()?;
+                    let Parameters::Receive(receive) = &request.params else {
+                        unreachable!()
+                    };
+                    let consent = callbacks.call(|| self.host.consent(receive))?.clone();
+                    let live = callbacks.call(|| self.host.release_snapshot())?;
+                    Ok(ReceiveRelease {
+                        live,
+                        consent,
+                        channel_identity: self.identity,
+                    })
                 })
-            })
-        })
+            },
+            callbacks,
+        )
     }
     fn exchange_inner(
         &self,
         request: &n::wire::Request,
         budget: &CallBudget,
         final_gate: impl FnOnce(&UnixStream) -> Result<()>,
+        callbacks: ChannelCallbacks<'_>,
     ) -> Result<n::wire::Reply> {
         let bytes = n::encode_frame(request)?;
         require(bytes.len() <= MAX_WIRE, "native_reporting_wire_limit")?;
         budget.check()?;
-        self.authorize(request)?;
+        self.authorize_with(request, callbacks)?;
         budget.check()?;
         let mut stream = self.connect(budget)?;
-        self.authorize(request)?;
+        callbacks.check()?;
+        self.authorize_with(request, callbacks)?;
         budget.check()?;
         require(
             request.params_binding(&self.selection.destination),
@@ -507,9 +680,11 @@ impl SelectedChannel {
         self.paths()?;
         self.peer(&stream)?;
         final_gate(&stream)?;
+        callbacks.check()?;
         budget.check()?;
         let mut sent = 0;
         while sent < bytes.len() {
+            callbacks.check()?;
             budget.check()?;
             match stream.write(&bytes[sent..]) {
                 Ok(0) => return Err(crate::Error("native_reporting_write")),
@@ -525,6 +700,7 @@ impl SelectedChannel {
         let mut received = Vec::new();
         let mut block = [0u8; 8192];
         loop {
+            callbacks.check()?;
             budget.check()?;
             match stream.read(&mut block) {
                 Ok(0) => return Err(crate::Error("native_reporting_eof")),
@@ -553,14 +729,15 @@ impl SelectedChannel {
             reply.runtime_id == self.selection.destination.runtime_id,
             "binding_mismatch",
         )?;
+        callbacks.check()?;
         self.paths()?;
         self.peer(&stream)?;
-        self.authorize(request)?;
+        self.authorize_with(request, callbacks)?;
         budget.check()?;
         Ok(reply)
     }
 
-    pub(super) fn read_evidence(
+    fn read_evidence(
         &self,
         intent: &Intent,
         selector: &Selector,
@@ -568,13 +745,57 @@ impl SelectedChannel {
         status_id: String,
         budget: &CallBudget,
     ) -> Result<Option<super::service::VerifiedDeliveryEvidence>> {
+        self.read_evidence_with(
+            intent,
+            selector,
+            lookup_id,
+            status_id,
+            budget,
+            ChannelCallbacks::Direct,
+        )
+    }
+    pub(super) fn read_evidence_scoped(
+        &self,
+        intent: &Intent,
+        selector: &Selector,
+        lookup_id: String,
+        status_id: String,
+        budget: &CallBudget,
+        domain: &AssociationPin,
+    ) -> Result<Option<super::service::VerifiedDeliveryEvidence>> {
+        self.read_evidence_with(
+            intent,
+            selector,
+            lookup_id,
+            status_id,
+            budget,
+            ChannelCallbacks::Scoped {
+                domain,
+                budget: Some(budget),
+            },
+        )
+    }
+    fn read_evidence_with(
+        &self,
+        intent: &Intent,
+        selector: &Selector,
+        lookup_id: String,
+        status_id: String,
+        budget: &CallBudget,
+        callbacks: ChannelCallbacks<'_>,
+    ) -> Result<Option<super::service::VerifiedDeliveryEvidence>> {
         let lookup = n::wire::Request {
             version: 1,
             id: lookup_id,
             method: "handoff_lookup".into(),
             params: Parameters::Selector(selector.clone()),
         };
-        let reply = self.exchange(&lookup, budget, || Ok(()))?;
+        let reply = match callbacks {
+            ChannelCallbacks::Direct => self.exchange(&lookup, budget, || Ok(()))?,
+            ChannelCallbacks::Scoped { domain, .. } => {
+                self.exchange_scoped(&lookup, budget, domain)?
+            }
+        };
         let receipt = match reply.result.as_deref() {
             Some(Success::Lookup {
                 receipt: Some(receipt),
@@ -589,23 +810,60 @@ impl SelectedChannel {
             method: "handoff_status".into(),
             params: Parameters::Selector(selector.clone()),
         };
-        let status = match self.exchange(&status_request, budget, || Ok(())) {
+        let status_result = match callbacks {
+            ChannelCallbacks::Direct => self.exchange(&status_request, budget, || Ok(())),
+            ChannelCallbacks::Scoped { domain, .. } => {
+                self.exchange_scoped(&status_request, budget, domain)
+            }
+        };
+        callbacks.check()?;
+        let status = match status_result {
             Ok(reply) => match reply.result.as_deref() {
                 Some(Success::Status { status, .. }) => status.as_deref().cloned(),
                 _ => None,
             },
             Err(_) => None,
         };
-        self.verify_source(intent, selector, receipt, status, budget)
+        self.verify_source(intent, selector, receipt, status, budget, callbacks)
             .map(Some)
     }
-    pub(super) fn verify_received(
+    fn verify_received(
         &self,
         intent: &Intent,
         selector: &Selector,
         reply: &n::wire::Reply,
         budget: &CallBudget,
     ) -> Result<super::service::VerifiedDeliveryEvidence> {
+        self.verify_received_with(intent, selector, reply, budget, ChannelCallbacks::Direct)
+    }
+    pub(super) fn verify_received_scoped(
+        &self,
+        intent: &Intent,
+        selector: &Selector,
+        reply: &n::wire::Reply,
+        budget: &CallBudget,
+        domain: &AssociationPin,
+    ) -> Result<super::service::VerifiedDeliveryEvidence> {
+        self.verify_received_with(
+            intent,
+            selector,
+            reply,
+            budget,
+            ChannelCallbacks::Scoped {
+                domain,
+                budget: Some(budget),
+            },
+        )
+    }
+    fn verify_received_with(
+        &self,
+        intent: &Intent,
+        selector: &Selector,
+        reply: &n::wire::Reply,
+        budget: &CallBudget,
+        callbacks: ChannelCallbacks<'_>,
+    ) -> Result<super::service::VerifiedDeliveryEvidence> {
+        callbacks.check()?;
         match reply.result.as_deref() {
             Some(Success::Received {
                 receipt, status, ..
@@ -615,6 +873,7 @@ impl SelectedChannel {
                 receipt.as_ref().clone(),
                 Some(status.as_ref().clone()),
                 budget,
+                callbacks,
             ),
             _ => Err(crate::Error("native_reporting_unknown")),
         }
@@ -626,6 +885,7 @@ impl SelectedChannel {
         receipt: n::wire::Receipt,
         status: Option<n::wire::Status>,
         budget: &CallBudget,
+        callbacks: ChannelCallbacks<'_>,
     ) -> Result<super::service::VerifiedDeliveryEvidence> {
         budget.check()?;
         let lookup = n::wire::Request {
@@ -634,9 +894,9 @@ impl SelectedChannel {
             method: "handoff_lookup".into(),
             params: Parameters::Selector(selector.clone()),
         };
-        self.authorize(&lookup)?;
+        self.authorize_with(&lookup, callbacks)?;
         budget.check()?;
-        let source = self.host.delivery_source(&self.selection, selector)?;
+        let source = callbacks.call(|| self.host.delivery_source(&self.selection, selector))?;
         budget.check()?;
         require(
             source.receipt == receipt
@@ -689,10 +949,10 @@ impl SelectedChannel {
             receipt,
             status,
             profile_ref: self.selection.profile_ref.clone(),
-            verified_at_unix_ms: self.host.now_unix_ms()?,
+            verified_at_unix_ms: callbacks.clock(|| self.host.now_unix_ms())?,
         };
         schema::evidence(&evidence, &intent.receive)?;
-        self.authorize(&lookup)?;
+        self.authorize_with(&lookup, callbacks)?;
         budget.check()?;
         Ok(super::service::VerifiedDeliveryEvidence::from_selected_source(evidence))
     }

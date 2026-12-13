@@ -98,6 +98,19 @@ impl Drop for WorkspaceGuard {
     }
 }
 
+/// Creation custody or an explicit failure classification. A plain I/O error
+/// cannot prove that no entry was created, even if the remembered path is absent.
+pub(crate) enum TemporaryOutcome {
+    Created(tempfile::NamedTempFile),
+    /// Narrow trusted contract: no operation capable of creating an entry was
+    /// attempted. Never infer this from errno, pathname inspection, or absence.
+    /// Currently emitted by explicit proof fixtures; retained as the trusted
+    /// extension contract for future qualified production no-effect producers.
+    #[allow(dead_code)]
+    ProvenUncreated(std::io::Error),
+    Unknown(std::io::Error),
+}
+
 pub(crate) trait EvidenceIo {
     fn read_for_sync(&self, path: &Path, limit: usize) -> Result<Vec<u8>> {
         read_fs::read_regular(path, limit)
@@ -117,6 +130,15 @@ pub(crate) trait EvidenceIo {
             .prefix(".handoff-")
             .suffix(".tmp")
             .tempfile_in(parent)
+    }
+    /// Wrappers overriding only `temporary` retain this conservative default.
+    /// Forward no-creation proof only if the wrapper itself also attempted no
+    /// operation capable of creating an entry.
+    fn temporary_outcome(&self, parent: &Path) -> TemporaryOutcome {
+        match self.temporary(parent) {
+            Ok(temp) => TemporaryOutcome::Created(temp),
+            Err(error) => TemporaryOutcome::Unknown(error),
+        }
     }
     fn write(&self, file: &mut File, bytes: &[u8]) -> std::io::Result<()> {
         file.write_all(bytes)

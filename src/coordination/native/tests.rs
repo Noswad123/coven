@@ -275,6 +275,7 @@ impl InventoryHost for LiveInventory {
     }
 }
 struct Fixture {
+    selected_domain: super::authority_domain::TrustedBootstrapSelection,
     dir: tempfile::TempDir,
     engine: NativeCoordination,
     pins: [RolePin; 4],
@@ -290,13 +291,29 @@ struct Fixture {
 fn sources(root: &Path, caller: Caller) -> Sources {
     let directory = root.join(&caller.assignment_id);
     fs::create_dir(&directory).unwrap();
+    for name in ["a", "b", "c"] {
+        fs::write(directory.join(name), name).unwrap();
+    }
+    let selected = source_selection(&directory);
+    let resolver = SourceResolver::provision(Box::new(SourcesHost(selected)), 240_000).unwrap();
+    let (resolved, check) = resolver
+        .resolve(&caller, 1, "bounded controlled task", 10)
+        .unwrap();
+    Sources {
+        caller,
+        revision: 1,
+        resolver,
+        resolved,
+        check,
+    }
+}
+fn source_selection(directory: &Path) -> HostSelection {
     let mut list = vec![];
     for (name, class) in [
         ("a", Class::Rule),
         ("b", Class::AcceptedContract),
         ("c", Class::Requirement),
     ] {
-        fs::write(directory.join(name), name).unwrap();
         list.push(Source {
             reference: rf(name),
             root_index: 0,
@@ -313,7 +330,7 @@ fn sources(root: &Path, caller: Caller) -> Sources {
             }),
         });
     }
-    let selected = HostSelection {
+    HostSelection {
         basis: rf("basis"),
         generation: rf("generation"),
         purpose: native_sources::selection::Purpose::Contribute,
@@ -325,17 +342,6 @@ fn sources(root: &Path, caller: Caller) -> Sources {
         exclusions: vec![],
         applicability: vec![],
         decisions: vec![],
-    };
-    let resolver = SourceResolver::provision(Box::new(SourcesHost(selected)), 240_000).unwrap();
-    let (resolved, check) = resolver
-        .resolve(&caller, 1, "bounded controlled task", 10)
-        .unwrap();
-    Sources {
-        caller,
-        revision: 1,
-        resolver,
-        resolved,
-        check,
     }
 }
 impl Fixture {
@@ -343,6 +349,9 @@ impl Fixture {
         Self::with_twin(None)
     }
     fn with_twin(twin_name: Option<&str>) -> Self {
+        Self::with_selected_domain(twin_name, false)
+    }
+    fn with_selected_domain(twin_name: Option<&str>, controlled: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("coven.json"),
@@ -361,6 +370,13 @@ impl Fixture {
             workspace_id: imported.view().workspace_id().into(),
             epoch_id: imported.view().epoch_id().into(),
         };
+        let selected_domain = super::authority_domain::TrustedBootstrapSelection::create_fixture(
+            &guard,
+            workspace.clone(),
+            "authority",
+            controlled,
+        )
+        .unwrap();
         drop(guard);
         let source_list = vec![sources(dir.path(), who("a")), sources(dir.path(), who("b"))];
         let calls = Arc::new(AtomicUsize::new(0));
@@ -538,6 +554,7 @@ impl Fixture {
         };
         let caller = TrustedCoordinationCaller::provision(
             &guard,
+            selected_domain.member().unwrap(),
             "authority".into(),
             workspace,
             vec![batch.clone(), next],
@@ -548,6 +565,7 @@ impl Fixture {
         .unwrap();
         drop(guard);
         Self {
+            selected_domain,
             dir,
             engine: NativeCoordination::provision(caller),
             pins,

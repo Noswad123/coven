@@ -15,6 +15,10 @@ pub(crate) struct EffectBudget {
     stop: Arc<AtomicBool>,
 }
 impl EffectBudget {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn original_stop(&self) -> Arc<AtomicBool> {
+        self.stop.clone()
+    }
     #[cfg(unix)]
     pub(super) fn capture_reads(&self) -> crate::Result<crate::read_fs::observed::Capture> {
         crate::read_fs::observed::Capture::begin_settlement(self.deadline, self.stop.clone())
@@ -106,6 +110,7 @@ impl<'a> EffectDependencies<'a> {
 /// Current metadata over one exact confirmed K preparation. No Clone, wire
 /// constructor, native invocation, or conversion to a T execution permit.
 pub(crate) struct CurrentEffect<'a> {
+    domain: Arc<super::authority_domain::AssociationPin>,
     prepared_ref: ExactRef,
     effect: PrepareEffect,
     request: &'a serde_json::Value,
@@ -160,7 +165,7 @@ impl<'a> CurrentEffect<'a> {
         if let Some(consent) = &self.consent {
             consent.check(now)?;
         }
-        Ok(())
+        self.domain.check()
     }
 }
 
@@ -171,6 +176,7 @@ pub(super) fn current_effect<'a>(
     now: u64,
     budget: &EffectBudget,
 ) -> NativeResult<CurrentEffect<'a>> {
+    let domain = caller.admit_native_in(Some(budget))?;
     let failed = |_| Error::new(Reason::StorageUncertain);
     budget.check().map_err(failed)?;
     #[cfg(unix)]
@@ -243,8 +249,9 @@ pub(super) fn current_effect<'a>(
         .host
         .profile(&profile_ref)
         .map_err(|_| Error::new(Reason::ProfileUnqualified))?;
-    profile
-        .validate_selected()
+    caller
+        .domain
+        .callback(|| profile.validate_selected())
         .map_err(|_| Error::new(Reason::ProfileUnqualified))?;
     budget.check().map_err(failed)?;
     if profile.profile_ref() != &serde_json::json!(profile_ref)
@@ -277,11 +284,21 @@ pub(super) fn current_effect<'a>(
             .host
             .admission_consent(&effect.caller, effect.assignment_revision)
             .map_err(|_| Error::new(Reason::ProfileUnqualified))?;
-        let identity = actual
-            .controller_identity()
+        let identity = caller
+            .domain
+            .callback(|| actual.controller_identity())
             .map_err(|_| Error::new(Reason::ProfileUnqualified))?;
-        let snapshot = actual
-            .controller_snapshot(profile, request, effect.assignment_revision, selection, now)
+        let snapshot = caller
+            .domain
+            .callback(|| {
+                actual.controller_snapshot(
+                    profile,
+                    request,
+                    effect.assignment_revision,
+                    selection,
+                    now,
+                )
+            })
             .map_err(|_| Error::new(Reason::ProfileUnqualified))?;
         snapshot
             .pin(
@@ -414,7 +431,11 @@ pub(super) fn current_effect<'a>(
     selection_epoch
         .check()
         .map_err(|_| Error::new(Reason::ProfileUnqualified))?;
+    domain
+        .check()
+        .map_err(|_| Error::new(Reason::Unauthorized))?;
     Ok(CurrentEffect {
+        domain,
         prepared_ref: prepared_ref.clone(),
         effect,
         request,
@@ -679,6 +700,7 @@ impl SemanticSnapshot {
     }
 }
 pub(crate) struct ControllerSemanticContext<'a> {
+    domain: Arc<super::authority_domain::AssociationPin>,
     #[cfg(unix)]
     directory: Option<Arc<super::directory::EnrolledJournalDirectory>>,
     snapshot: SemanticSnapshot,
@@ -702,6 +724,10 @@ impl<'a> ControllerSemanticContext<'a> {
         clock: &'a dyn SemanticClock,
         budget: &EffectBudget,
     ) -> crate::Result<Self> {
+        budget.check()?;
+        let domain = caller.domain.admit_semantic(request)?;
+        #[cfg(all(test, target_os = "linux"))]
+        caller.domain.require_original_budget(budget)?;
         budget.check()?;
         #[cfg(unix)]
         if let Some(cap) = &caller.journal_directory {
@@ -728,6 +754,7 @@ impl<'a> ControllerSemanticContext<'a> {
             "controller_semantic_selection_changed",
         )?;
         let context = Self {
+            domain,
             #[cfg(unix)]
             directory: caller.journal_directory.clone(),
             snapshot,
@@ -811,7 +838,26 @@ impl<'a> ControllerSemanticContext<'a> {
     pub(super) fn mark_fresh(&self) {
         self.fresh.set(true);
     }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn finish_candidate(&self, budget: &EffectBudget) -> crate::Result<()> {
+        // The last clock callback has already completed. Only pure retained pins
+        // and the original absolute unit may precede the success flag writes.
+        budget.check()?;
+        self.domain.check()?;
+        self.selection.check()?;
+        self.snapshot.0.selection.check()?;
+        require(
+            self.window.get().is_some()
+                && self.used.get()
+                && self.snapshot.0.live.load(Ordering::Acquire),
+            "candidate_context_incomplete",
+        )?;
+        self.fresh.set(true);
+        self.committed.set(true);
+        Ok(())
+    }
     pub(super) fn check(&self, budget: &EffectBudget) -> crate::Result<()> {
+        self.domain.check()?;
         budget.check()?;
         #[cfg(unix)]
         if let Some(cap) = &self.directory {
@@ -821,7 +867,10 @@ impl<'a> ControllerSemanticContext<'a> {
             self.deadline == budget.deadline && Arc::ptr_eq(&self.stop, &budget.stop),
             "controller_semantic_renewed_unit",
         )?;
-        let now = self.clock.now_unix_ms()?;
+        let now = self.domain.clock(|| {
+            budget.check()?;
+            self.clock.now_unix_ms()
+        })?;
         budget.check()?;
         require(
             now >= self.last_now.get() && now <= SAFE,
@@ -845,7 +894,7 @@ impl<'a> ControllerSemanticContext<'a> {
                 "controller_semantic_record_expired",
             )?;
         }
-        Ok(())
+        self.domain.check()
     }
     pub(crate) fn postcheck(&self, budget: &EffectBudget) -> crate::Result<()> {
         self.check(budget)?;
@@ -858,6 +907,7 @@ impl<'a> ControllerSemanticContext<'a> {
 
 /// Module-owned proof over the actual guarded reducer, not a DTO constructor.
 pub(crate) struct ControllerProjection {
+    pub(super) domain: Arc<super::authority_domain::AssociationPin>,
     pub(super) tip: Option<ExactRef>,
     progress: Progress,
     terminal: Vec<crate::native_delivery::wire::Caller>,
@@ -893,6 +943,7 @@ pub(crate) struct SettlementClaim {
     pub receipt: Option<ExactRef>,
 }
 pub(crate) struct NativeSettlementProof {
+    pub(super) domain: Arc<super::authority_domain::AssociationPin>,
     #[cfg(unix)]
     pub(super) reads: crate::read_fs::observed::Observation,
     pub(super) observation: super::store::ReadObservation,
@@ -901,32 +952,45 @@ pub(crate) struct NativeSettlementProof {
     pub(super) workspace: crate::native_delivery::wire::Workspace,
     pub(super) authority: String,
 }
+impl NativeSettlementProof {
+    pub(crate) fn check_domain(&self) -> crate::Result<()> {
+        self.domain.check()
+    }
+}
 impl ControllerProjection {
+    pub(crate) fn check(&self) -> crate::Result<()> {
+        self.domain.check()
+    }
     pub(crate) fn completed(&self) -> bool {
-        self.completed
+        self.domain.check().is_ok() && self.completed
     }
     pub(crate) fn composition(&self) -> &Option<ExactRef> {
-        &self.composition
+        if self.domain.check().is_ok() {
+            &self.composition
+        } else {
+            &None
+        }
     }
     pub(crate) fn semantics(
         &self,
         who: &crate::native_delivery::wire::Caller,
     ) -> Option<&ControllerRoleSemantics> {
+        self.domain.check().ok()?;
         self.semantics.iter().find(|s| &s.caller == who)
     }
     pub(crate) fn progress(&self) -> &Progress {
         &self.progress
     }
     pub(crate) fn terminal(&self, caller: &crate::native_delivery::wire::Caller) -> bool {
-        self.terminal.contains(caller)
+        self.domain.check().is_ok() && self.terminal.contains(caller)
     }
     pub(crate) fn no_execution(&self, caller: &crate::native_delivery::wire::Caller) -> bool {
-        self.no_execution.contains(caller)
+        self.domain.check().is_ok() && self.no_execution.contains(caller)
     }
     /// Confirmed K history has no native effect preparation or native fact for
     /// this selected Caller. This is not a native termination observation.
     pub(crate) fn unprepared(&self, caller: &crate::native_delivery::wire::Caller) -> bool {
-        self.unprepared.contains(caller)
+        self.domain.check().is_ok() && self.unprepared.contains(caller)
     }
     pub(crate) fn receipt(
         &self,
@@ -934,6 +998,7 @@ impl ControllerProjection {
         key: &str,
         digest: &str,
     ) -> Option<&ExactRef> {
+        self.domain.check().ok()?;
         self.receipts
             .iter()
             .find(|(c, k, d, _)| c == caller && k == key && d == digest)
@@ -945,6 +1010,7 @@ pub(super) fn guarded_projection(
     query: &ProgressQuery,
     budget: &EffectBudget,
 ) -> NativeResult<ControllerProjection> {
+    let domain = caller.admit_native_in(Some(budget))?;
     budget
         .check()
         .map_err(|_| Error::new(Reason::StorageUncertain))?;
@@ -1132,7 +1198,11 @@ pub(super) fn guarded_projection(
             .rows
             .iter()
             .all(|row| slot_reconciled(&h.state, row));
+    domain
+        .check()
+        .map_err(|_| Error::new(Reason::Unauthorized))?;
     Ok(ControllerProjection {
+        domain,
         tip: h.tip,
         progress,
         terminal,
@@ -1246,6 +1316,7 @@ fn linked_binding(b: LinkedSelectionBinding<'_>) -> crate::Result<Vec<u8>> {
 /// Historical EvidenceRecords are durable facts validated by K replay and its
 /// selected ownership inventory, not freshly verified/current native receipts.
 pub(crate) struct LinkedSelectionProof {
+    domain: Arc<super::authority_domain::AssociationPin>,
     scope: LinkedSelectionScope,
     scope_sha256: String,
     root: std::path::PathBuf,
@@ -1263,12 +1334,23 @@ pub(crate) struct LinkedSelectionProof {
     epoch: Option<ControllerSelectionSnapshot>,
 }
 impl LinkedSelectionProof {
+    pub(crate) fn admit_history(&self) -> crate::Result<()> {
+        self.domain.check()?;
+        self.domain.admit()?;
+        self.domain.check()
+    }
+    pub(crate) fn check_domain(&self) -> crate::Result<()> {
+        self.domain.check()
+    }
     #[cfg(test)]
     pub(crate) fn controlled_tip(&self) -> &Option<ExactRef> {
         &self.tip
     }
     /// Callback-free final latch/horizon check; never an execution permit.
     pub(crate) fn check(&self, now: u64, budget: &EffectBudget) -> NativeResult<()> {
+        self.domain
+            .check()
+            .map_err(|_| Error::new(Reason::Unauthorized))?;
         budget
             .check()
             .map_err(|_| Error::new(Reason::StorageUncertain))?;
@@ -1280,7 +1362,9 @@ impl LinkedSelectionProof {
         if now < self.checked_at || now > self.valid_through || now > SAFE {
             return Err(Error::new(Reason::SourceBlocked));
         }
-        Ok(())
+        self.domain
+            .check()
+            .map_err(|_| Error::new(Reason::Unauthorized))
     }
     pub(crate) fn scope(&self) -> &LinkedSelectionScope {
         &self.scope
@@ -1301,15 +1385,17 @@ impl LinkedSelectionProof {
         self.freshness_ms
     }
     pub(crate) fn predecessor_no_execution(&self) -> bool {
-        self.lineage.no_execution
+        self.domain.check().is_ok() && self.lineage.no_execution
     }
     /// Actual new bind Record ref, replacement declaration Record ref, and its
     /// reducer-derived revision. None on a predecessor-only proof.
-    pub(crate) fn selection_records(&self) -> Option<(&ExactRef, &ExactRef, u64)> {
-        self.lineage
+    pub(crate) fn selection_records(&self) -> crate::Result<Option<(&ExactRef, &ExactRef, u64)>> {
+        self.domain.check()?;
+        Ok(self
+            .lineage
             .replacement
             .as_ref()
-            .map(|(bind, declaration, revision)| (bind, declaration, *revision))
+            .map(|(bind, declaration, revision)| (bind, declaration, *revision)))
     }
 
     pub(crate) fn validate_with_guard(
@@ -1319,6 +1405,13 @@ impl LinkedSelectionProof {
         now: u64,
         budget: &EffectBudget,
     ) -> NativeResult<()> {
+        let domain = engine.caller().admit_native_in(Some(budget))?;
+        self.domain
+            .check()
+            .map_err(|_| Error::new(Reason::Unauthorized))?;
+        if !self.domain.matches(&domain) {
+            return Err(Error::new(Reason::Unauthorized));
+        }
         let epoch = self
             .epoch
             .as_ref()
@@ -1353,7 +1446,8 @@ impl LinkedSelectionProof {
             .map_err(|_| Error::new(Reason::ProfileUnqualified))?;
         budget
             .check()
-            .map_err(|_| Error::new(Reason::StorageUncertain))
+            .map_err(|_| Error::new(Reason::StorageUncertain))?;
+        domain.check().map_err(|_| Error::new(Reason::Unauthorized))
     }
 
     /// Revalidate immutable lineage against a possibly later confirmed tip.
@@ -1364,6 +1458,13 @@ impl LinkedSelectionProof {
         guard: &crate::storage::WorkspaceGuard,
         budget: &EffectBudget,
     ) -> NativeResult<()> {
+        let domain = engine.caller().admit_native_in(Some(budget))?;
+        self.domain
+            .check()
+            .map_err(|_| Error::new(Reason::Unauthorized))?;
+        if !self.domain.matches(&domain) {
+            return Err(Error::new(Reason::Unauthorized));
+        }
         if self.mode == LinkedSelectionMode::Predecessor {
             return Err(Error::new(Reason::BindingMismatch));
         }
@@ -1381,7 +1482,7 @@ impl LinkedSelectionProof {
         {
             return Err(Error::new(Reason::BindingMismatch));
         }
-        Ok(())
+        domain.check().map_err(|_| Error::new(Reason::Unauthorized))
     }
     fn same_root(&self, other: &Self) -> bool {
         self.root == other.root
@@ -1606,10 +1707,15 @@ pub(super) fn linked_selection(
     now: u64,
     budget: &EffectBudget,
 ) -> NativeResult<LinkedSelectionProof> {
+    let domain = caller.admit_native_in(Some(budget))?;
     let guard = budget
         .guard(&caller.root)
         .map_err(|_| Error::new(Reason::StorageUncertain))?;
-    linked_guarded(caller, scope, mode, now, budget, &guard)
+    let result = linked_guarded(caller, scope, mode, now, budget, &guard);
+    domain
+        .check()
+        .map_err(|_| Error::new(Reason::Unauthorized))?;
+    result
 }
 
 #[cfg(test)]
@@ -1669,6 +1775,7 @@ pub(super) fn linked_guarded(
 ) -> NativeResult<LinkedSelectionProof> {
     #[cfg(test)]
     let mut timing = LinkedTiming::new(budget, mode);
+    let domain = caller.admit_native_in(Some(budget))?;
     let uncertain = |_| Error::new(Reason::StorageUncertain);
     budget.check().map_err(uncertain)?;
     caller
@@ -1841,7 +1948,11 @@ pub(super) fn linked_guarded(
             .map_err(|_| Error::new(Reason::ProfileUnqualified))?;
     }
     budget.check().map_err(uncertain)?;
+    domain
+        .check()
+        .map_err(|_| Error::new(Reason::Unauthorized))?;
     Ok(LinkedSelectionProof {
+        domain,
         scope_sha256: codec::bytes_hash(&scope.binding().map_err(uncertain)?),
         scope,
         root: caller.root.clone(),

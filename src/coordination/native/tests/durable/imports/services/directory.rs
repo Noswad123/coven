@@ -433,10 +433,12 @@ fn directory_after_source_callback_swap_refuses_current_effect_before_permit() {
     attach(&mut f.d);
     let placeholder = NativeCoordination::provision(dummy_caller(&f.d));
     let mut caller = std::mem::replace(&mut f.d.f.engine, placeholder).into_caller();
-    caller.host = Box::new(SwapSources {
-        base: caller.host,
-        root: f.d.disk.root.clone(),
-        changed: Cell::new(false),
+    caller.host.map_inner(|base| {
+        Box::new(SwapSources {
+            base,
+            root: f.d.disk.root.clone(),
+            changed: Cell::new(false),
+        })
     });
     caller.qualify_directory_host();
     f.d.f.engine = NativeCoordination::provision(caller);

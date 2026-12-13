@@ -701,19 +701,30 @@ fn live_source<'a>(
         .host
         .sources(who, slot.revision, now)
         .map_err(|_| Reason::SourceBlocked)?;
-    validate_live_source(state, who, now, &live)?;
+    validate_live_source(state, caller, who, now, &live)?;
     Ok(live)
 }
 fn validate_live_source(
     state: &State,
+    caller: &TrustedCoordinationCaller,
     who: &Caller,
     now: u64,
     live: &SelectedSources<'_>,
 ) -> Result<(), Reason> {
     let slot = state.slot(who)?;
     let s = slot.selection.as_ref().ok_or(Reason::SelectionPending)?;
-    live.resolver
-        .validate(live.resolved, live.check, now)
+    caller
+        .domain
+        .callback(|| {
+            live.resolver.validate(live.resolved, live.check, now)?;
+            #[cfg(all(test, target_os = "linux"))]
+            if let Some(hooks) = &caller.candidate_hooks {
+                hooks.source_validated(super::positive_publisher::CandidatePublicProbe::new(
+                    caller,
+                ))?;
+            }
+            Ok(())
+        })
         .map_err(|_| Reason::SourceBlocked)?;
     let m = live.resolved.manifest();
     let p = live.resolved.packet();
@@ -825,9 +836,9 @@ impl<'a, 'w> ReportingSources<'a, 'w> {
             .select(who, revision)
             .map_err(|_| Reason::SourceBlocked)?;
         let captured = self.captured.get_mut(&(who.clone(), revision)).unwrap();
-        let outcome = *captured
-            .semantic_valid
-            .get_or_insert_with(|| validate_live_source(self.state, who, self.now, &live));
+        let outcome = *captured.semantic_valid.get_or_insert_with(|| {
+            validate_live_source(self.state, self.caller, who, self.now, &live)
+        });
         if outcome.is_err()
             && let Some(w) = &mut self.window
         {

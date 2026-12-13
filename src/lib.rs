@@ -82,6 +82,7 @@ pub mod repositories;
 pub mod runtime;
 mod runtime_command;
 mod runtime_foreground;
+mod scope_guard;
 mod session_conversations;
 pub mod session_inspection;
 pub mod session_prompts;

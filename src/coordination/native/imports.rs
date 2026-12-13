@@ -587,6 +587,7 @@ pub(super) fn materialize(
     evidence: &VerifiedNativeEvidence,
     io: &impl crate::storage::EvidenceIo,
 ) -> NativeResult<*const std::cell::RefCell<crate::native_sources::artifacts::ArtifactStore>> {
+    let domain = caller.admit_native()?;
     let Control::ImportNative(p) = control else {
         return Err(Error::new(Reason::Unauthorized));
     };
@@ -609,6 +610,12 @@ pub(super) fn materialize(
     let mut store = store
         .try_borrow_mut()
         .map_err(|_| Error::new(Reason::StorageUncertain))?;
+    store
+        .require_scope(caller.domain.raw_pin())
+        .map_err(|_| Error::new(Reason::Unauthorized))?;
+    store
+        .require_budget(&caller.budget)
+        .map_err(|_| Error::new(Reason::StorageUncertain))?;
     let bytes = evidence.result_bytes().unwrap();
     let result = if store.published(&reference) {
         store.confirm_owned_with(guard, &reference, bytes, io)
@@ -623,6 +630,15 @@ pub(super) fn materialize(
     if delivery != crate::storage::Delivery::Committed {
         return Err(Error::new(Reason::StorageUncertain));
     }
+    store
+        .require_scope(caller.domain.raw_pin())
+        .map_err(|_| Error::new(Reason::Unauthorized))?;
+    store
+        .require_budget(&caller.budget)
+        .map_err(|_| Error::new(Reason::StorageUncertain))?;
+    domain
+        .check()
+        .map_err(|_| Error::new(Reason::Unauthorized))?;
     Ok(selected_store)
 }
 

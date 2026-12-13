@@ -251,11 +251,13 @@ fn second_fresh_lookup_aba_cannot_publish_an_unpinned_snapshot() {
         let calls = Rc::new(Cell::new(0));
         let replacement = NativeCoordination::provision(dummy_caller(&f.d));
         let mut caller = std::mem::replace(&mut f.d.f.engine, replacement).into_caller();
-        caller.host = Box::new(SourceABA {
-            base: caller.host,
-            twin,
-            calls: calls.clone(),
-            persistent,
+        caller.host.map_inner(|base| {
+            Box::new(SourceABA {
+                base,
+                twin,
+                calls: calls.clone(),
+                persistent,
+            })
         });
         f.d.f.engine = NativeCoordination::provision(caller);
         let b = service::binding(&f.state(), &who("a")).unwrap();
@@ -653,10 +655,12 @@ fn install_replies(
     );
     let replacement = NativeCoordination::provision(dummy_caller(&f.d));
     let mut caller = std::mem::replace(&mut f.d.f.engine, replacement).into_caller();
-    caller.host = Box::new(ReceiptHost {
-        base: caller.host,
-        profile,
-        producer: qualified.then_some(reader_policy),
+    caller.host.map_inner(|base| {
+        Box::new(ReceiptHost {
+            base,
+            profile,
+            producer: qualified.then_some(reader_policy),
+        })
     });
     f.d.f.engine = NativeCoordination::provision(caller);
 }
@@ -982,12 +986,14 @@ fn temporal_snapshot_captures_same_actual_tuple_once_and_keeps_original_horizons
             self.0.base.sources(c, r, t)
         }
     }
-    caller.host = Box::new(Alternating(SourceABA {
-        base: caller.host,
-        twin,
-        calls: calls.clone(),
-        persistent: false,
-    }));
+    caller.host.map_inner(|base| {
+        Box::new(Alternating(SourceABA {
+            base,
+            twin,
+            calls: calls.clone(),
+            persistent: false,
+        }))
+    });
     f.d.f.engine = NativeCoordination::provision(caller);
     let snapshot = reporting_snapshot(&f, 10, 5);
     assert_eq!(calls.get(), 1);

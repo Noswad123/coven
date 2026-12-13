@@ -465,7 +465,9 @@ impl DurableFixture {
         Self::new_with_mode(artifact, None)
     }
     fn new_with_mode(artifact: bool, mode: Option<witness_backend::Mode>) -> Self {
-        let mut f = Fixture::new();
+        Self::from_fixture(Fixture::new(), artifact, mode)
+    }
+    fn from_fixture(mut f: Fixture, artifact: bool, mode: Option<witness_backend::Mode>) -> Self {
         let directory = f.dir.path().join("owned-inventory-evidence");
         fs::create_dir(&directory).unwrap();
         let guard = WorkspaceGuard::existing(f.dir.path(), Duration::ZERO).unwrap();
@@ -474,7 +476,7 @@ impl DurableFixture {
             use native_sources::artifacts::{ArtifactStore, SelectedRaw};
             storage::prepare_directory(&guard, Path::new("state/coordination-native-v1")).unwrap();
             let body = b"owned generic artifact; not native evidence";
-            let mut store = ArtifactStore::provision(
+            let mut store = ArtifactStore::provision_guarded(
                 &guard,
                 f.engine.caller().workspace.clone(),
                 "inventory-proof",
@@ -483,6 +485,7 @@ impl DurableFixture {
                     bytes: body.len(),
                 }],
                 f.budget.clone(),
+                f.selected_domain.pin().unwrap(),
             )
             .unwrap();
             let (raw, delivery) = store.materialize(&guard, 0, body).unwrap();
@@ -514,7 +517,7 @@ impl DurableFixture {
             "artifacts":artifacts,"unpublished_holds":[],"budget":counts(f.budget.inventory(&guard).unwrap())}));
         drop(guard);
         let mut caller = f.engine.into_caller();
-        caller.inventory = Box::new(disk.clone());
+        caller.inventory.replace_inner(Box::new(disk.clone()));
         f.engine = NativeCoordination::provision(caller);
         Self { f, disk }
     }
@@ -544,10 +547,11 @@ impl DurableFixture {
     }
     fn reopen(self) -> Self {
         let Self { f, disk } = self;
-        // Drop ALL old engine, host, opaque profile, lease and budget state. Only
-        // the selected directory path and independently persisted owner records
-        // are used to construct the next caller and shared inventory.
+        // Drop old engine, host, profile, lease and budget state. The independently
+        // selected immutable domain owner is retained explicitly; root-local
+        // inventory restoration cannot reconstruct its raw-store issuer.
         let Fixture {
+            selected_domain,
             dir,
             engine,
             budget,
@@ -602,6 +606,7 @@ impl DurableFixture {
         };
         let caller = TrustedCoordinationCaller::provision(
             &guard,
+            selected_domain.member().unwrap(),
             "authority".into(),
             serde_json::from_value(catalog["workspace"].clone()).unwrap(),
             batches,
@@ -612,6 +617,7 @@ impl DurableFixture {
         .unwrap();
         drop(guard);
         let f = Fixture {
+            selected_domain,
             dir,
             engine: NativeCoordination::provision(caller),
             pins,
