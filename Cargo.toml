@@ -52,6 +52,7 @@ include = [
     "/tests/fixtures/opencode_extension/KITSUNE_LICENSE",
     # Frozen comparison data embedded by the literal classifier unit tests.
     "/tests/fixtures/kitsune_process_policy/reference.json",
+    "/tests/fixtures/native_execution/*.json",
     "/tests/native_package.rs",
     # Never collect nested harness build outputs or interim source trees.
     "!/src/**/target/**",

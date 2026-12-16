@@ -9,10 +9,22 @@ fn command(cwd: &Path) -> Command {
         .env_clear()
         .current_dir(cwd)
         .args(["doctor", "status"]);
+    loader_paths(&mut command);
     command
 }
 
+fn loader_paths(command: &mut Command) {
+    // Retain only loader configuration required by the already-built executable,
+    // not HOME/XDG or provider/runtime configuration under test.
+    for key in ["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+}
+
 fn report(command: &mut Command) -> Value {
+    loader_paths(command);
     let output = command.arg("--json").output().unwrap();
     assert!(output.status.success(), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
@@ -24,6 +36,11 @@ fn report(command: &mut Command) -> Value {
     } else {
         &[]
     };
+    let native_versions: &[u32] = if cfg!(any(target_os = "linux", target_os = "macos")) {
+        &[1, 2]
+    } else {
+        &[]
+    };
     assert_eq!(
         value,
         json!({
@@ -32,7 +49,7 @@ fn report(command: &mut Command) -> Value {
             "executable": Path::new(env!("CARGO_BIN_EXE_coven")).canonicalize().unwrap(),
             "capabilities": {
                 "integration_runtime": {"versions": versions},
-                "native_event_reporting": {"versions": versions}
+                "native_event_reporting": {"versions": native_versions}
             },
             "defaults": value["defaults"],
             "diagnostics": value["diagnostics"]

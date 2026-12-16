@@ -195,6 +195,237 @@ fn wait_name(kit: &Kit, expected: &str) -> Value {
 }
 
 #[test]
+fn native_execution_capture_reaches_presenter_and_expires_without_losing_current_row() {
+    let root = physical_temp::tempdir();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(root.path().join("coven.json"), "{}").unwrap();
+    let kit = Kit::start(root.path(), "execution");
+    let path = root.path().join("native.sock");
+    let mut receiver = Receiver(
+        Command::new(env!("CARGO_BIN_EXE_coven"))
+            .args(["agent", "run"])
+            .arg(root.path())
+            .arg("--socket")
+            .arg(&path)
+            .arg("--kitsune-socket")
+            .arg(root.path().join("kit.sock"))
+            .args(["--source", "queueSource2", "--json"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let ready = Instant::now() + Duration::from_secs(5);
+    while agent_management::observations_arguments(path.to_str().unwrap(), true).is_err() {
+        assert!(Instant::now() < ready);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let mut capture: Value =
+        serde_json::from_str(include_str!("fixtures/native_execution/succeeded.json")).unwrap();
+    for (index, (state, reason, status, display)) in [
+        (
+            "succeeded",
+            "response_completed",
+            Some("success"),
+            "Response completed",
+        ),
+        (
+            "failed",
+            "response_truncated",
+            Some("error"),
+            "Response truncated: output limit reached",
+        ),
+        ("failed", "run_failed", Some("error"), "Run failed"),
+        ("cancelled", "run_cancelled", None, "Run cancelled"),
+        ("abandoned", "run_abandoned", None, "Run abandoned"),
+        ("running", "run_started", Some("running"), "Run started"),
+        (
+            "succeeded",
+            "response_completed",
+            Some("success"),
+            "Response completed",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        capture["sequence"] = json!(index + 1);
+        capture["operation"]["order"] = json!(index + 1);
+        capture["operation"]["run_id"] = json!(format!("33333333-3333-4333-8333-{index:012x}"));
+        capture["operation"]["state"] = json!(state);
+        capture["operation"]["reason"] = json!(reason);
+        capture["operation"]["age_ms"] = json!(if index == 6 { 26_000 } else { 0 });
+        agent_management::native_report_payload(
+            path.to_str().unwrap(),
+            capture.to_string().as_bytes(),
+            true,
+        )
+        .unwrap();
+        let end = Instant::now() + Duration::from_secs(3);
+        loop {
+            let row = wait_name(&kit, "Djinn");
+            if row["detail"].as_str().unwrap().contains(display)
+                && row["presentation"]["status"] == status.map_or(Value::Null, |s| json!(s))
+            {
+                break;
+            }
+            assert!(Instant::now() < end, "missing {state}: {row}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let end = Instant::now() + Duration::from_secs(4);
+    loop {
+        let row = wait_name(&kit, "Djinn");
+        if row["presentation"]["status"] == "unknown" {
+            break;
+        }
+        assert!(
+            Instant::now() < end,
+            "result color survived semantic expiry: {row}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    capture["operation"] = Value::Null;
+    for sequence in [8, 9] {
+        capture["sequence"] = json!(sequence);
+        agent_management::native_report_payload(
+            path.to_str().unwrap(),
+            capture.to_string().as_bytes(),
+            true,
+        )
+        .unwrap();
+        let end = Instant::now() + Duration::from_secs(3);
+        loop {
+            let row = wait_name(&kit, "Djinn");
+            if row["presentation"]["status"].is_null() {
+                assert!(!row.to_string().contains("Response completed"));
+                break;
+            }
+            assert!(
+                Instant::now() < end,
+                "fresh idle masked by expired result: {row}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let public: Value = serde_json::from_str(
+        &agent_management::observations_arguments(path.to_str().unwrap(), true)
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(public.as_object().unwrap().len(), 6);
+    assert!(!public.to_string().contains("_publisher"));
+    assert_eq!(public["observations"][0]["reported_state"], "idle");
+    drop(receiver.0.stdin.take());
+    receiver.finish();
+}
+
+/// Opt-in source-pair check, not a native model run or rendered-sidebar claim.
+/// Set DJINN_NATIVE_REPORTER_DRIVER to the sibling Djinn harness and BUN_BIN to
+/// an existing Bun executable; no downloads or installation occur.
+#[test]
+#[ignore = "requires an explicitly selected sibling Djinn source harness and Bun"]
+fn real_djinn_reporter_reaches_native_ingress_and_presentation() {
+    let driver = std::env::var("DJINN_NATIVE_REPORTER_DRIVER").expect("select Djinn driver");
+    let bun = std::env::var("BUN_BIN").expect("select existing Bun");
+    assert!(std::path::Path::new(&driver).is_absolute());
+    assert!(std::path::Path::new(&bun).is_absolute());
+    let root = physical_temp::tempdir();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(root.path().join("coven.json"), "{}").unwrap();
+    let kit = Kit::start(root.path(), "execution");
+    let path = root.path().join("native.sock");
+    let mut receiver = Receiver(
+        Command::new(env!("CARGO_BIN_EXE_coven"))
+            .args(["agent", "run"])
+            .arg(root.path())
+            .arg("--socket")
+            .arg(&path)
+            .arg("--kitsune-socket")
+            .arg(root.path().join("kit.sock"))
+            .args(["--source", "queueSource2", "--json"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let ready = Instant::now() + Duration::from_secs(5);
+    while agent_management::observations_arguments(path.to_str().unwrap(), true).is_err() {
+        assert!(Instant::now() < ready, "isolated receiver was not ready");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let mut producer = Receiver(
+        Command::new(bun)
+            .arg(driver)
+            .arg(env!("CARGO_BIN_EXE_coven"))
+            .arg(&path)
+            .arg(root.path().join("reporter-trace.jsonl"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let mut row_id = None;
+    for (status, reason) in [
+        ("running", "Run started"),
+        ("success", "Response completed"),
+        ("running", "Run started"),
+        ("attention", "Input and approval required"),
+        ("attention", "Input required"),
+        ("running", "Run started"),
+        ("error", "Response truncated: output limit reached"),
+    ] {
+        writeln!(producer.0.stdin.as_mut().unwrap(), "next").unwrap();
+        producer.0.stdin.as_mut().unwrap().flush().unwrap();
+        let end = Instant::now() + Duration::from_secs(4);
+        loop {
+            let row = wait_name(&kit, "Djinn");
+            if row["presentation"]["status"] == status
+                && row["detail"].as_str().unwrap().contains(reason)
+            {
+                match &row_id {
+                    None => row_id = Some(row["id"].clone()),
+                    Some(id) => assert_eq!(&row["id"], id, "native observation identity changed"),
+                }
+                for private in [
+                    "ses_arc0059",
+                    "per_example",
+                    "que_example",
+                    "run_id",
+                    "occurrence_id",
+                ] {
+                    assert!(!row.to_string().contains(private), "private field leaked");
+                }
+                break;
+            }
+            assert!(
+                Instant::now() < end,
+                "missing {status}/{reason}: {row}; reporter receipts: {}",
+                fs::read_to_string(root.path().join("reporter-trace.jsonl")).unwrap_or_default()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let public: Value = serde_json::from_str(
+        &agent_management::observations_arguments(path.to_str().unwrap(), true)
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(public["observations"].as_array().unwrap().len(), 1);
+    assert_eq!(public.as_object().unwrap().len(), 6);
+    assert!(!public.to_string().contains("_publisher"));
+    drop(producer.0.stdin.take());
+    producer.finish();
+    drop(receiver.0.stdin.take());
+    receiver.finish();
+}
+
+#[test]
 fn normal_names_follow_manual_pane_rename_movement_and_fail_closed_without_refreshing_facts() {
     let root = physical_temp::tempdir();
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -1049,7 +1280,10 @@ impl Kit {
                             reply["snapshot"]["integration_views"]["supported_versions"] =
                                 json!([1, 2]);
                         }
-                        if matches!(mode, "v3" | "lost_open_v3" | "reject_v3" | "names") {
+                        if matches!(
+                            mode,
+                            "v3" | "lost_open_v3" | "reject_v3" | "names" | "execution"
+                        ) {
                             reply["snapshot"]["integration_views"]["supported_versions"] =
                                 json!([1, 2, 3]);
                         }
@@ -1097,7 +1331,7 @@ impl Kit {
                         revision = 0;
                         assert_eq!(
                             params["version"],
-                            if matches!(mode, "v3" | "lost_open_v3" | "names") {
+                            if matches!(mode, "v3" | "lost_open_v3" | "names" | "execution") {
                                 3
                             } else if matches!(mode, "v2" | "lost_open_v2") {
                                 2
@@ -1119,7 +1353,7 @@ impl Kit {
                         for row in params["items"].as_array().unwrap() {
                             assert_eq!(
                                 row.as_object().unwrap().len(),
-                                if matches!(mode, "v3" | "names") {
+                                if matches!(mode, "v3" | "names" | "execution") {
                                     5
                                 } else if mode == "v2" {
                                     4
@@ -1128,14 +1362,17 @@ impl Kit {
                                 }
                             );
                             assert!(row["detail"].as_str().unwrap().len() <= 512);
-                            if matches!(mode, "v2" | "v3" | "names") {
+                            if matches!(mode, "v2" | "v3" | "names" | "execution") {
                                 assert!(row["presentation"]["label"].as_str().unwrap().len() <= 48);
-                                assert!(!matches!(
-                                    row["presentation"]["status"].as_str(),
-                                    Some("success" | "error")
-                                ));
+                                assert!(
+                                    mode == "execution"
+                                        || !matches!(
+                                            row["presentation"]["status"].as_str(),
+                                            Some("success" | "error")
+                                        )
+                                );
                             }
-                            if matches!(mode, "v3" | "names") {
+                            if matches!(mode, "v3" | "names" | "execution") {
                                 let info = row["information"].as_object().unwrap();
                                 assert_eq!(info.len(), 3);
                                 let mut bytes = 0;

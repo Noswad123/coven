@@ -14,6 +14,9 @@ use std::{
 };
 
 pub const RPC: &str = "coven.native-events.v1";
+pub const RPC_V2: &str = "coven.native-events.v2";
+#[path = "native/execution.rs"]
+mod execution;
 pub const PROVIDER_RPC: &str = "coven.provider-events.v1";
 pub const CONTROL_RPC: &str = "coven.observation-control.v1";
 pub const ATTACHMENT_RPC: &str = "coven.client-attachments.v1";
@@ -108,6 +111,7 @@ fn identifier(value: &str) -> Result<&str> {
 pub fn params_for_envelope(value: &Value) -> Result<Value> {
     match text(value, "contract")? {
         ENVELOPE => params(value, true),
+        "djinn.native-events.v2" => execution::params(value, true),
         PROVIDER_RPC => provider_params(value, true),
         _ => Err(Error("agent_contract_mismatch")),
     }
@@ -226,6 +230,7 @@ pub(super) fn params(value: &Value, envelope: bool) -> Result<Value> {
 }
 
 struct Observation {
+    execution: execution::Execution,
     id: String,
     provider: String,
     profile: Option<String>,
@@ -237,6 +242,7 @@ struct Observation {
 }
 
 struct Pending {
+    occurrence_id: Option<String>,
     at: Instant,
     occurrence_seq: u64,
     acknowledged: bool,
@@ -275,6 +281,20 @@ impl Observation {
             .min()
         {
             return Some(("blocked", at));
+        }
+        if let Some((state, end)) = self.execution.fact() {
+            // An expired outcome must not mask a current read made after its
+            // deadline, nor fall back to activity sampled with the old result.
+            if now < end
+                || self
+                    .status
+                    .is_none_or(|(_, at)| at < end || !fresh(at, now))
+            {
+                return Some((
+                    if now < end { state } else { "unknown" },
+                    end - EVIDENCE_TTL,
+                ));
+            }
         }
         if let Some((state, at)) = self.status {
             if fresh(at, now) {
@@ -457,6 +477,7 @@ impl NativeStore {
                 self.observations.insert(
                     key.clone(),
                     Observation {
+                        execution: Default::default(),
                         id: format!(
                             "{:x}",
                             Sha256::digest(
@@ -657,6 +678,7 @@ impl NativeStore {
         for ((owner, _), observation) in &mut self.observations {
             if owner == instance {
                 observation.status = None;
+                observation.execution.invalidate();
                 observation.pending.clear();
             }
         }
@@ -714,6 +736,10 @@ impl NativeStore {
     pub fn report(&mut self, value: &Value, now: Instant) -> Result<Value> {
         let p = params(value, false)?;
         self.report_validated(p, now)
+    }
+
+    pub fn report_v2(&mut self, value: &Value, now: Instant) -> Result<Value> {
+        self.report_validated(execution::params(value, false)?, now)
     }
 
     pub fn report_provider(&mut self, value: &Value, now: Instant) -> Result<Value> {
@@ -810,6 +836,7 @@ impl NativeStore {
             .observations
             .entry(key.clone())
             .or_insert_with(|| Observation {
+                execution: Default::default(),
                 id: format!(
                     "{:x}",
                     Sha256::digest(
@@ -836,13 +863,71 @@ impl NativeStore {
             });
         observation.attachment_only = false;
         match event {
+            "session.execution" => {
+                if let Err(error) = observation.execution.apply(&p["operation"], now) {
+                    if error.code() == "agent_capacity" {
+                        observation.status = None;
+                        observation.pending.clear();
+                    }
+                    return Err(error);
+                }
+                // Lifecycle settlement can precede the status owner's idle update.
+                // Supplied native ownership is authoritative over residual busy.
+                if p["operation"].is_null()
+                    && matches!(p["activity"].as_str(), Some("busy" | "retry"))
+                {
+                    observation.execution.supersede_result(now);
+                }
+                let mut pending = BTreeMap::new();
+                for item in p["pending"].as_array().unwrap() {
+                    let key = (
+                        text(item, "kind")?.to_owned(),
+                        text(item, "request_id")?.to_owned(),
+                    );
+                    let occurrence = text(item, "occurrence_id")?;
+                    let old = observation
+                        .pending
+                        .remove(&key)
+                        .filter(|old| old.occurrence_id.as_deref() == Some(occurrence));
+                    let mut entry = if let Some(old) = old {
+                        old
+                    } else {
+                        self.occurrence = self
+                            .occurrence
+                            .checked_add(1)
+                            .ok_or(Error("agent_capacity"))?;
+                        Pending {
+                            at: now,
+                            occurrence_seq: self.occurrence,
+                            acknowledged: false,
+                            occurrence_id: Some(occurrence.to_owned()),
+                        }
+                    };
+                    entry.at = now;
+                    pending.insert(key, entry);
+                }
+                observation.pending = pending;
+                observation.status = Some((
+                    match p["activity"].as_str().unwrap() {
+                        "busy" | "retry" => "working",
+                        "idle" => "idle",
+                        _ => "unknown",
+                    },
+                    now,
+                ));
+            }
             "session.deleted" => {
+                observation.execution.invalidate();
                 observation.ended = Some(now);
                 observation.status = None;
                 observation.pending.clear();
             }
             "session.created" | "session.updated" => {}
             "session.status" => {
+                if p["status"] != "idle" {
+                    observation.execution.supersede_result(now);
+                    observation.execution.invalidate();
+                }
                 let state = if p["status"] == "idle" {
                     "idle"
                 } else {
@@ -867,6 +952,7 @@ impl NativeStore {
                         .checked_add(1)
                         .ok_or(Error("agent_capacity"))?;
                     entry.insert(Pending {
+                        occurrence_id: None,
                         at: now,
                         occurrence_seq: self.occurrence,
                         acknowledged: false,
@@ -918,6 +1004,19 @@ impl NativeStore {
                 })
                 .collect::<Vec<_>>()
         );
+        let semantics = json!(
+            self.observations
+                .values()
+                .filter(|o| deadlines.contains_key(&o.id))
+                .filter_map(|o| o.semantic(now).map(|(state, reason, end)| json!({
+                    "id":format!("observation:{}", o.id), "state":state, "reason":reason,
+                    "until":crate::agent_management_presentation::naming_tick(end)
+                })))
+                .collect::<Vec<_>>()
+        );
+        if !semantics.as_array().unwrap().is_empty() {
+            view["_publisher_semantics"] = semantics;
+        }
         view
     }
 

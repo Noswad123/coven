@@ -78,7 +78,9 @@ pub fn status() -> Result<Status> {
             integration_runtime: Capability {
                 versions: versions.clone(),
             },
-            native_event_reporting: Capability { versions },
+            native_event_reporting: Capability {
+                versions: if supported { vec![1, 2] } else { vec![] },
+            },
         },
         defaults: Defaults {
             integration_state_root,
@@ -127,12 +129,17 @@ mod tests {
         } else {
             &[]
         };
+        let native_versions: &[u32] = if cfg!(any(target_os = "linux", target_os = "macos")) {
+            &[1, 2]
+        } else {
+            &[]
+        };
         assert_eq!(status.contract, "coven.doctor-status.v1");
         assert_eq!(status.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(status.capabilities.integration_runtime.versions, versions);
         assert_eq!(
             status.capabilities.native_event_reporting.versions,
-            versions
+            native_versions
         );
         assert_eq!(
             std::path::Path::new(&status.executable),
@@ -147,7 +154,7 @@ mod tests {
                 "executable": status.executable,
                 "capabilities": {
                     "integration_runtime": {"versions": versions},
-                    "native_event_reporting": {"versions": versions}
+                    "native_event_reporting": {"versions": native_versions}
                 },
                 "defaults": {"integration_state_root": status.defaults.integration_state_root},
                 "diagnostics": status.diagnostics

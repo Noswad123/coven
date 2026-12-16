@@ -72,7 +72,7 @@ pub fn native_report_arguments(socket: &str, json: bool) -> Result<TaskOutput> {
     let mut payload = Vec::new();
     std::io::stdin()
         .lock()
-        .take(8193)
+        .take(196_609)
         .read_to_end(&mut payload)?;
     native_report_payload(socket, &payload, json)
 }
@@ -153,10 +153,22 @@ pub fn attachment_report_payload(
 pub fn native_report_payload(socket: &str, payload: &[u8], json: bool) -> Result<TaskOutput> {
     #[cfg(unix)]
     {
-        let envelope = decode(payload, 8192)?;
+        let envelope = decode(payload, 196_608).map_err(|error| {
+            if payload.len() > 8192 {
+                Error("agent_payload_limit")
+            } else {
+                error
+            }
+        })?;
+        require(
+            envelope["contract"] == "djinn.native-events.v2" || payload.len() <= 8192,
+            "agent_payload_limit",
+        )?;
         let params = native::params_for_envelope(&envelope)?;
         let rpc = if envelope["contract"] == native::PROVIDER_RPC {
             native::PROVIDER_RPC
+        } else if envelope["contract"] == "djinn.native-events.v2" {
+            native::RPC_V2
         } else {
             native::RPC
         };

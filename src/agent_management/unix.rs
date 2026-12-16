@@ -443,7 +443,11 @@ fn handle_normal_navigation_with_clock(
     admission: Option<&std::sync::atomic::AtomicU64>,
     mut now: impl FnMut() -> Instant,
 ) -> Result<Vec<u8>> {
-    let request = decode(bytes, 8192)?;
+    let request = decode(bytes, 196_608)?;
+    require(
+        request["contract"] == native::RPC_V2 || bytes.len() <= 8192,
+        "agent_payload_limit",
+    )?;
     if request.get("contract").and_then(Value::as_str) == Some(CONTRACT) {
         return handle_decoded(store, &request, admission);
     }
@@ -459,6 +463,7 @@ fn handle_normal_navigation_with_clock(
                 && matches!(
                     contract,
                     native::RPC
+                        | native::RPC_V2
                         | facts::RPC
                         | native::PROVIDER_RPC
                         | native::CONTROL_RPC
@@ -501,6 +506,8 @@ fn handle_normal_navigation_with_clock(
             native.report_attachment(params, &store.epoch, now)
         } else if contract == native::PROVIDER_RPC {
             native.report_provider(params, now)
+        } else if contract == native::RPC_V2 {
+            native.report_v2(params, now)
         } else {
             native.report(params, now)
         }
@@ -508,6 +515,7 @@ fn handle_normal_navigation_with_clock(
     let contract = if matches!(
         contract,
         native::RPC
+            | native::RPC_V2
             | facts::RPC
             | native::PROVIDER_RPC
             | native::CONTROL_RPC
@@ -650,7 +658,7 @@ fn receive(
             Ok(0) => return Err(Error("agent_incomplete_frame")),
             Ok(n) => {
                 bytes.extend_from_slice(&chunk[..n]);
-                require(bytes.len() <= 8192, "agent_payload_limit")?;
+                require(bytes.len() <= 196_608, "agent_payload_limit")?;
                 if let Some(index) = bytes.iter().position(|b| *b == b'\n') {
                     require(index + 1 == bytes.len(), "agent_invalid_frame")?;
                     return Ok(bytes);
@@ -705,7 +713,15 @@ pub(crate) fn call_contract(
     let mut frame =
         serde_json::to_vec(&json!({"id":id,"contract":contract,"method":method,"params":params}))?;
     frame.push(b'\n');
-    require(frame.len() <= 8192, "agent_payload_limit")?;
+    require(
+        frame.len()
+            <= if contract == native::RPC_V2 {
+                196_608
+            } else {
+                8192
+            },
+        "agent_payload_limit",
+    )?;
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     tests::checkpoint("pre_connect");
     node.fence()?;
@@ -791,7 +807,7 @@ pub(crate) fn call_contract(
         .ok_or(Error("agent_delivery_uncertain"))?;
     if matches!(
         contract,
-        native::RPC | facts::RPC | native::PROVIDER_RPC | native::ATTACHMENT_RPC
+        native::RPC | native::RPC_V2 | facts::RPC | native::PROVIDER_RPC | native::ATTACHMENT_RPC
     ) {
         require(
             *result == json!({"type":"accepted","delivery":"volatile"}),
@@ -1799,6 +1815,51 @@ mod tests {
             saved,
             fs::read(root.path().join("state/agent-management.json")).unwrap()
         );
+    }
+
+    #[test]
+    fn native_execution_fixture_uses_actual_closed_ingress_and_large_pending_bound() {
+        let root = private_root();
+        fs::write(root.path().join("coven.json"), b"marker").unwrap();
+        let mut store = store::Store::open(root.path()).unwrap();
+        let mut native = native::NativeStore::default();
+        let capture: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/native_execution/succeeded.json"
+        ))
+        .unwrap();
+        let mut p = native::params_for_envelope(&capture).unwrap();
+        for sequence in 1..=2 {
+            p["sequence"] = json!(sequence);
+            if sequence == 2 {
+                p["pending"] = json!(
+                    (0..128)
+                        .map(|n| json!({"kind":"question",
+                    "request_id":format!("{n:03}{}", "\\".repeat(509)),
+                    "occurrence_id":format!("77777777-7777-4777-8777-{n:012x}")}))
+                        .collect::<Vec<_>>()
+                );
+            }
+            let request =
+                json!({"id":"a".repeat(32),"contract":native::RPC_V2,"method":"report","params":p});
+            let bytes = serde_json::to_vec(&request).unwrap();
+            if sequence == 2 {
+                assert!(bytes.len() > 98_304);
+            }
+            let response: Value =
+                serde_json::from_slice(&handle_normal(&mut store, &mut native, &bytes).unwrap())
+                    .unwrap();
+            assert_eq!(response["type"], "result", "{response}");
+            assert_eq!(response["contract"], native::RPC_V2);
+        }
+        let view = native.publisher_projection(
+            store.projection(),
+            Instant::now(),
+            &std::collections::BTreeMap::new(),
+        );
+        assert_eq!(view["_publisher_semantics"][0]["reason"], "Input required");
+        let public = native.projection(store.projection(), Instant::now());
+        native::validate_control_result("observations", &public).unwrap();
+        assert!(!public.to_string().contains("ses_example"));
     }
 
     #[test]

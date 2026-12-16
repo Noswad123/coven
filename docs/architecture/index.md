@@ -28,6 +28,8 @@ Current contracts take precedence over historical migration summaries.
   stores, receiver locks, Unix socket privacy and platform admission.
 - [Native attachment](NATIVE_ATTACHMENT_CONTRACT.md): selected-root Djinn
   display associations, captured targets, producer leases and ambiguity handling.
+- [Native execution](NATIVE_EXECUTION_CONTRACT.md): v2 execution snapshots,
+  current wait occurrences, result-age fences and private presentation deadlines.
 - [Native hook facts](NATIVE_HOOK_FACTS_CONTRACT.md): unordered Codex/Copilot
   facts, bounded freshness and inert manual hook planning.
 - [Native provider events](NATIVE_PROVIDER_EVENTS_CONTRACT.md): independent

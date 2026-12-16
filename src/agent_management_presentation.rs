@@ -169,6 +169,7 @@ struct DisplayRow {
     state: &'static str,
     status: Option<&'static str>,
     current_until: Option<u64>,
+    semantic_until: Option<u64>,
     information: Information,
     qualified_bundle: Option<QualifiedBundle>,
 }
@@ -367,6 +368,7 @@ fn display_row(
         state,
         status,
         current_until: None,
+        semantic_until: None,
         information: Information::unknown(),
         qualified_bundle: None,
     }
@@ -374,6 +376,15 @@ fn display_row(
 
 impl Model {
     fn expire_current(&mut self, tick: u64) {
+        for row in &mut self.rows {
+            if row.semantic_until.is_some_and(|until| tick >= until) {
+                row.state = "Unknown";
+                row.status = Some("unknown");
+                row.detail = "Coven: native execution evidence expired".into();
+                row.information = Information::unknown();
+                row.semantic_until = None;
+            }
+        }
         self.rows
             .retain(|row| row.current_until.is_none_or(|until| tick < until));
     }
@@ -384,6 +395,7 @@ impl Model {
             .flat_map(|row| {
                 [
                     row.current_until,
+                    row.semantic_until,
                     row.qualified_bundle.as_ref().map(|bundle| bundle.until),
                 ]
                 .into_iter()
@@ -412,15 +424,27 @@ impl Model {
             {
                 return Err(Failure::new("integration_view_invalid_frame"));
             }
-            let mut item = json!({"id":row.id,"label":row.label,"detail":row.detail});
+            let expired = row.semantic_until.is_some_and(|until| tick >= until);
+            let mut item = json!({"id":row.id,"label":row.label,"detail":if expired {
+                "Coven: native execution evidence expired"
+            } else { &row.detail }});
             if version >= 2 {
                 item["presentation"] = json!({"label":""});
-                if let Some(status) = row.status {
+                if let Some(status) = if row.semantic_until.is_some_and(|until| tick >= until) {
+                    Some("unknown")
+                } else {
+                    row.status
+                } {
                     item["presentation"]["status"] = json!(status);
                 }
             }
             if version >= 3 {
-                let info = &row.information;
+                let expired_info = Information::unknown();
+                let info = if row.semantic_until.is_some_and(|until| tick >= until) {
+                    &expired_info
+                } else {
+                    &row.information
+                };
                 let mut total = 0;
                 for lines in [&info.attention, &info.activity, &info.context] {
                     if lines.len() > 4 {
@@ -676,11 +700,62 @@ fn snapshot(model: &Mutex<Value>, selected: Option<&str>) -> WireResult<Option<M
             ));
             rows.last_mut().unwrap().current_until = current_until;
             rows.last_mut().unwrap().information = reported_information(observation)?;
+            if let Some(hints) = value.get("_publisher_semantics") {
+                let hints = hints
+                    .as_array()
+                    .filter(|h| h.len() <= 128)
+                    .ok_or_else(invalid)?;
+                let mut matching = hints.iter().filter(|h| h["id"] == rows.last().unwrap().id);
+                if let Some(hint) = matching.next() {
+                    if matching.next().is_some()
+                        || provider != "djinn"
+                        || origin != "djinn_native_event"
+                        || hint.as_object().is_none_or(|o| o.len() != 4)
+                    {
+                        return Err(invalid());
+                    }
+                    let state = hint["state"].as_str().ok_or_else(invalid)?;
+                    let reason = hint["reason"].as_str().ok_or_else(invalid)?;
+                    if !matches!(
+                        (state, reason),
+                        ("running", "Run started")
+                            | ("success", "Response completed")
+                            | (
+                                "error",
+                                "Run failed" | "Response truncated: output limit reached"
+                            )
+                            | ("neutral", "Run cancelled" | "Run abandoned")
+                            | (
+                                "attention",
+                                "Input required"
+                                    | "Approval required"
+                                    | "Input and approval required"
+                            )
+                    ) {
+                        return Err(invalid());
+                    }
+                    let until = hint["until"].as_u64().ok_or_else(invalid)?;
+                    let row = rows.last_mut().unwrap();
+                    row.semantic_until = Some(until);
+                    row.status = match state {
+                        "running" => Some("running"),
+                        "success" => Some("success"),
+                        "error" => Some("error"),
+                        "attention" => Some("attention"),
+                        _ => None,
+                    };
+                    row.detail = format!("Coven: {reason}; native execution, caller unverified");
+                    row.information.activity = vec![reason.into()];
+                    if state == "attention" {
+                        row.information.attention = vec![reason.into()];
+                    }
+                }
+            }
         }
         if summary {
             rows.push(DisplayRow { id: "normal:limits".into(), label: "Evidence limits".into(), fallback: "Evidence limits",
                 detail: format!("{omitted} observations omitted from this view; {retired} native observations retired; bounded volatile history and replay protection"),
-                 state: "Notice", status: None, current_until: None, qualified_bundle: None,
+                 state: "Notice", status: None, current_until: None, semantic_until: None, qualified_bundle: None,
                  information: Information { attention: vec!["Some evidence omitted or retired from this view.".into(), format!("Omitted: {omitted}; retired: {retired}.")],
                      activity: vec!["Bounded evidence history; not a current census.".into()], context: vec![] } });
         }
@@ -783,7 +858,12 @@ fn replace_preflight(
     if revision & 1 != 0 || admission != Some(revision) {
         return Err(Failure::new(REFRESH_NEEDED));
     }
-    if let Some(until) = rows.iter().filter_map(|row| row.current_until).min() {
+    if let Some(until) = rows
+        .iter()
+        .flat_map(|row| [row.current_until, row.semantic_until])
+        .flatten()
+        .min()
+    {
         if tick >= until {
             return Err(Failure::new(REFRESH_NEEDED));
         }
@@ -1232,6 +1312,7 @@ fn run(
             let tick = naming_tick(Instant::now());
             if current.rows.iter().any(|row| {
                 row.current_until.is_some_and(|until| tick >= until)
+                    || row.semantic_until.is_some_and(|until| tick >= until)
                     || row
                         .qualified_bundle
                         .as_ref()
@@ -2934,6 +3015,107 @@ mod tests {
                 model.items(2).unwrap()[0]["label"]
             );
         }
+    }
+
+    #[test]
+    fn private_execution_hints_validate_and_cached_semantics_expire_while_hosted() {
+        let id = format!("observation:{}", "a".repeat(64));
+        let tick = naming_tick(Instant::now());
+        let value = json!({"contract":"coven.normal-observations.v1","server_epoch":"epoch",
+            "authorization":"none","omitted_observations":0,"retired_native_observations":0,
+            "observations":[{"observation_id":"a".repeat(64),"provider":"djinn","origin":"djinn_native_event",
+                "capability":"activity","freshness":"fresh","reported_state":"idle","age_ms":0,
+                "hosting_state":"local_full_tui_root"}],
+            "_publisher_current":[{"id":id,"until":tick + 60_000}],
+            "_publisher_semantics":[{"id":id,"state":"success","reason":"Response completed","until":tick + 1000}]});
+        let mut model = super::snapshot(&Mutex::new(value.clone()), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            model.items(4).unwrap()[0]["presentation"]["status"],
+            "success"
+        );
+        model.expire_current(tick + 1000);
+        assert_eq!(model.rows.len(), 1);
+        assert_eq!(
+            model.items(4).unwrap()[0]["presentation"]["status"],
+            "unknown"
+        );
+        assert!(
+            !model
+                .items(4)
+                .unwrap()
+                .to_string()
+                .contains("Response completed")
+        );
+        for (state, reason) in [
+            ("error", "Response truncated: output limit reached"),
+            ("attention", "Input required"),
+            ("attention", "Approval required"),
+            ("attention", "Input and approval required"),
+            ("neutral", "Run cancelled"),
+        ] {
+            let mut v = value.clone();
+            v["_publisher_semantics"][0]["state"] = json!(state);
+            v["_publisher_semantics"][0]["reason"] = json!(reason);
+            let model = super::snapshot(&Mutex::new(v), None).unwrap().unwrap();
+            let items = model.items(4).unwrap();
+            assert!(items.to_string().contains(reason));
+            assert_eq!(
+                items[0]["presentation"]["status"],
+                if state == "neutral" {
+                    Value::Null
+                } else {
+                    json!(state)
+                }
+            );
+        }
+        for (field, bad) in [
+            ("state", json!("paused")),
+            ("reason", json!("private error body")),
+            ("until", json!("tomorrow")),
+        ] {
+            let mut v = value.clone();
+            v["_publisher_semantics"][0][field] = bad;
+            assert!(super::snapshot(&Mutex::new(v), None).is_err());
+        }
+        let mut v = value.clone();
+        v["_publisher_semantics"] = json!([
+            value["_publisher_semantics"][0],
+            value["_publisher_semantics"][0]
+        ]);
+        assert!(super::snapshot(&Mutex::new(v), None).is_err());
+        let mut v = value;
+        v["_publisher_semantics"][0]["until"] = json!(tick);
+        let cached = super::snapshot(&Mutex::new(v.clone()), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cached.items(4).unwrap()[0]["presentation"]["status"],
+            "unknown"
+        );
+        assert!(
+            !cached
+                .items(4)
+                .unwrap()
+                .to_string()
+                .contains("Response completed")
+        );
+        // A fresh idle projection has no outcome hint. Caching it must retain
+        // neutral idle, rather than preserve the prior result or its expiry.
+        v.as_object_mut().unwrap().remove("_publisher_semantics");
+        let mut idle = super::snapshot(&Mutex::new(v), None).unwrap().unwrap();
+        idle.expire_current(tick + 2000);
+        assert_eq!(idle.rows.len(), 1);
+        assert_eq!(idle.rows[0].state, "Idle");
+        assert!(idle.items(4).unwrap()[0]["presentation"]["status"].is_null());
+        assert!(
+            !idle
+                .items(4)
+                .unwrap()
+                .to_string()
+                .contains("Response completed")
+        );
     }
 
     #[test]
