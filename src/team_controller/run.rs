@@ -6,6 +6,11 @@ use crate::{
     coordination::native::{self as k, types as kt},
     native_profile::ProofSelector,
 };
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use native_worker::import_normal_reserve_members_only;
+use native_worker::native_import_progress;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use native_worker::{SelectedNativeImportBinding, import_successful_composer_reserve};
 use std::{
     fs::File,
     os::unix::net::UnixStream,
@@ -236,37 +241,7 @@ impl NormalRun<'_> {
         k::EffectBudget::new(unit.deadline(), unit.stop().flag())
     }
     fn progress(&self, unit: &ControlUnit) -> Result<kt::Progress> {
-        unit.check().inspect_err(|error| {
-            #[cfg(test)]
-            phase_diagnostic(
-                unit.deadline(),
-                "progress_unit_error",
-                format_args!("reason={}", error.code()),
-            );
-            let _ = error;
-        })?;
-        self.engine
-            .controller_projection(
-                &kt::ProgressQuery {
-                    contract: k::CONTRACT.into(),
-                    authority_id: self.plan.coordination_authority_id.clone(),
-                    batch_ref: self.plan.batch_ref.clone(),
-                    now_unix_ms: self.clock.now()?,
-                    max_age_ms: self.plan.limits.batch_ms,
-                },
-                &Self::budget(unit)?,
-            )
-            .map(|p| p.progress().clone())
-            .map_err(|error| {
-                #[cfg(test)]
-                phase_diagnostic(
-                    unit.deadline(),
-                    "progress_projection_error",
-                    format_args!("reason={:?}", error.reason),
-                );
-                let _ = error;
-                crate::Error("team_controller_native_unknown")
-            })
+        native_import_progress(self.engine, &self.plan, self.clock, unit)
     }
     fn apply(&mut self, request: &k::Request, unit: &ControlUnit) -> Result<kt::MutationReport> {
         #[cfg(test)]

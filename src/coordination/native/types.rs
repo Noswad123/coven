@@ -643,20 +643,27 @@ impl KReportingSnapshot {
     }
     pub(crate) fn valid_at(&self, now: u64) -> bool {
         self.domain.check().is_ok()
-            && self.bounded
-            && self.query_at <= now
-            && now <= self.valid_through
-            && self.valid_through <= SAFE
+            && material_valid_at(self.query_at, self.valid_through, self.bounded, now)
     }
 }
 
-pub(super) struct MaterialWindow {
+fn material_valid_at(query_at: u64, valid_through: u64, bounded: bool, now: u64) -> bool {
+    bounded && query_at <= now && now <= valid_through && valid_through <= SAFE
+}
+
+pub(crate) struct MaterialWindow {
     pub query_at: u64,
     pub valid_through: u64,
     pub bounded: bool,
 }
 impl MaterialWindow {
-    pub fn retained(state: &super::reducer::State, query: &ProgressQuery) -> Self {
+    /// Same inclusive, pure material-time gate as KReportingSnapshot. The caller
+    /// must also check the original clock/pins and the genuine projection profile.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn valid_at(&self, now: u64) -> bool {
+        material_valid_at(self.query_at, self.valid_through, self.bounded, now)
+    }
+    pub(super) fn retained(state: &super::reducer::State, query: &ProgressQuery) -> Self {
         let mut w = Self {
             query_at: query.now_unix_ms,
             valid_through: SAFE,

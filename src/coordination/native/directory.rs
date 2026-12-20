@@ -193,6 +193,15 @@ pub(super) struct DirectoryInventory {
     pub directory: std::sync::Arc<EnrolledJournalDirectory>,
 }
 impl InventoryHost for DirectoryInventory {
+    #[cfg(all(test, target_os = "linux"))]
+    fn original_owned_files(
+        &self,
+    ) -> crate::Result<Vec<super::positive_inventory::OriginalOwnedFile>> {
+        self.directory.validate_paths()?;
+        let files = self.base.original_owned_files()?;
+        self.directory.validate_paths()?;
+        Ok(files)
+    }
     fn validate_settlement(
         &self,
         r: &InventoryRequirement<'_>,

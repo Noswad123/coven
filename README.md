@@ -19,6 +19,7 @@ presentation interfaces. See the [app boundaries](docs/architecture/APP_BOUNDARI
 | I want to… | Start here |
 | --- | --- |
 | Invoke native agents normally with opt-in Coven reporting | [Normal agent workflow](docs/guides/NORMAL_AGENT_WORKFLOW.md) |
+| Run one foreground job with Djinn (default) or OpenCode; preview with `--dry-run` (Linux) | [Foreground jobs](docs/guides/FOREGROUND_JOBS.md) |
 | Monitor sessions, open verified chats and enable optional alerts on my phone | [Coven Web guide](docs/guides/COVEN_WEB.md) |
 | Create a local coordination workspace | [Workspace basics](docs/guides/WORKSPACE_BASICS.md) |
 | Prepare reviewed work without dispatching it | [preparation workflows](docs/guides/PREPARATION_WORKFLOWS.md) |

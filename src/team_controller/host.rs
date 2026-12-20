@@ -368,6 +368,8 @@ impl ExecutionGate {
         }
     }
     pub(super) fn close(&self) {
+        #[cfg(all(test, target_os = "linux"))]
+        self.stop.fence_normal();
         let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(all(test, unix))]
         let closing = *open;
@@ -398,6 +400,20 @@ impl ExecutionGate {
     }
     pub(super) fn stop_flag(&self) -> &SharedStop {
         &self.stop
+    }
+    /// Retain only across a pure admission tail, never I/O, callbacks or waits.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn try_lock_open(&self) -> Result<std::sync::MutexGuard<'_, bool>> {
+        self.stop.observe_normal_stop()?;
+        let open = self.open.try_lock().map_err(|_| {
+            self.stop.fence_normal();
+            crate::Error("group_owner_gate_unavailable")
+        })?;
+        if !*open || self.stop.is_closed() {
+            self.stop.fence_normal();
+            return Err(crate::Error("team_controller_stopped"));
+        }
+        Ok(open)
     }
     pub(super) fn operation(&self) -> Result<DispatchLease> {
         let mut count = self

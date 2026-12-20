@@ -5,6 +5,10 @@ use crate::storage::{EvidenceIo, SystemEvidenceIo};
 use std::{fs::File, os::unix::fs::MetadataExt, path::Path};
 
 pub(super) trait OwnershipLogIo: EvidenceIo {
+    #[cfg(all(test, target_os = "linux"))]
+    fn ownership_intent_verified(&self) -> Result<()> {
+        Ok(())
+    }
     fn sync_ownership_log(&self, file: &File) -> std::io::Result<()> {
         self.sync_file(file)
     }

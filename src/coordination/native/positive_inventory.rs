@@ -66,6 +66,7 @@ struct RetainedFile {
     bytes: Vec<u8>,
     identity: (u64, u64),
     metadata: PolicyMetadata,
+    version: (i64, i64, i64, i64),
 }
 pub(super) struct OwnedLegacyBaseline {
     parent: File,
@@ -79,6 +80,9 @@ pub(super) struct OwnedLegacyBaseline {
     pub(super) frames: usize,
     pub(super) journal_bytes: usize,
     pub(super) overhead: usize,
+    directory_policies: [(u32, u32, u32); 2],
+    workspace: crate::native_delivery::wire::Workspace,
+    authority: String,
 }
 impl RetainedFile {
     fn check(&self, root: &std::path::Path) -> crate::Result<()> {
@@ -102,12 +106,87 @@ impl RetainedFile {
                 && PolicyMetadata::of(&at) == self.metadata,
             "candidate_baseline_identity",
         )?;
+        let version =
+            |m: &std::fs::Metadata| (m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
+        require(
+            version(&fd) == self.version && version(&at) == self.version,
+            "candidate_baseline_version",
+        )?;
         let mut bytes = vec![0; self.bytes.len()];
         self.original.file.read_exact_at(&mut bytes, 0)?;
         require(bytes == self.bytes, "candidate_baseline_bytes")
     }
 }
 impl OwnedLegacyBaseline {
+    pub(super) fn require_read_binding(&self, r: &InventoryRequirement<'_>) -> crate::Result<()> {
+        require(
+            r.root == self.root
+                && *r.root_identity == self.identity
+                && *r.workspace == self.workspace
+                && r.authority_id == self.authority,
+            "host_import_original_read_binding",
+        )
+    }
+    pub(super) fn budget(&self) -> BudgetInventory {
+        self.budget
+    }
+    pub(super) fn capture_cost(&self) -> (usize, usize) {
+        (
+            self.files.len() + 2,
+            self.files.iter().map(|f| f.bytes.len()).sum(),
+        )
+    }
+    pub(super) fn duplicate(&self) -> crate::Result<Self> {
+        Ok(Self {
+            parent: self.parent.try_clone()?,
+            journal: self.journal.try_clone()?,
+            journal_names: self.journal_names.clone(),
+            files: self
+                .files
+                .iter()
+                .map(|f| {
+                    Ok(RetainedFile {
+                        original: OriginalOwnedFile {
+                            relative: f.original.relative.clone(),
+                            file: f.original.file.try_clone()?,
+                            accounted: f.original.accounted,
+                            policy: f.original.policy,
+                        },
+                        bytes: f.bytes.clone(),
+                        identity: f.identity,
+                        metadata: PolicyMetadata {
+                            uid: f.metadata.uid,
+                            gid: f.metadata.gid,
+                            mode: f.metadata.mode,
+                            links: f.metadata.links,
+                        },
+                        version: f.version,
+                    })
+                })
+                .collect::<crate::Result<Vec<_>>>()?,
+            budget: self.budget,
+            root: self.root.clone(),
+            identity: self.identity.clone(),
+            tip: self.tip.clone(),
+            frames: self.frames,
+            journal_bytes: self.journal_bytes,
+            overhead: self.overhead,
+            directory_policies: self.directory_policies,
+            workspace: self.workspace.clone(),
+            authority: self.authority.clone(),
+        })
+    }
+    pub(super) fn identities(&self) -> Vec<(u64, u64)> {
+        self.files.iter().map(|f| f.identity).collect()
+    }
+    pub(super) fn directory_identities(&self) -> crate::Result<[(u64, u64); 2]> {
+        let parent = self.parent.metadata()?;
+        let journal = self.journal.metadata()?;
+        Ok([(parent.dev(), parent.ino()), (journal.dev(), journal.ino())])
+    }
+    pub(super) fn original_names(&self) -> &[std::ffi::OsString] {
+        &self.journal_names
+    }
     pub(super) fn capture(
         caller: &TrustedCoordinationCaller,
         guard: &WorkspaceGuard,
@@ -190,6 +269,12 @@ impl OwnedLegacyBaseline {
             let retained = RetainedFile {
                 identity: (meta.dev(), meta.ino()),
                 metadata: PolicyMetadata::of(&meta),
+                version: (
+                    meta.mtime(),
+                    meta.mtime_nsec(),
+                    meta.ctime(),
+                    meta.ctime_nsec(),
+                ),
                 original,
                 bytes,
             };
@@ -200,6 +285,11 @@ impl OwnedLegacyBaseline {
             expected.is_empty() && overhead > 0 && accounted == budget.retained,
             "candidate_baseline_incomplete",
         )?;
+        let policy = |f: &File| -> crate::Result<_> {
+            let m = f.metadata()?;
+            Ok((m.mode(), m.uid(), m.gid()))
+        };
+        let directory_policies = [policy(&parent)?, policy(&journal)?];
         let baseline = Self {
             parent,
             journal,
@@ -212,6 +302,9 @@ impl OwnedLegacyBaseline {
             frames: history.frames,
             journal_bytes: history.bytes,
             overhead,
+            directory_policies,
+            workspace: caller.workspace.clone(),
+            authority: caller.authority.clone(),
         };
         baseline.check(guard)?;
         require(
@@ -224,20 +317,28 @@ impl OwnedLegacyBaseline {
     }
     pub(super) fn check(&self, guard: &WorkspaceGuard) -> crate::Result<()> {
         guard.validate_for(&self.root)?;
+        self.check_files()
+    }
+    pub(super) fn check_files(&self) -> crate::Result<()> {
         require(
             root_identity(&self.root)? == self.identity,
             "candidate_baseline_root",
         )?;
-        for (file, relative) in [
+        for (index, (file, relative)) in [
             (&self.parent, "state"),
             (&self.journal, "state/coordination-native-v1"),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let fd = file.metadata()?;
             let at = std::fs::symlink_metadata(self.root.join(relative))?;
             require(
                 at.is_dir()
                     && !at.file_type().is_symlink()
                     && fd.is_dir()
+                    && (fd.mode(), fd.uid(), fd.gid()) == self.directory_policies[index]
+                    && (at.mode(), at.uid(), at.gid()) == self.directory_policies[index]
                     && (at.dev(), at.ino()) == (fd.dev(), fd.ino()),
                 "candidate_journal_namespace",
             )?;

@@ -5,6 +5,14 @@ use crate::{
     scope_guard::{ScopeEntryLease, ScopePin},
     storage::{self, Delivery, EvidenceIo, TemporaryOutcome, WorkspaceGuard},
 };
+#[cfg(test)]
+use std::{
+    cell::Ref,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use std::{
     cell::{Cell, RefCell},
     fs::File,
@@ -41,7 +49,24 @@ pub(crate) struct BudgetReservation {
     bytes: usize,
     frames: usize,
     refundable: bool,
+    #[cfg(all(test, target_os = "linux"))]
+    existing_metadata_claim: bool,
 }
+#[cfg(all(test, target_os = "linux"))]
+#[path = "split_prepared_publication.rs"]
+mod split_prepared_publication;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use split_prepared_publication::{
+    OwnedSplitPublicationSnapshot, ParkedSplitClaimPool, ParkedSplitClaimPublication,
+    SplitClaimPool, SplitClaimPublication, SplitFinalPair, SplitFrame, SplitFrameInput,
+    SplitPublicationContext, SplitPublicationProfile, SplitPublicationRole, SplitPublicationStatus,
+};
+#[cfg(all(test, target_os = "linux"))]
+#[path = "split_prepared_publication_tests.rs"]
+mod split_prepared_publication_tests;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "split_terminal_import_tests.rs"]
+mod split_terminal_import_tests;
 pub(crate) struct PublicationCharge {
     reservation: BudgetReservation,
     temp_bytes: usize,
@@ -49,6 +74,8 @@ pub(crate) struct PublicationCharge {
     settled: bool,
 }
 struct BudgetState {
+    #[cfg(test)]
+    read_origin: Arc<BudgetOriginToken>,
     root: PathBuf,
     retained: usize,
     reserved: usize,
@@ -59,6 +86,141 @@ struct BudgetState {
     claimed_frames: usize,
     selected: (usize, usize),
 }
+
+#[cfg(test)]
+struct BudgetOriginToken {
+    _allocated: u8,
+}
+
+/// Actual allocator identity only, not scope/unit/read authority. Constructed
+/// from the marker allocated inside real provisioning, never from inventory DATA.
+#[cfg(test)]
+pub(crate) struct BudgetReadOrigin(Arc<BudgetOriginToken>);
+#[cfg(test)]
+impl BudgetReadOrigin {
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[cfg(test)]
+struct BudgetReadFreezeState {
+    active: AtomicBool,
+}
+
+/// Actor-local actual cell borrow, structurally !Send through Ref. The caller
+/// must separately park all Drop-capable writers/stores and exclude pending I/O.
+/// This is not general writer admission and must not enforce normal Drop by panic.
+#[cfg(test)]
+pub(crate) struct FrozenBudget<'actor> {
+    state: Ref<'actor, BudgetState>,
+    lifetime: Arc<BudgetReadFreezeState>,
+}
+#[cfg(test)]
+impl FrozenBudget<'_> {
+    /// Owned transferable observation with genuine origin/borrow linkage. No
+    /// allocator Rc or mutable conversion; phase/scope/unit binding is external.
+    pub(crate) fn read_view(&self) -> QualifiedBudgetReadView {
+        QualifiedBudgetReadView {
+            origin: BudgetReadOrigin(self.state.read_origin.clone()),
+            lifetime: self.lifetime.clone(),
+            root: self.state.root.clone(),
+            inventory: BudgetInventory {
+                retained: self.state.retained,
+                reserved: self.state.reserved,
+                temps: self.state.temps,
+                frames: self.state.frames,
+                reserved_frames: self.state.reserved_frames,
+                selected: self.state.selected,
+            },
+        }
+    }
+}
+#[cfg(test)]
+impl Drop for FrozenBudget<'_> {
+    fn drop(&mut self) {
+        // Invalidate transferred observations BEFORE releasing the actual Ref.
+        self.lifetime.active.store(false, Ordering::Release);
+    }
+}
+
+/// Qualified only for actual budget origin and the lifetime of its held borrow.
+/// No Clone/serde/data constructor. This is NOT complete historical read authority,
+/// filesystem inventory validation, or a writer-exclusion completion capability.
+#[cfg(test)]
+pub(crate) struct QualifiedBudgetReadView {
+    origin: BudgetReadOrigin,
+    lifetime: Arc<BudgetReadFreezeState>,
+    root: PathBuf,
+    inventory: BudgetInventory,
+}
+#[cfg(test)]
+impl QualifiedBudgetReadView {
+    pub(crate) fn check(&self) -> Result<()> {
+        require(
+            self.lifetime.active.load(Ordering::Acquire),
+            "native_sources_budget_read_closed",
+        )
+    }
+    pub(crate) fn require_origin(&self, expected: &BudgetReadOrigin) -> Result<()> {
+        self.check()?;
+        require(
+            self.origin.matches(expected),
+            "native_sources_budget_read_origin",
+        )
+    }
+    pub(crate) fn inventory(&self, guard: &WorkspaceGuard) -> Result<BudgetInventory> {
+        self.check()?;
+        guard.validate_for(&self.root)?;
+        self.check()?;
+        Ok(self.inventory)
+    }
+}
+
+#[cfg(test)]
+impl ArtifactBudget {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn controlled_claimed(&self) -> Result<(usize, usize)> {
+        let b = self
+            .0
+            .try_borrow()
+            .map_err(|_| crate::Error("native_sources_budget_read_borrowed"))?;
+        Ok((b.claimed_bytes, b.claimed_frames))
+    }
+    pub(crate) fn read_origin(&self) -> Result<BudgetReadOrigin> {
+        let state = self
+            .0
+            .try_borrow()
+            .map_err(|_| crate::Error("native_sources_budget_read_borrowed"))?;
+        Ok(BudgetReadOrigin(state.read_origin.clone()))
+    }
+    pub(crate) fn freeze_read<'actor>(
+        &'actor self,
+        guard: &WorkspaceGuard,
+    ) -> Result<FrozenBudget<'actor>> {
+        let state = self
+            .0
+            .try_borrow()
+            .map_err(|_| crate::Error("native_sources_budget_read_borrowed"))?;
+        guard.validate_for(&state.root)?;
+        Ok(FrozenBudget {
+            state,
+            lifetime: Arc::new(BudgetReadFreezeState {
+                active: AtomicBool::new(true),
+            }),
+        })
+    }
+    /// Safe borrow probe for confined proofs; no mutation or guard escapes. This
+    /// is not an admission permit or proof that all other writer objects are parked.
+    pub(crate) fn probe_mutable_borrow(&self) -> Result<()> {
+        let _borrow = self
+            .0
+            .try_borrow_mut()
+            .map_err(|_| crate::Error("native_sources_budget_read_borrowed"))?;
+        Ok(())
+    }
+}
+
 impl ArtifactBudget {
     /// Charge the WHOLE finite pool exactly once before enrollment/transaction
     /// creation. Includes selector, namespace and bounded host-ledger overhead.
@@ -150,6 +312,8 @@ impl ArtifactBudget {
             bytes,
             frames,
             refundable: false,
+            #[cfg(all(test, target_os = "linux"))]
+            existing_metadata_claim: true,
         })
     }
     /// Long-lived operation/stop headroom. No automatic release on failure/drop.
@@ -179,6 +343,8 @@ impl ArtifactBudget {
             bytes,
             frames,
             refundable: true,
+            #[cfg(all(test, target_os = "linux"))]
+            existing_metadata_claim: false,
         })
     }
     /// Charge BOTH encoded final bytes and worst-case temporary bytes before creation.
@@ -214,6 +380,8 @@ impl ArtifactBudget {
                 bytes,
                 frames: usize::from(frame),
                 refundable: true,
+                #[cfg(all(test, target_os = "linux"))]
+                existing_metadata_claim: false,
             },
             temp_bytes: bytes,
             temporary: true,
@@ -243,6 +411,8 @@ impl ArtifactBudget {
             "native_sources_storage_limit",
         )?;
         Ok(Self(Rc::new(RefCell::new(BudgetState {
+            #[cfg(test)]
+            read_origin: Arc::new(BudgetOriginToken { _allocated: 0 }),
             root: guard.root().to_owned(),
             retained,
             reserved,
@@ -734,6 +904,8 @@ impl BudgetReservation {
                 bytes,
                 frames,
                 refundable: self.refundable,
+                #[cfg(all(test, target_os = "linux"))]
+                existing_metadata_claim: self.existing_metadata_claim,
             },
             temp_bytes: bytes,
             temporary: true,
@@ -1788,6 +1960,140 @@ impl<T: EvidenceIo> EvidenceIo for TrackedIo<'_, T> {
         }
         self.check_io()?;
         result
+    }
+}
+
+#[cfg(test)]
+mod c1_budget_read_tests {
+    use super::*;
+    use crate::native_sources::tests::WorkspaceFixture;
+
+    fn budget(guard: &WorkspaceGuard) -> ArtifactBudget {
+        ArtifactBudget::provision(guard, 17, 19, 0, 7, (0, 0)).unwrap()
+    }
+
+    #[test]
+    fn actual_origin_is_shared_by_clones_not_equal_inventory_allocators() {
+        let f = WorkspaceFixture::new();
+        let actual = budget(&f.guard);
+        let origin = actual.read_origin().unwrap();
+        let alias = actual.clone();
+        assert!(origin.matches(&alias.read_origin().unwrap()));
+        let data = actual.inventory(&f.guard).unwrap();
+        // Deliberate negative control, never a reader-side allocator fallback.
+        let mirror = ArtifactBudget::provision_inventory(&f.guard, data).unwrap();
+        assert_eq!(mirror.inventory(&f.guard).unwrap(), data);
+        let foreign = mirror.read_origin().unwrap();
+        assert!(!origin.matches(&foreign));
+        let frozen = mirror.freeze_read(&f.guard).unwrap();
+        let view = frozen.read_view();
+        assert_eq!(
+            view.require_origin(&origin).unwrap_err().code(),
+            "native_sources_budget_read_origin"
+        );
+        view.require_origin(&foreign).unwrap();
+    }
+
+    #[test]
+    fn frozen_actual_cell_blocks_mutation_probe_while_reservation_stays_parked() {
+        let f = WorkspaceFixture::new();
+        let actual = budget(&f.guard);
+        let alias = actual.clone();
+        let parked = actual.reserve_metadata(&f.guard, 11, 2).unwrap();
+        let before = actual.inventory(&f.guard).unwrap();
+        let frozen = actual.freeze_read(&f.guard).unwrap();
+        let view = frozen.read_view();
+        assert_eq!(
+            actual.probe_mutable_borrow().unwrap_err().code(),
+            "native_sources_budget_read_borrowed"
+        );
+        assert!(alias.probe_mutable_borrow().is_err());
+        assert_eq!(view.inventory(&f.guard).unwrap(), before);
+        assert_eq!(
+            (frozen.state.claimed_bytes, frozen.state.claimed_frames),
+            (11, 2)
+        );
+        // Never execute the reservation destructor against the borrowed cell.
+        drop(frozen);
+        actual.probe_mutable_borrow().unwrap();
+        assert!(view.check().is_err());
+        drop(parked);
+        assert_eq!(actual.inventory(&f.guard).unwrap(), before); // Drop is not refund.
+        {
+            let state = actual.0.borrow();
+            assert_eq!((state.claimed_bytes, state.claimed_frames), (0, 0));
+        }
+        let _later = actual.reserve_metadata(&f.guard, 1, 0).unwrap();
+    }
+
+    #[test]
+    fn read_view_transfers_without_allocator_and_uses_reader_local_guard() {
+        fn assert_send<T: Send>() {}
+        assert_send::<QualifiedBudgetReadView>();
+        assert_send::<BudgetReadOrigin>();
+        let WorkspaceFixture { dir, guard, .. } = WorkspaceFixture::new();
+        let actual = budget(&guard);
+        let expected = actual.inventory(&guard).unwrap();
+        let origin = actual.read_origin().unwrap();
+        let frozen = actual.freeze_read(&guard).unwrap();
+        let view = frozen.read_view();
+        let root = dir.path().to_owned();
+        drop(guard); // Actor must not hold a workspace guard while waiting.
+        let reader = std::thread::spawn(move || -> Result<BudgetInventory> {
+            let guard = WorkspaceGuard::existing(&root, std::time::Duration::ZERO)?;
+            view.require_origin(&origin)?;
+            let data = view.inventory(&guard)?;
+            drop(guard);
+            Ok(data)
+        });
+        let blocked = actual.probe_mutable_borrow().is_err();
+        let result = reader.join().unwrap().unwrap();
+        assert!(blocked);
+        assert_eq!(result, expected);
+        drop(frozen);
+        actual.probe_mutable_borrow().unwrap();
+    }
+
+    #[test]
+    fn view_drop_does_not_unfreeze_and_new_window_cannot_reactivate_old_view() {
+        let f = WorkspaceFixture::new();
+        let foreign = WorkspaceFixture::new();
+        let actual = budget(&f.guard);
+        let origin = actual.read_origin().unwrap();
+        let frozen = actual.freeze_read(&f.guard).unwrap();
+        let old = frozen.read_view();
+        let discard = frozen.read_view();
+        assert!(old.inventory(&foreign.guard).is_err());
+        drop(discard);
+        assert!(actual.probe_mutable_borrow().is_err());
+        old.require_origin(&origin).unwrap();
+        drop(frozen);
+        assert_eq!(
+            old.check().unwrap_err().code(),
+            "native_sources_budget_read_closed"
+        );
+        let next = actual.freeze_read(&f.guard).unwrap();
+        next.read_view().require_origin(&origin).unwrap();
+        assert_eq!(
+            old.inventory(&f.guard).unwrap_err().code(),
+            "native_sources_budget_read_closed"
+        );
+    }
+
+    #[test]
+    fn freeze_refuses_outstanding_mutable_borrow_without_panicking() {
+        let f = WorkspaceFixture::new();
+        let actual = budget(&f.guard);
+        let before = actual.inventory(&f.guard).unwrap();
+        let held = actual.0.try_borrow_mut().unwrap();
+        assert_eq!(
+            actual.freeze_read(&f.guard).err().unwrap().code(),
+            "native_sources_budget_read_borrowed"
+        );
+        assert!(actual.read_origin().is_err());
+        drop(held);
+        let frozen = actual.freeze_read(&f.guard).unwrap();
+        assert_eq!(frozen.read_view().inventory(&f.guard).unwrap(), before);
     }
 }
 

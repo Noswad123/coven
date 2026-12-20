@@ -5,9 +5,17 @@ mod authority_callbacks;
 pub(crate) mod authority_domain;
 #[cfg(all(test, unix))]
 pub(crate) mod bootstrap_transport;
+#[cfg(all(test, target_os = "linux"))]
+mod capture_actor_constructor;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod captured_sources;
 mod controller;
 #[cfg(unix)]
 mod directory;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod group_completion;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod host_import;
 #[cfg(all(test, unix))]
 pub(crate) use directory::DirectoryTransfer;
 #[cfg(all(test, unix))]
@@ -16,13 +24,21 @@ pub(crate) use directory::EnrolledJournalDirectory;
 pub(crate) use directory::controlled_directory_fds;
 #[cfg(all(test, unix))]
 pub(crate) use directory::controlled_directory_profile;
+#[cfg(all(test, target_os = "linux"))]
+mod historical_read_context;
 mod imports;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod linked_history_context;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod local_checkpoint;
 #[cfg(all(test, target_os = "linux"))]
 mod positive_inventory;
 #[cfg(all(test, target_os = "linux"))]
 mod positive_publisher;
 mod projection;
 mod reducer;
+#[cfg(all(test, unix))]
+mod replace_inventory_verifier;
 mod responses;
 mod semantics;
 mod store;

@@ -11,6 +11,14 @@ pub(crate) use runtime_command::{
     open_transport_lock, runtime_command_run, try_transport_lock, unlock_transport,
 };
 pub(crate) use runtime_foreground::{runtime_foreground_run, runtime_terminal_ttys};
+#[cfg(target_os = "linux")]
+pub(crate) fn job_descriptor_bound() -> std::io::Result<std::os::fd::RawFd> {
+    runtime_child::descriptor_bound()
+}
+#[cfg(target_os = "linux")]
+pub(crate) fn job_child_cloexec(bound: std::os::fd::RawFd) -> std::io::Result<()> {
+    runtime_child::child_cloexec(bound)
+}
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};

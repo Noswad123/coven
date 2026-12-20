@@ -119,6 +119,10 @@ pub(super) fn read_cached(j: &Journal) -> Result<(Inventory, Cursor)> {
     });
     Ok((inventory, cursor))
 }
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn local_log_events(j: &Journal) -> Result<u64> {
+    read_cached(j).map(|(_, cursor)| cursor.sequence)
+}
 
 pub(super) fn open(dir: &Path, catalog: &Catalog, append: bool) -> Result<File> {
     require(
@@ -576,8 +580,16 @@ pub(super) fn publish(
             && file_identity(&file)? == j.caller.catalog.ownership_log_identity.clone().unwrap(),
         "team_controller_inventory",
     )?;
+    #[cfg(all(test, target_os = "linux"))]
+    if next.publication.is_none() {
+        j.local_note(super::super::local_checkpoint::Event::FinishVerified)?;
+    }
     unit.check()?;
     j.log_poisoned.set(false);
+    #[cfg(all(test, target_os = "linux"))]
+    if next.publication.is_some() {
+        j.local_note(super::super::local_checkpoint::Event::OwnershipIntentVerified)?;
+    }
     *j.log_cursor.borrow_mut() = Some(Cursor {
         len: cursor.len + body.len() as u64 + seal.len() as u64,
         sequence: cursor.sequence + 1,
@@ -592,6 +604,12 @@ pub(super) fn publish(
             sequence: cursor.sequence + 1,
             hash: Some(hash),
         };
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    if next.publication.is_some() {
+        // The verified BODY/SEAL establishes the promise, not a transport ACK.
+        j.group_intent_verified(next, cursor.len + body.len() as u64 + seal.len() as u64)?;
+        io.ownership_intent_verified()?;
     }
     Ok(())
 }

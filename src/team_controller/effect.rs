@@ -566,11 +566,7 @@ impl InternalOperationCheckpoint<'_> {
         )?;
         if let Some((engine, proof)) = &self.proof {
             engine
-                .controller_validate_projection(
-                    proof,
-                    guard,
-                    &EffectBudget::new(unit.deadline(), unit.stop().flag())?,
-                )
+                .controller_validate_projection(proof, guard, &*unit.native_budget()?)
                 .map_err(|error| {
                     #[cfg(test)]
                     phase_diagnostic(
@@ -693,7 +689,7 @@ fn native_facts(
         now_unix_ms: now,
         max_age_ms: plan.limits.batch_ms,
     };
-    let budget = EffectBudget::new(unit.deadline(), unit.stop().flag())?;
+    let budget = unit.native_budget()?;
     let proof = engine
         .controller_projection(&query, &budget)
         .map_err(|error| {
@@ -706,6 +702,19 @@ fn native_facts(
             let _ = error;
             crate::Error("team_controller_native_unknown")
         })?;
+    let next = map_native_facts(journal, prior, &proof, now, unit)?;
+    Ok((next, proof))
+}
+
+// Acquisition differs for a local owned capsule; mapping never does.
+pub(super) fn map_native_facts(
+    journal: &Journal,
+    prior: &Checkpoint,
+    proof: &k::ControllerProjection,
+    _now: u64,
+    unit: &ControlUnit,
+) -> Result<Checkpoint> {
+    let plan = journal.plan(&prior.plan_ref)?;
     let p = proof.progress();
     unit.check()?;
     require(
@@ -842,7 +851,7 @@ fn native_facts(
         next.phase = Phase::Stopped;
         next.next_gate = "none".into();
     }
-    Ok((next, proof))
+    Ok(next)
 }
 
 pub(super) struct FrozenEffect<'a> {

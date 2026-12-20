@@ -101,6 +101,8 @@ pub(crate) trait SourceHost {
 pub struct SourceResolver {
     host: Box<dyn SourceHost>,
     freshness: u64,
+    #[cfg(test)]
+    current_reads: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 pub struct ResolvedSources {
     packet: Value,
@@ -145,7 +147,20 @@ impl SourceResolver {
             (1..=300_000).contains(&freshness),
             "native_sources_freshness",
         )?;
-        Ok(Self { host, freshness })
+        Ok(Self {
+            host,
+            freshness,
+            #[cfg(test)]
+            current_reads: None,
+        })
+    }
+    #[cfg(test)]
+    pub(crate) fn controlled_reads(
+        mut self,
+        counter: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        self.current_reads = Some(counter);
+        self
     }
     pub fn resolve(
         &self,
@@ -194,6 +209,10 @@ impl SourceResolver {
             self.host.select(&caller, revision)? == selected.selection,
             "native_sources_generation_changed",
         )?;
+        #[cfg(test)]
+        if let Some(counter) = &self.current_reads {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         require(
             selected.selection.read()? == selected.reads,
             "native_sources_drift",
@@ -202,6 +221,10 @@ impl SourceResolver {
             self.host.select(&caller, revision)? == selected.selection,
             "native_sources_generation_changed",
         )?;
+        #[cfg(test)]
+        if let Some(counter) = &self.current_reads {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         require(
             selected.selection.read()? == selected.reads,
             "native_sources_drift",

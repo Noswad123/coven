@@ -14,7 +14,7 @@ use crate::{
     },
     storage::WorkspaceGuard,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Host-selected immutable role pins. Not deserializable and not a worker API.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +41,68 @@ pub(crate) struct SelectedBatchAuthority {
     pub(super) vector: AuthorizedVector,
     pub(super) batch_ref: ExactRef,
     pub(super) pins: [RolePin; 4],
+}
+/// Immutable selected inputs for canonical replay, never an admission or issuer.
+pub(super) struct NativeReadBinding<'a> {
+    pub root: &'a Path,
+    pub root_identity: &'a crate::native_profile::FileIdentity,
+    pub workspace: &'a Workspace,
+    pub authority: &'a str,
+    pub batches: &'a [SelectedBatchAuthority],
+    #[cfg(unix)]
+    pub directory: Option<&'a super::directory::EnrolledJournalDirectory>,
+}
+impl NativeReadBinding<'_> {
+    pub(super) fn batch(&self, reference: &ExactRef) -> Option<&SelectedBatchAuthority> {
+        self.batches.iter().find(|b| &b.batch_ref == reference)
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn validate(&self, guard: &WorkspaceGuard) -> crate::Result<()> {
+        guard.validate_for(self.root)?;
+        let view = crate::ledger::read(self.root)?.ok_or(crate::Error("authority_unknown"))?;
+        require(
+            view.workspace_id() == self.workspace.workspace_id
+                && view.epoch_id() == self.workspace.epoch_id
+                && root_identity(self.root)? == *self.root_identity,
+            "binding_mismatch",
+        )?;
+        self.validate_directory(guard)
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn validate_directory(&self, guard: &WorkspaceGuard) -> crate::Result<()> {
+        #[cfg(unix)]
+        if let Some(directory) = self.directory {
+            guard.validate_for(self.root)?;
+            require(
+                root_identity(self.root)? == *self.root_identity,
+                "native_journal_directory_root",
+            )?;
+            directory.matches_scope(self.root, self.workspace, self.authority)?;
+        }
+        let _ = guard;
+        Ok(())
+    }
+}
+
+/// Trusted local historical reads only. Implementations must retain their actual
+/// authority/accounting custody; this interface supplies no writer or native I/O.
+pub(super) trait HistoricalReadSource {
+    fn read_binding(&self) -> NativeReadBinding<'_>;
+    fn admit(
+        &self,
+        budget: &super::controller::EffectBudget,
+    ) -> super::types::NativeResult<std::sync::Arc<super::authority_domain::AssociationPin>>;
+    fn authorize_read(&self) -> crate::Result<()>;
+    fn validate_binding(&self, guard: &WorkspaceGuard) -> crate::Result<()>;
+    fn accounting(&self, guard: &WorkspaceGuard) -> crate::Result<BudgetInventory>;
+    fn inventory(
+        &self,
+        guard: &WorkspaceGuard,
+        history: &super::store::History,
+        budget: &super::controller::EffectBudget,
+    ) -> super::types::NativeResult<Vec<u64>>;
+    /// Pure retained authority checks, after all resource observations.
+    fn check_final(&self) -> crate::Result<()>;
 }
 impl SelectedBatchAuthority {
     pub(crate) fn provision(
@@ -468,6 +530,17 @@ pub(super) fn root_identity(
     }
 }
 impl TrustedCoordinationCaller {
+    pub(super) fn read_binding(&self) -> NativeReadBinding<'_> {
+        NativeReadBinding {
+            root: &self.root,
+            root_identity: &self.root_identity,
+            workspace: &self.workspace,
+            authority: &self.authority,
+            batches: &self.batches,
+            #[cfg(unix)]
+            directory: self.journal_directory.as_deref(),
+        }
+    }
     pub(super) fn admit_native(
         &self,
     ) -> super::types::NativeResult<std::sync::Arc<super::authority_domain::AssociationPin>> {
@@ -623,5 +696,37 @@ impl TrustedCoordinationCaller {
     }
     pub(super) fn batch(&self, r: &ExactRef) -> Option<&SelectedBatchAuthority> {
         self.batches.iter().find(|b| &b.batch_ref == r)
+    }
+}
+
+impl HistoricalReadSource for TrustedCoordinationCaller {
+    fn read_binding(&self) -> NativeReadBinding<'_> {
+        TrustedCoordinationCaller::read_binding(self)
+    }
+    fn admit(
+        &self,
+        budget: &super::controller::EffectBudget,
+    ) -> super::types::NativeResult<std::sync::Arc<super::authority_domain::AssociationPin>> {
+        self.admit_native_in(Some(budget))
+    }
+    fn authorize_read(&self) -> crate::Result<()> {
+        self.host.authorize_read(&self.authority)
+    }
+    fn validate_binding(&self, guard: &WorkspaceGuard) -> crate::Result<()> {
+        self.binding(guard)
+    }
+    fn accounting(&self, guard: &WorkspaceGuard) -> crate::Result<BudgetInventory> {
+        self.budget.inventory(guard)
+    }
+    fn inventory(
+        &self,
+        guard: &WorkspaceGuard,
+        history: &super::store::History,
+        _budget: &super::controller::EffectBudget,
+    ) -> super::types::NativeResult<Vec<u64>> {
+        super::store::inventory(self, guard, history)
+    }
+    fn check_final(&self) -> crate::Result<()> {
+        Ok(()) // The common reader checks the admitted original domain pin.
     }
 }

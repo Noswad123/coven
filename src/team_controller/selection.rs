@@ -11,6 +11,28 @@ use n::wire::Caller;
 /// Independently selected read authority. A catalog hash never supplies this
 /// source, and historical verification never reconstructs a live controller.
 pub(crate) trait LinkedHistorySource {
+    /// Scope proof use inside the source's qualified read window. Legacy sources
+    /// retain their original acquisition behavior through this default adapter.
+    fn with_history(
+        &self,
+        edge: &SelectedPlanLineage,
+        guard: &WorkspaceGuard,
+        unit: &super::budget::ControlUnit,
+        consume: &mut dyn FnMut(&k::LinkedSelectionProof) -> Result<()>,
+    ) -> Result<()> {
+        let proof = self.history(edge, guard, unit)?;
+        consume(&proof)
+    }
+    fn with_history_settlement(
+        &self,
+        edge: &SelectedPlanLineage,
+        guard: &WorkspaceGuard,
+        unit: &super::budget::ControlUnit,
+        consume: &mut dyn FnMut(&k::LinkedSelectionProof) -> Result<()>,
+    ) -> Result<()> {
+        let proof = self.history_settlement(edge, guard, unit)?;
+        consume(&proof)
+    }
     fn history_settlement(
         &self,
         _edge: &SelectedPlanLineage,
@@ -184,12 +206,7 @@ impl SelectionStage<'_> {
             "team_controller_selection_binding",
         )?;
         self.proof
-            .validate_with_guard(
-                self.engine,
-                guard,
-                self.now,
-                &EffectBudget::new(unit.deadline(), unit.stop().flag())?,
-            )
+            .validate_with_guard(self.engine, guard, self.now, &*unit.native_budget()?)
             .map_err(|_| crate::Error("team_controller_native_unknown"))
     }
     pub(super) fn edge(&self) -> &SelectedPlanLineage {
@@ -343,6 +360,52 @@ pub(super) fn switch_plan_active(
     result.map(|(_, plan)| ConfirmedPlanSelection(plan))
 }
 
+/// Controlled setup uses the same switch algorithm and real owner/quiescence,
+/// but shares the actual K cell with its actor-local historical callback.
+#[cfg(all(test, target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn switch_plan_active_controlled(
+    active: ActiveSelectionContext<'_>,
+    quiescence: &SelectionQuiescence<'_>,
+    expected_checkpoint: &ExactRef,
+    journal: &super::journal::Journal,
+    engine: &std::cell::RefCell<k::NativeCoordination>,
+    request: LinkedSelectionRequest,
+    clock: &super::host::Clock,
+    port: &mut dyn super::effect::CoordinationPort,
+    io: &impl OwnershipLogIo,
+    unit: &super::budget::ControlUnit,
+    native: &std::sync::Arc<EffectBudget>,
+) -> Result<ConfirmedPlanSelection> {
+    require(
+        active.0.gate().same(quiescence.gate),
+        "team_controller_selection_binding",
+    )?;
+    let result = (|| {
+        require(
+            std::sync::Arc::ptr_eq(unit.controlled_native_budget()?, native)
+                && std::sync::Arc::ptr_eq(&unit.stop().flag(), &active.0.gate().stop_flag().flag()),
+            "team_controller_native_unit_binding",
+        )?;
+        switch_plan_with_unit(
+            journal,
+            TestSelectionEngine::Shared(engine),
+            request,
+            clock,
+            port,
+            io,
+            Some(expected_checkpoint),
+            unit,
+            native.as_ref(),
+            |prior, limits, now, unit| active.0.selection_check(prior, limits, now, unit),
+        )
+    })();
+    if result.is_err() {
+        active.0.stop();
+    }
+    result.map(|(_, plan)| ConfirmedPlanSelection(plan))
+}
+
 #[cfg(test)]
 pub(super) fn switch_plan(
     host: &mut super::host::OwnedHost,
@@ -377,13 +440,51 @@ pub(super) fn switch_plan(
 fn switch_plan_core(
     journal: &super::journal::Journal,
     #[cfg(not(test))] engine: &mut k::NativeCoordination,
-    #[cfg(test)] mut engine: TestSelectionEngine<'_>,
+    #[cfg(test)] engine: TestSelectionEngine<'_>,
     request: LinkedSelectionRequest,
     clock: &super::host::Clock,
     port: &mut dyn super::effect::CoordinationPort,
     io: &impl OwnershipLogIo,
     gate: &super::host::ExecutionGate,
     expected_checkpoint: Option<&ExactRef>,
+    selection_check: impl FnMut(
+        &types::Checkpoint,
+        &Limits,
+        u64,
+        &super::budget::ControlUnit,
+    ) -> Result<()>,
+) -> Result<(types::MutationResult, Plan)> {
+    let unit = super::budget::ControlUnit::new(
+        std::time::Instant::now() + std::time::Duration::from_secs(3),
+        gate.stop_flag().clone(),
+    )?;
+    let budget = EffectBudget::new(unit.deadline(), unit.stop().flag())?;
+    switch_plan_with_unit(
+        journal,
+        engine,
+        request,
+        clock,
+        port,
+        io,
+        expected_checkpoint,
+        &unit,
+        &budget,
+        selection_check,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn switch_plan_with_unit(
+    journal: &super::journal::Journal,
+    #[cfg(not(test))] engine: &mut k::NativeCoordination,
+    #[cfg(test)] mut engine: TestSelectionEngine<'_>,
+    request: LinkedSelectionRequest,
+    clock: &super::host::Clock,
+    port: &mut dyn super::effect::CoordinationPort,
+    io: &impl OwnershipLogIo,
+    expected_checkpoint: Option<&ExactRef>,
+    unit: &super::budget::ControlUnit,
+    budget: &EffectBudget,
     mut selection_check: impl FnMut(
         &types::Checkpoint,
         &Limits,
@@ -392,13 +493,8 @@ fn switch_plan_core(
     ) -> Result<()>,
 ) -> Result<(types::MutationResult, Plan)> {
     let LinkedSelectionRequest { scope, declaration } = request;
-    let unit = super::budget::ControlUnit::new(
-        std::time::Instant::now() + std::time::Duration::from_secs(3),
-        gate.stop_flag().clone(),
-    )?;
-    let budget = EffectBudget::new(unit.deadline(), unit.stop().flag())?;
     let guard = unit.guard(journal.root())?;
-    let h = journal.load_with_unit(&guard, &unit)?;
+    let h = journal.load_with_unit(&guard, unit)?;
     require(
         h.pending.is_none() && h.admissions_spent() < 4,
         "team_controller_selection_spent",
@@ -415,13 +511,13 @@ fn switch_plan_core(
     let edge = journal.selection_for_scope(&prior.plan_ref, &scope)?;
     let (old, new) = edge.edge().plans();
     let now = clock.now()?;
-    selection_check(&prior, &old.limits, now, &unit)?;
+    selection_check(&prior, &old.limits, now, unit)?;
     drop(guard);
     let proof = selection_read!(engine, |engine| engine.controller_linked_selection(
         scope.clone(),
         k::LinkedSelectionMode::Predecessor,
         now,
-        &budget,
+        budget,
     ))
     .map_err(|_| crate::Error("team_controller_native_unknown"))?;
     require(
@@ -466,10 +562,10 @@ fn switch_plan_core(
             proof: &proof,
             now,
         };
-        journal.stage_selection(record, &sealed, &unit, io)
+        journal.stage_selection(record, &sealed, unit, io)
     })?;
     proof
-        .check(clock.now()?, &budget)
+        .check(clock.now()?, budget)
         .map_err(|_| crate::Error("team_controller_native_unknown"))?;
     // Immutable proof borrows end before either mutable K call; no WS guard
     // is held across these existing budgeted publishers.
@@ -493,7 +589,7 @@ fn switch_plan_core(
             k::types::Control::DeclareSlot(Box::new(declaration)),
         ),
     ] {
-        selection_check(&prior, &old.limits, clock.now()?, &unit)?;
+        selection_check(&prior, &old.limits, clock.now()?, unit)?;
         let request = k::Request {
             contract: k::CONTRACT.into(),
             authority_id: old.coordination_authority_id.clone(),
@@ -503,7 +599,7 @@ fn switch_plan_core(
             control,
         };
         let raw = encode(&request)?;
-        let result = selection_mutate!(engine, |engine| port.apply(engine, &raw, &budget))
+        let result = selection_mutate!(engine, |engine| port.apply(engine, &raw, budget))
             .map_err(|_| crate::Error("team_controller_native_unknown"))?;
         require(
             result.durability == k::types::Durability::Committed
@@ -516,7 +612,7 @@ fn switch_plan_core(
         scope,
         k::LinkedSelectionMode::Current,
         current_now,
-        &budget,
+        budget,
     ))
     .map_err(|error| {
         #[cfg(test)]
@@ -530,13 +626,13 @@ fn switch_plan_core(
         let _ = error;
         crate::Error("team_controller_native_unknown")
     })?;
-    selection_check(&prior, &old.limits, clock.now()?, &unit)?;
+    selection_check(&prior, &old.limits, clock.now()?, unit)?;
     let result = selection_read!(engine, |engine| journal.confirm_selection(
         &key,
         engine,
         &proof,
         clock.now()?,
-        &unit,
+        unit,
         io
     ))?;
     require(
@@ -544,8 +640,8 @@ fn switch_plan_core(
         "team_controller_storage_uncertain",
     )?;
     proof
-        .check(clock.now()?, &budget)
+        .check(clock.now()?, budget)
         .map_err(|_| crate::Error("team_controller_native_unknown"))?;
-    selection_check(&prior, &old.limits, clock.now()?, &unit)?;
+    selection_check(&prior, &old.limits, clock.now()?, unit)?;
     Ok((result, new.clone()))
 }

@@ -265,6 +265,7 @@ impl NativeCoordination {
                 current: Some(context),
                 lab: Some(LabDestination { laboratory, claim }),
                 candidate: None,
+                imports: None,
             },
         )? {
             std::ops::ControlFlow::Break(observation) => Ok(observation),

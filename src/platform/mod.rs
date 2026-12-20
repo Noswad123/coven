@@ -7,6 +7,8 @@ pub(crate) use unix::{
     sync_directory, try_workspace_lock, unlock_workspace, validate_generated_target,
     verify_replacement_mode, workspace_argument, workspace_location,
 };
+#[cfg(target_os = "linux")]
+pub(crate) use unix::{job_child_cloexec, job_descriptor_bound};
 #[cfg(unix)]
 pub(crate) use unix::{live_artifact, observation_socket};
 #[cfg(unix)]

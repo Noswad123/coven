@@ -333,11 +333,20 @@ impl State {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub fn reduce(
         &mut self,
         request: &Request,
         checks: &[SourceCheckData],
         caller: &TrustedCoordinationCaller,
+    ) -> Result<(), Reason> {
+        self.reduce_selected(request, checks, &caller.batches)
+    }
+    pub(super) fn reduce_selected(
+        &mut self,
+        request: &Request,
+        checks: &[SourceCheckData],
+        batches: &[SelectedBatchAuthority],
     ) -> Result<(), Reason> {
         let control = request.control().map_err(|_| Reason::SchemaInvalid)?;
         match control {
@@ -350,7 +359,10 @@ impl State {
                 if !checks.is_empty() {
                     return Err(Reason::SchemaInvalid);
                 }
-                let b = caller.batch(&p.batch_ref).ok_or(Reason::Unauthorized)?;
+                let b = batches
+                    .iter()
+                    .find(|b| b.batch_ref == p.batch_ref)
+                    .ok_or(Reason::Unauthorized)?;
                 if p.authorized_batch_vector_ref != b.batch.authorized_batch_vector_ref
                     || p.previous_batch_ref != self.batch.as_ref().map(|b| b.batch_ref.clone())
                 {

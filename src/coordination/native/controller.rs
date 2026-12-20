@@ -40,6 +40,18 @@ impl EffectBudget {
         budget.check()?;
         Ok(budget)
     }
+    /// Explicit controlled-test policy only; production `new` retains its 3s cap.
+    #[cfg(test)]
+    pub(super) fn controlled(deadline: Instant, stop: Arc<AtomicBool>) -> crate::Result<Self> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        require(
+            !remaining.is_zero() && remaining <= Duration::from_secs(120),
+            "controller_controlled_effect_unit_limit",
+        )?;
+        let budget = Self { deadline, stop };
+        budget.check()?;
+        Ok(budget)
+    }
     pub(crate) fn check(&self) -> crate::Result<()> {
         require(
             !self.stop.load(Ordering::Acquire) && Instant::now() < self.deadline,
@@ -1010,13 +1022,170 @@ pub(super) fn guarded_projection(
     query: &ProgressQuery,
     budget: &EffectBudget,
 ) -> NativeResult<ControllerProjection> {
-    let domain = caller.admit_native_in(Some(budget))?;
+    let (domain, guard) = projection_guard(caller, budget)?;
+    let h = super::store::load_with_budget(caller, Some(budget))?;
+    projection_from_history(caller, query, budget, domain, &guard, h, None)
+}
+
+/// Private Option B capture. The actor must hold its actual budget/store freezes
+/// before entry and must NOT hold an outer WorkspaceGuard. This owns its guard.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn guarded_pending_verify_projection_observed(
+    caller: &TrustedCoordinationCaller,
+    query: &ProgressQuery,
+    budget: &EffectBudget,
+) -> NativeResult<(ControllerProjection, super::store::ReadObservation)> {
+    if crate::read_fs::observed::settlement_active() {
+        return Err(Error::new(Reason::StorageUncertain));
+    }
+    let (domain, guard) = projection_guard(caller, budget)?;
+    let (h, first) = super::store::load_observed_read(&caller.read_binding(), budget)?;
+    super::store::require_pending_verify_projection_profile(&h, &first, query)?;
+    let proof = projection_from_history(caller, query, budget, domain, &guard, h, None)?;
+    Ok((proof, first))
+}
+
+/// Distinct source-dependent profile. Freeze and owned-FD capture are caller
+/// obligations BEFORE entry. The original tuple is not resolved/refreshed here.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn guarded_contributor_a_projection_observed(
+    caller: &TrustedCoordinationCaller,
+    query: &ProgressQuery,
+    original: &SelectedSources<'_>,
+    budget: &EffectBudget,
+) -> NativeResult<(
+    ControllerProjection,
+    super::store::ReadObservation,
+    MaterialWindow,
+)> {
+    if crate::read_fs::observed::settlement_active() {
+        return Err(Error::new(Reason::StorageUncertain));
+    }
+    let (domain, guard) = projection_guard(caller, budget)?;
+    let (h, first) = super::store::load_observed_read(&caller.read_binding(), budget)?;
+    super::store::require_contributor_a_projection_profile(&h, &first, query, original)?;
+    let mut window = MaterialWindow::retained(&h.state, query);
+    let proof =
+        projection_from_history(caller, query, budget, domain, &guard, h, Some(&mut window))?;
+    super::store::require_contributor_a_projection_eligible(&proof, query, &window, original)?;
     budget
         .check()
         .map_err(|_| Error::new(Reason::StorageUncertain))?;
-    caller
-        .host
-        .authorize_read(&caller.authority)
+    Ok((proof, first, window))
+}
+
+/// Closed G1 capture AFTER both actual imports/witnesses have completed. Caller
+/// owns actual budget/store freezes before entry, and holds no outer guard.
+/// ONE canonical History produces proof, FIRST bytes and material-time window.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn guarded_composer_reserve_imported_projection_observed(
+    caller: &TrustedCoordinationCaller,
+    query: &ProgressQuery,
+    budget: &EffectBudget,
+) -> NativeResult<(
+    ControllerProjection,
+    super::store::ReadObservation,
+    MaterialWindow,
+)> {
+    composer_projection_observed_access(
+        super::authority_callbacks::NativeAccess::ordinary(caller),
+        query,
+        budget,
+    )
+}
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn guarded_import_projection_observed(
+    access: super::authority_callbacks::NativeAccess<'_>,
+    query: &ProgressQuery,
+    budget: &EffectBudget,
+) -> NativeResult<(
+    ControllerProjection,
+    super::store::ReadObservation,
+    MaterialWindow,
+)> {
+    composer_projection_observed_access(access, query, budget)
+}
+#[cfg(all(test, target_os = "linux"))]
+fn composer_projection_observed_access(
+    access: super::authority_callbacks::NativeAccess<'_>,
+    query: &ProgressQuery,
+    budget: &EffectBudget,
+) -> NativeResult<(
+    ControllerProjection,
+    super::store::ReadObservation,
+    MaterialWindow,
+)> {
+    let caller = access.caller;
+    if crate::read_fs::observed::settlement_active() {
+        return Err(Error::new(Reason::StorageUncertain));
+    }
+    let (domain, guard) = projection_guard_access(access, budget)?;
+    let (h, first) = super::store::load_observed_read(&caller.read_binding(), budget)?;
+    let facts =
+        super::store::require_composer_reserve_imported_projection_profile(&h, &first, query)?;
+    let mut window = MaterialWindow::retained(&h.state, query);
+    let proof = projection_from_history_access(
+        access,
+        query,
+        budget,
+        domain,
+        &guard,
+        h,
+        Some(&mut window),
+    )?;
+    super::store::require_composer_reserve_imported_projection_eligible(
+        &proof, query, &window, &facts,
+    )?;
+    budget
+        .check()
+        .map_err(|_| Error::new(Reason::StorageUncertain))?;
+    Ok((proof, first, window))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn guarded_import_progress(
+    access: super::authority_callbacks::NativeAccess<'_>,
+    query: &ProgressQuery,
+    budget: &EffectBudget,
+) -> NativeResult<Progress> {
+    let (domain, guard) = projection_guard_access(access, budget)?;
+    let h = super::store::load_with_budget(access.caller, Some(budget))?;
+    if access
+        .import_member()
+        .is_none_or(|member| member >= 2 || h.frames != 6 + 2 * member)
+    {
+        return Err(Error::new(Reason::StorageUncertain));
+    }
+    projection_from_history_access(access, query, budget, domain, &guard, h, None)
+        .map(|proof| proof.progress().clone())
+}
+
+fn projection_guard(
+    caller: &TrustedCoordinationCaller,
+    budget: &EffectBudget,
+) -> NativeResult<(
+    Arc<super::authority_domain::AssociationPin>,
+    crate::storage::WorkspaceGuard,
+)> {
+    projection_guard_access(
+        super::authority_callbacks::NativeAccess::ordinary(caller),
+        budget,
+    )
+}
+fn projection_guard_access(
+    access: super::authority_callbacks::NativeAccess<'_>,
+    budget: &EffectBudget,
+) -> NativeResult<(
+    Arc<super::authority_domain::AssociationPin>,
+    crate::storage::WorkspaceGuard,
+)> {
+    let caller = access.caller;
+    let domain = access.admit(Some(budget))?;
+    budget
+        .check()
+        .map_err(|_| Error::new(Reason::StorageUncertain))?;
+    access
+        .authorize_read()
         .map_err(|_| Error::new(Reason::Unauthorized))?;
     let guard = budget
         .guard(&caller.root)
@@ -1024,11 +1193,44 @@ pub(super) fn guarded_projection(
     caller
         .binding(&guard)
         .map_err(|_| Error::new(Reason::StorageUncertain))?;
-    let h = super::store::load_with_budget(caller, Some(budget))?;
-    if h.pending.is_some() || !super::store::inventory(caller, &guard, &h)?.is_empty() {
+    Ok((domain, guard))
+}
+
+// One actual builder for ordinary and observed acquisition. No DTO/proof factory
+// is exposed: both callers supply their just-loaded canonical History.
+fn projection_from_history(
+    caller: &TrustedCoordinationCaller,
+    query: &ProgressQuery,
+    budget: &EffectBudget,
+    domain: Arc<super::authority_domain::AssociationPin>,
+    guard: &crate::storage::WorkspaceGuard,
+    h: super::store::History,
+    window: Option<&mut MaterialWindow>,
+) -> NativeResult<ControllerProjection> {
+    projection_from_history_access(
+        super::authority_callbacks::NativeAccess::ordinary(caller),
+        query,
+        budget,
+        domain,
+        guard,
+        h,
+        window,
+    )
+}
+fn projection_from_history_access(
+    access: super::authority_callbacks::NativeAccess<'_>,
+    query: &ProgressQuery,
+    budget: &EffectBudget,
+    domain: Arc<super::authority_domain::AssociationPin>,
+    guard: &crate::storage::WorkspaceGuard,
+    h: super::store::History,
+    window: Option<&mut MaterialWindow>,
+) -> NativeResult<ControllerProjection> {
+    if h.pending.is_some() || !super::store::inventory_access(access, guard, &h, false)?.is_empty()
+    {
         return Err(Error::new(Reason::StorageUncertain));
     }
-    let progress = super::projection::project(&h, query, caller, Some(&[]))?;
+    let progress = super::projection::project_with_access(&h, query, access, Some(&[]), window)?;
     let terminal = h
         .state
         .slots
@@ -1254,7 +1456,7 @@ pub(crate) fn validate_selection_data(selection: &Selection) -> crate::Result<()
 
 /// Closed private DATA, not approval or native authority. This bounded link
 /// replaces one attempt; every other selected RolePin must be identical.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct LinkedSelectionScope {
     pub old_batch_ref: ExactRef,
     pub old_vector_ref: ExactRef,
@@ -1542,15 +1744,15 @@ struct LinkedHistory {
     replacement: Option<(ExactRef, ExactRef, u64)>,
 }
 fn linked_history(
-    caller: &TrustedCoordinationCaller,
+    read: &NativeReadBinding<'_>,
     h: &super::store::History,
     scope: &LinkedSelectionScope,
     predecessor_only: bool,
     budget: &EffectBudget,
 ) -> NativeResult<LinkedHistory> {
     let bad = || Error::new(Reason::BindingMismatch);
-    let old = caller.batch(&scope.old_batch_ref).ok_or_else(bad)?;
-    let new = caller.batch(&scope.new_batch_ref).ok_or_else(bad)?;
+    let old = read.batch(&scope.old_batch_ref).ok_or_else(bad)?;
+    let new = read.batch(&scope.new_batch_ref).ok_or_else(bad)?;
     let prior_pin = old
         .pins
         .iter()
@@ -1566,8 +1768,8 @@ fn linked_history(
         || old.batch.authorized_batch_vector_ref != scope.old_vector_ref
         || new.batch.authorized_batch_vector_ref != scope.new_vector_ref
         || old.batch.sender != new.batch.sender
-        || old.vector.workspace_binding != caller.workspace
-        || new.vector.workspace_binding != caller.workspace
+        || &old.vector.workspace_binding != read.workspace
+        || &new.vector.workspace_binding != read.workspace
         || scope.predecessor.authority_id != scope.replacement.authority_id
         || scope.predecessor.run_id != scope.replacement.run_id
         || scope.predecessor.assignment_id != scope.replacement.assignment_id
@@ -1649,11 +1851,11 @@ fn linked_history(
             bind_record_ref = receipt.record_ref.clone();
             siblings = Some(linked_siblings(&state, scope).map_err(|_| bad())?);
         }
-        super::imports::reduce_record(
+        super::imports::reduce_record_selected(
             &mut state,
             request,
             entry.stage.record.as_ref().ok_or_else(bad)?,
-            caller,
+            read.batches,
         )
         .map_err(Error::new)?;
         if !predecessor_only
@@ -1773,6 +1975,9 @@ pub(super) fn linked_guarded(
     budget: &EffectBudget,
     guard: &crate::storage::WorkspaceGuard,
 ) -> NativeResult<LinkedSelectionProof> {
+    if mode == LinkedSelectionMode::Historical {
+        return historical_with_source(caller, scope, now, budget, guard).map(|(proof, _)| proof);
+    }
     #[cfg(test)]
     let mut timing = LinkedTiming::new(budget, mode);
     let domain = caller.admit_native_in(Some(budget))?;
@@ -1786,19 +1991,14 @@ pub(super) fn linked_guarded(
     caller.binding(guard).map_err(uncertain)?;
     #[cfg(test)]
     timing.next(Some("first_load_replay"));
-    let (h, observation) = if mode == LinkedSelectionMode::Historical {
-        let (history, observation) = super::store::load_observed(caller, budget)?;
-        (history, Some(observation))
-    } else {
-        (super::store::load_with_budget(caller, Some(budget))?, None)
-    };
+    let h = super::store::load_with_budget(caller, Some(budget))?;
     if h.pending.is_some() {
         return Err(Error::new(Reason::StorageUncertain));
     }
     let predecessor_only = mode == LinkedSelectionMode::Predecessor;
     #[cfg(test)]
     timing.next(Some("lineage"));
-    let lineage = linked_history(caller, &h, &scope, predecessor_only, budget)?;
+    let lineage = linked_history(&caller.read_binding(), &h, &scope, predecessor_only, budget)?;
     let epoch = if mode != LinkedSelectionMode::Historical {
         let old_slot = h.state.slot(&scope.predecessor).map_err(Error::new)?;
         if !(old_slot.terminal() || old_slot.proven_no_execution()) {
@@ -1927,17 +2127,9 @@ pub(super) fn linked_guarded(
     budget.check().map_err(uncertain)?;
     caller.binding(guard).map_err(uncertain)?;
     #[cfg(test)]
-    timing.next(Some(if observation.is_some() {
-        "final_reread"
-    } else {
-        "final_load_replay"
-    }));
-    let unchanged = if let Some(observation) = &observation {
-        super::store::reread_matches(caller, observation, budget)?
-    } else {
-        let final_history = super::store::load_with_budget(caller, Some(budget))?;
-        final_history.tip == h.tip && final_history.pending.is_none()
-    };
+    timing.next(Some("final_load_replay"));
+    let final_history = super::store::load_with_budget(caller, Some(budget))?;
+    let unchanged = final_history.tip == h.tip && final_history.pending.is_none();
     if !unchanged || caller.budget.inventory(guard).map_err(uncertain)? != inventory {
         return Err(Error::new(Reason::StorageUncertain));
     }
@@ -1971,8 +2163,131 @@ pub(super) fn linked_guarded(
     })
 }
 
+/// Qualified local historical entry. Settlement retains its original Caller
+/// wrapper and cannot be enabled by a local source implementation.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn linked_historical_guarded(
+    source: &impl HistoricalReadSource,
+    scope: LinkedSelectionScope,
+    now: u64,
+    budget: &EffectBudget,
+    guard: &crate::storage::WorkspaceGuard,
+) -> NativeResult<LinkedSelectionProof> {
+    linked_historical_observed_guarded(source, scope, now, budget, guard).map(|(proof, _)| proof)
+}
+
+/// Retain the first canonical observation for further rereads under this guard.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn linked_historical_observed_guarded(
+    source: &impl HistoricalReadSource,
+    scope: LinkedSelectionScope,
+    now: u64,
+    budget: &EffectBudget,
+    guard: &crate::storage::WorkspaceGuard,
+) -> NativeResult<(LinkedSelectionProof, super::store::ReadObservation)> {
+    #[cfg(unix)]
+    if crate::read_fs::observed::settlement_active() {
+        return Err(Error::new(Reason::Unauthorized));
+    }
+    historical_with_source(source, scope, now, budget, guard)
+}
+
+/// The original Caller and local read entry share this one historical pipeline.
+fn historical_with_source(
+    source: &impl HistoricalReadSource,
+    scope: LinkedSelectionScope,
+    now: u64,
+    budget: &EffectBudget,
+    guard: &crate::storage::WorkspaceGuard,
+) -> NativeResult<(LinkedSelectionProof, super::store::ReadObservation)> {
+    #[cfg(test)]
+    let mut timing = LinkedTiming::new(budget, LinkedSelectionMode::Historical);
+    let domain = source.admit(budget)?;
+    let uncertain = |_| Error::new(Reason::StorageUncertain);
+    budget.check().map_err(uncertain)?;
+    source
+        .authorize_read()
+        .map_err(|_| Error::new(Reason::Unauthorized))?;
+    budget.check().map_err(uncertain)?;
+    source.validate_binding(guard).map_err(uncertain)?;
+    let read = source.read_binding();
+    #[cfg(test)]
+    timing.next(Some("first_load_replay"));
+    let (h, observation) = super::store::load_observed_read(&read, budget)?;
+    if h.pending.is_some() {
+        return Err(Error::new(Reason::StorageUncertain));
+    }
+    #[cfg(test)]
+    timing.next(Some("lineage"));
+    let lineage = linked_history(&read, &h, &scope, false, budget)?;
+    #[cfg(test)]
+    timing.next(Some("inventory"));
+    if !source.inventory(guard, &h, budget)?.is_empty() {
+        return Err(Error::new(Reason::StorageUncertain));
+    }
+    let inventory = source.accounting(guard).map_err(uncertain)?;
+    #[cfg(test)]
+    timing.next(Some("live_dependencies"));
+    // All inventory/authorization callbacks finish before the exact final reread.
+    budget.check().map_err(uncertain)?;
+    source.validate_binding(guard).map_err(uncertain)?;
+    #[cfg(test)]
+    timing.next(Some("final_reread"));
+    if !super::store::reread_matches_read(&read, &observation, budget)?
+        || source.accounting(guard).map_err(uncertain)? != inventory
+    {
+        return Err(Error::new(Reason::StorageUncertain));
+    }
+    #[cfg(test)]
+    timing.next(None);
+    budget.check().map_err(uncertain)?;
+    source
+        .check_final()
+        .map_err(|_| Error::new(Reason::Unauthorized))?;
+    domain
+        .check()
+        .map_err(|_| Error::new(Reason::Unauthorized))?;
+    Ok((
+        LinkedSelectionProof {
+            domain,
+            scope_sha256: codec::bytes_hash(&scope.binding().map_err(uncertain)?),
+            scope,
+            root: read.root.to_owned(),
+            root_identity: read.root_identity.clone(),
+            workspace: read.workspace.clone(),
+            authority: read.authority.to_owned(),
+            tip: h.tip,
+            inventory,
+            frames: h.frames as u64,
+            freshness_ms: h.state.freshness,
+            lineage,
+            mode: LinkedSelectionMode::Historical,
+            checked_at: now,
+            valid_through: SAFE,
+            epoch: None,
+        },
+        observation,
+    ))
+}
+
 pub(crate) struct ConsentGeneration(Arc<AtomicU64>);
+/// Test-only revocation of the ORIGINAL moved owner, never an issuer or renewal.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) struct ControlledConsentRevocation(Arc<AtomicU64>);
+#[cfg(all(test, target_os = "linux"))]
+impl ControlledConsentRevocation {
+    pub(super) fn invalidate(&self) {
+        self.0.store(0, Ordering::Release);
+    }
+    pub(super) fn live(&self) -> bool {
+        self.0.load(Ordering::Acquire) != 0
+    }
+}
 impl ConsentGeneration {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn controlled_revocation(&self) -> ControlledConsentRevocation {
+        ControlledConsentRevocation(self.0.clone())
+    }
     #[cfg(test)]
     pub(crate) fn controlled() -> Self {
         Self(Arc::new(AtomicU64::new(1)))

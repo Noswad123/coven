@@ -577,74 +577,17 @@ pub(super) fn verify_raw(
     catalog: &Value,
     evidence: &Value,
 ) -> crate::Result<(usize, usize, usize)> {
-    if let Some(selections) = catalog["raw_selections"].as_array() {
-        let publications = evidence["raw_publications"]
-            .as_array()
-            .ok_or(crate::Error("owner_raw_publications"))?;
-        require(publications.len() <= selections.len(), "owner_unknown_raw")?;
-        let mut actual = 0;
-        let mut selected = 0;
-        for selection in selections {
-            let directory = disk.root.join(
-                selection["directory"]
-                    .as_str()
-                    .ok_or(crate::Error("owner_raw_directory"))?,
-            );
-            require(
-                stamp(&directory) == selection["directory_identity"],
-                "owner_raw_directory_identity",
-            )?;
-            selected += selection["bytes"]
-                .as_u64()
-                .ok_or(crate::Error("owner_raw_bytes"))? as usize;
-        }
-        for publication in publications {
-            let selection = selections
-                .iter()
-                .find(|s| s["leaf"] == publication["leaf"]["relative"])
-                .ok_or(crate::Error("owner_unknown_raw"))?;
-            require(
-                publication["durable"] == true
-                    && publication["leaf"]["bytes"] == selection["bytes"]
-                    && publication["leaf"]["sha256"] == selection["reference"]["sha256"],
-                "owner_raw_publication",
-            )?;
-            check_leaf(&disk.root, &publication["leaf"])?;
-            actual += selection["bytes"].as_u64().unwrap() as usize;
-        }
-        return Ok((actual, selections.len(), selected));
-    }
-    let selection = &catalog["raw_selection"];
-    let publication = &evidence["raw_publication"];
-    if selection.is_null() {
-        require(publication.is_null(), "owner_unknown_raw")?;
-        return Ok((0, 0, 0));
-    }
-    let directory = disk.root.join(
-        selection["directory"]
-            .as_str()
-            .ok_or(crate::Error("owner_raw_directory"))?,
-    );
-    require(
-        stamp(&directory) == selection["directory_identity"],
-        "owner_raw_directory_identity",
-    )?;
-    let bytes = selection["bytes"]
-        .as_u64()
-        .ok_or(crate::Error("owner_raw_bytes"))? as usize;
-    if publication.is_null() {
-        return Ok((0, 1, bytes));
-    }
-    require(
-        publication["durable"] == true
-            && publication["leaf"]["relative"] == selection["leaf"]
-            && publication["leaf"]["bytes"] == selection["bytes"]
-            && publication["leaf"]["sha256"] == selection["reference"]["sha256"],
-        "owner_raw_publication",
-    )?;
-    check_leaf(&disk.root, &publication["leaf"])?;
-    Ok((bytes, 1, bytes))
+    crate::coordination::native::replace_inventory_verifier::verify_raw(
+        &disk.root, catalog, evidence,
+    )
 }
+
+#[cfg(target_os = "linux")]
+#[path = "../../historical_read_context_tests.rs"]
+mod historical_read_context_tests;
+#[cfg(target_os = "linux")]
+#[path = "../../local_checkpoint_tests.rs"]
+mod local_checkpoint_tests;
 struct RawOwner(DiskInventory, crate::scope_guard::ScopePin);
 impl RawInventoryHost for RawOwner {
     fn validate_owned(

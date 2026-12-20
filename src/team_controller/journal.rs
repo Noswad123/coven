@@ -20,6 +20,9 @@ const MAX_BYTES: usize = 16 * MIB;
 const STOP_FRAMES: usize = 16;
 const STOP_BYTES: usize = 2 * MIB;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "checkpoint_read.rs"]
+pub(crate) mod checkpoint_read;
 #[path = "inventory.rs"]
 mod inventory;
 #[cfg(test)]
@@ -444,6 +447,27 @@ pub(super) struct History {
     inventory: Inventory,
 }
 impl History {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn group_charges(&self) -> (usize, usize, usize, usize) {
+        (
+            self.inventory.future_bytes,
+            self.inventory.future_frames,
+            self.inventory.stop_bytes,
+            self.inventory.stop_frames,
+        )
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn group_inventory_data(&self) -> Result<serde_json::Value> {
+        Ok(serde_json::to_value(&self.inventory)?)
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn group_storage_clean(&self) -> bool {
+        self.pending.is_none()
+            && self.inventory.publication.is_none()
+            && self.inventory.temps.is_empty()
+            && self.inventory.unpublished_holds.is_empty()
+            && self.inventory.native_holds.is_empty()
+    }
     #[cfg(test)]
     pub(super) fn controlled_tip(&self) -> &Option<ExactRef> {
         &self.inventory.tip
@@ -487,6 +511,8 @@ impl History {
 /// Opaque argument of the authenticated K factory callback. Construction and
 /// publication methods remain private to T; crate visibility grants no opener.
 pub(crate) struct Journal {
+    #[cfg(all(test, target_os = "linux"))]
+    checkpoint_origin: std::sync::Arc<checkpoint_read::CheckpointReadOrigin>,
     caller: TrustedControllerCaller,
     log_poisoned: std::cell::Cell<bool>,
     log_cursor: RefCell<Option<inventory::Cursor>>,
@@ -496,6 +522,54 @@ pub(crate) struct Journal {
     // inode/byte hash. Complete causal validation precedes cache insertion.
     validated: RefCell<BTreeMap<String, Frame>>,
     gate: RefCell<Option<super::host::ExecutionGate>>,
+    #[cfg(all(test, target_os = "linux"))]
+    local_progress: RefCell<Option<std::rc::Rc<super::local_checkpoint::Progress>>>,
+    #[cfg(all(test, target_os = "linux"))]
+    group_progress: RefCell<Option<std::rc::Rc<super::group_completion::Progress>>>,
+    #[cfg(all(test, target_os = "linux"))]
+    linked_publications: std::cell::Cell<usize>,
+}
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) struct LinkedReadKey {
+    _private: (),
+}
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) struct LinkedReadSelection {
+    caller_root: PathBuf,
+    inventory: PathBuf,
+    plans: Vec<Plan>,
+    lineages: Vec<super::selection::SelectedPlanLineage>,
+    catalog: Catalog,
+    cache: BTreeMap<String, Frame>,
+    key: std::sync::Arc<LinkedReadKey>,
+    paths: Vec<PathBuf>,
+}
+#[cfg(all(test, target_os = "linux"))]
+impl LinkedReadSelection {
+    pub(crate) fn root(&self) -> &Path {
+        &self.caller_root
+    }
+    pub(crate) fn inventory(&self) -> &Path {
+        &self.inventory
+    }
+    pub(crate) fn paths(&self) -> &[PathBuf] {
+        &self.paths
+    }
+    pub(crate) fn key(&self) -> std::sync::Arc<LinkedReadKey> {
+        self.key.clone()
+    }
+    pub(super) fn edge(&self) -> Result<&super::selection::SelectedPlanLineage> {
+        self.lineages
+            .first()
+            .ok_or(crate::Error("linked_read_edge_missing"))
+    }
+}
+enum CheckpointRoute<'a> {
+    Direct(std::marker::PhantomData<&'a ()>),
+    #[cfg(all(test, target_os = "linux"))]
+    QualifiedNonterminal(&'a super::local_checkpoint::Window<'a>),
+    #[cfg(all(test, target_os = "linux"))]
+    QualifiedGroup(&'a super::group_completion::Window<'a>),
 }
 pub(super) struct StartPermit {
     pub handle: Handle,
@@ -520,6 +594,259 @@ impl Drop for StartPermit {
     }
 }
 impl Journal {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn distinct_checkpoint_reader_for_fault(&self) -> Result<Self> {
+        require(
+            self.caller.history_source.is_none() && self.caller.lineages.is_empty(),
+            "group_foreign_reader_profile",
+        )?;
+        let reader = Self::new(TrustedControllerCaller {
+            root: self.caller.root.clone(),
+            inventory: self.caller.inventory.clone(),
+            plans: self.caller.plans.clone(),
+            lineages: vec![],
+            catalog: self.caller.catalog.clone(),
+            history_source: None,
+        });
+        if let Some(gate) = self.gate.borrow().as_ref() {
+            reader.bind_gate(gate.clone());
+        }
+        Ok(reader)
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn export_linked_read(self, cached: bool) -> Result<LinkedReadSelection> {
+        let (inventory, _) = inventory::read(&self.caller.inventory, &self.caller.catalog)?;
+        require(
+            inventory.leaves.len() == 8
+                && inventory.publication.is_none()
+                && inventory.temps.is_empty()
+                && inventory.unpublished_holds.is_empty(),
+            "linked_read_setup_inventory",
+        )?;
+        require(
+            !cached || self.validated.borrow().len() == 8,
+            "linked_read_setup_cache",
+        )?;
+        let TrustedControllerCaller {
+            root,
+            inventory: directory,
+            plans,
+            lineages,
+            catalog,
+            history_source,
+        } = self.caller;
+        drop(history_source); // No shared-engine Rc or setup source can cross.
+        let mut paths = vec![
+            directory.join("catalog"),
+            directory.join("ownership.log"),
+            root.join(DIRECTORY).join(".batch.lock"),
+        ];
+        paths.extend(
+            inventory
+                .leaves
+                .iter()
+                .map(|leaf| root.join(DIRECTORY).join(&leaf.name)),
+        );
+        Ok(LinkedReadSelection {
+            caller_root: root,
+            inventory: directory,
+            plans,
+            lineages,
+            catalog,
+            cache: if cached {
+                self.validated.into_inner()
+            } else {
+                BTreeMap::new()
+            },
+            key: std::sync::Arc::new(LinkedReadKey { _private: () }),
+            paths,
+        })
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn open_linked_read(
+        selection: LinkedReadSelection,
+        source: std::rc::Rc<dyn super::selection::LinkedHistorySource>,
+        guard: &WorkspaceGuard,
+    ) -> Result<(std::rc::Rc<Self>, std::sync::Arc<LinkedReadKey>)> {
+        let LinkedReadSelection {
+            caller_root,
+            inventory,
+            plans,
+            lineages,
+            catalog,
+            cache,
+            key,
+            ..
+        } = selection;
+        let journal = std::rc::Rc::new(Self::new(TrustedControllerCaller {
+            root: caller_root,
+            inventory,
+            plans,
+            lineages,
+            catalog,
+            history_source: Some(source),
+        }));
+        journal.binding(guard)?; // No load, replay, resync, execution gate or callback.
+        *journal.validated.borrow_mut() = cache;
+        Ok((journal, key))
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn original_linked_edge(
+        &self,
+        edge: &super::selection::SelectedPlanLineage,
+    ) -> bool {
+        self.caller
+            .lineages
+            .iter()
+            .any(|original| std::ptr::eq(original, edge))
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn linked_publications(&self) -> usize {
+        self.linked_publications.get()
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn local_note(&self, event: super::local_checkpoint::Event) -> Result<()> {
+        if let Some(progress) = self.group_progress.borrow().as_ref() {
+            progress.note(event);
+        }
+        if let Some(progress) = self.local_progress.borrow().as_ref() {
+            progress.note(event)?;
+        }
+        Ok(())
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    fn group_intent_verified(&self, inventory: &Inventory, bytes: u64) -> Result<()> {
+        if let Some(progress) = self.group_progress.borrow().as_ref() {
+            let mut truth = progress.0.borrow_mut();
+            truth.latest_inventory = Some(serde_json::to_value(inventory)?);
+            truth.log_bytes = usize::try_from(bytes).map_err(|_| crate::Error("group_log_size"))?;
+        }
+        Ok(())
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn local_log_events(&self) -> Result<u64> {
+        inventory::local_log_events(self)
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn local_committed_close(
+        &self,
+        record: &Record,
+        guard: &WorkspaceGuard,
+        unit: &ControlUnit,
+        charges: (usize, usize, usize, usize),
+    ) -> Result<()> {
+        let h = self.load_with_unit(guard, unit)?;
+        require(
+            h.frames == 4
+                && h.entries.len() == 2
+                && h.latest.as_ref() == Some(&record.checkpoint)
+                && h.entries
+                    .get(&record.request.request_id)
+                    .is_some_and(|e| e.confirmed && e.stage.record.as_ref() == Some(record))
+                && h.pending.is_none()
+                && h.inventory.publication.is_none()
+                && h.inventory.temps.is_empty()
+                && h.inventory.unpublished_holds.is_empty()
+                && h.inventory.native_holds.is_empty()
+                && (
+                    h.inventory.future_bytes,
+                    h.inventory.future_frames,
+                    h.inventory.stop_bytes,
+                    h.inventory.stop_frames,
+                ) == charges,
+            "local_checkpoint_t_close",
+        )
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn qualified_local(
+        &self,
+        record: &Record,
+        unit: &ControlUnit,
+        io: &impl OwnershipLogIo,
+        window: &super::local_checkpoint::Window<'_>,
+    ) -> Result<()> {
+        require(
+            self.local_progress.borrow().is_none(),
+            "local_checkpoint_reentrant",
+        )?;
+        struct Reset<'a>(&'a RefCell<Option<std::rc::Rc<super::local_checkpoint::Progress>>>);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.borrow_mut().take();
+            }
+        }
+        *self.local_progress.borrow_mut() = Some(window.progress.clone());
+        let _reset = Reset(&self.local_progress);
+        // A K lease failure must not poison a valid T log. Only actual inventory
+        // writes manage log_poisoned. Direct's apply_inner/gate policy is untouched.
+        self.apply_checked(
+            record.clone(),
+            unit,
+            io,
+            Some((0, 0)),
+            None,
+            None,
+            CheckpointRoute::QualifiedNonterminal(window),
+        )
+        .map(|_| ())
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn qualified_group(
+        &self,
+        record: &Record,
+        unit: &ControlUnit,
+        io: &impl OwnershipLogIo,
+        window: &super::group_completion::Window<'_>,
+    ) -> Result<()> {
+        require(
+            self.group_progress.borrow().is_none(),
+            "group_checkpoint_reentrant",
+        )?;
+        struct Reset<'a>(&'a RefCell<Option<std::rc::Rc<super::group_completion::Progress>>>);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.borrow_mut().take();
+            }
+        }
+        *self.group_progress.borrow_mut() = Some(window.progress.clone());
+        let _reset = Reset(&self.group_progress);
+        struct Close<'a>(&'a Journal, &'a super::group_completion::Window<'a>);
+        impl Drop for Close<'_> {
+            fn drop(&mut self) {
+                self.1.journal_uncertainty(self.0.log_poisoned.get());
+                if self.1.intent_outstanding()
+                    || self.0.log_poisoned.get()
+                    || (self.1.partial_publication() && !self.1.ordinary_committed())
+                {
+                    if let Some(gate) = self.0.gate.borrow().as_ref() {
+                        gate.close();
+                    }
+                }
+            }
+        }
+        let _close = Close(self, window);
+        let result = self.apply_checked(
+            record.clone(),
+            unit,
+            io,
+            Some((0, 0)),
+            None,
+            None,
+            CheckpointRoute::QualifiedGroup(window),
+        ); // The primitive's workspace guard is retired before blocking gate close.
+        let uncertain = window.intent_outstanding()
+            || self.log_poisoned.get()
+            || (!window.ordinary_committed()
+                && (window.partial_publication()
+                    || result
+                        .as_ref()
+                        .is_ok_and(|(r, _)| r.durability != Durability::Committed)));
+        window.journal_uncertainty(self.log_poisoned.get());
+        if uncertain && let Some(gate) = self.gate.borrow().as_ref() {
+            gate.close();
+        }
+        result.map(|_| ())
+    }
     pub(super) fn selection_for_scope(
         &self,
         old: &ExactRef,
@@ -590,26 +917,53 @@ impl Journal {
         let source = self.caller.history_source.as_ref().ok_or(crate::Error(
             "team_controller_selection_history_unavailable",
         ))?;
-        let proof = if crate::read_fs::observed::settlement_active() {
-            source.history_settlement(edge, guard, unit)?
-        } else {
-            source.history(edge, guard, unit)?
+        let mut invoked = false;
+        let mut repeated = false;
+        let mut consumer_error = None;
+        let result = {
+            let mut consume = |proof: &crate::coordination::native::LinkedSelectionProof| {
+                if invoked {
+                    repeated = true;
+                    return Err(crate::Error("team_controller_history_consumer_repeated"));
+                }
+                invoked = true;
+                let checked = (|| {
+                    unit.check()?;
+                    proof.admit_history()?;
+                    unit.check()?;
+                    edge.matches_scope(proof.scope())?;
+                    let (_, _, revision) = proof
+                        .selection_records()?
+                        .ok_or(crate::Error("team_controller_selection_binding"))?;
+                    require(
+                        record.checkpoint.roles.iter().any(|r| {
+                            r.caller == proof.scope().replacement
+                                && r.assignment_revision == revision
+                        }),
+                        "team_controller_selection_binding",
+                    )?;
+                    unit.check()?;
+                    proof.check_domain()
+                })();
+                if let Err(error) = &checked {
+                    consumer_error = Some(error.clone());
+                }
+                checked
+            };
+            if crate::read_fs::observed::settlement_active() {
+                source.with_history_settlement(edge, guard, unit, &mut consume)
+            } else {
+                source.with_history(edge, guard, unit, &mut consume)
+            }
         };
-        unit.check()?;
-        proof.admit_history()?;
-        unit.check()?;
-        edge.matches_scope(proof.scope())?;
-        let (_, _, revision) = proof
-            .selection_records()?
-            .ok_or(crate::Error("team_controller_selection_binding"))?;
-        require(
-            record.checkpoint.roles.iter().any(|r| {
-                r.caller == proof.scope().replacement && r.assignment_revision == revision
-            }),
-            "team_controller_selection_binding",
-        )?;
-        unit.check()?;
-        proof.check_domain()
+        // A source cannot suppress or retry a failed consumer, or skip it and
+        // return success. Preserve the original consumer error independently.
+        if let Some(error) = consumer_error {
+            return Err(error);
+        }
+        require(!repeated, "team_controller_history_consumer_repeated")?;
+        result?;
+        require(invoked, "team_controller_history_consumer_missing")
     }
     #[cfg(test)]
     pub(super) fn test_history_selection(
@@ -673,12 +1027,20 @@ impl Journal {
     }
     pub(super) fn new(caller: TrustedControllerCaller) -> Self {
         Self {
+            #[cfg(all(test, target_os = "linux"))]
+            checkpoint_origin: std::sync::Arc::new(checkpoint_read::CheckpointReadOrigin::new()),
             caller,
             log_poisoned: std::cell::Cell::new(false),
+            #[cfg(all(test, target_os = "linux"))]
+            group_progress: RefCell::new(None),
             log_cursor: RefCell::new(None),
             log_cache: RefCell::new(None),
             validated: RefCell::new(BTreeMap::new()),
             gate: RefCell::new(None),
+            #[cfg(all(test, target_os = "linux"))]
+            local_progress: RefCell::new(None),
+            #[cfg(all(test, target_os = "linux"))]
+            linked_publications: std::cell::Cell::new(0),
         }
     }
     pub(super) fn bind_gate(&self, gate: super::host::ExecutionGate) {
@@ -1456,15 +1818,7 @@ impl Journal {
         )?;
         self.history_selection(edge, stage.record.as_ref().unwrap(), &guard, unit)?;
         proof
-            .validate_with_guard(
-                engine,
-                &guard,
-                now,
-                &crate::coordination::native::EffectBudget::new(
-                    unit.deadline(),
-                    unit.stop().flag(),
-                )?,
-            )
+            .validate_with_guard(engine, &guard, now, &*unit.native_budget()?)
             .map_err(|_| crate::Error("team_controller_native_unknown"))?;
         require(
             h.pending.as_ref().is_none_or(|pending| pending == key),
@@ -1577,7 +1931,15 @@ impl Journal {
         seal: Option<&super::effect::InternalOperationCheckpoint<'_>>,
         selection: Option<&super::selection::SelectionStage<'_>>,
     ) -> Result<(MutationResult, bool)> {
-        let result = self.apply_checked(record, unit, io, future, seal, selection);
+        let result = self.apply_checked(
+            record,
+            unit,
+            io,
+            future,
+            seal,
+            selection,
+            CheckpointRoute::Direct(std::marker::PhantomData),
+        );
         let uncertain = match &result {
             Ok((r, fresh)) => {
                 r.durability != Durability::Committed && !(selection.is_some() && *fresh)
@@ -1589,6 +1951,7 @@ impl Journal {
         }
         result
     }
+    #[allow(clippy::too_many_arguments)]
     fn apply_checked(
         &self,
         record: Record,
@@ -1597,8 +1960,17 @@ impl Journal {
         future: Option<(usize, usize)>,
         seal: Option<&super::effect::InternalOperationCheckpoint<'_>>,
         selection: Option<&super::selection::SelectionStage<'_>>,
+        route: CheckpointRoute<'_>,
     ) -> Result<(MutationResult, bool)> {
         let sealed = seal.is_some();
+        #[cfg(all(test, target_os = "linux"))]
+        let sealed = sealed
+            || matches!(
+                &route,
+                CheckpointRoute::QualifiedNonterminal(_) | CheckpointRoute::QualifiedGroup(_)
+            );
+        #[cfg(not(all(test, target_os = "linux")))]
+        let _ = &route;
         schema::request(&record.request)?;
         require(
             record.request.authority_id == self.caller.catalog.authority_id,
@@ -1614,6 +1986,37 @@ impl Journal {
             !self.log_poisoned.get(),
             "team_controller_storage_uncertain",
         )?;
+        #[cfg(all(test, target_os = "linux"))]
+        if let CheckpointRoute::QualifiedNonterminal(window) = &route {
+            require(
+                !h.entries.contains_key(&record.request.request_id)
+                    && h.frames == 2
+                    && h.pending.is_none()
+                    && h.inventory.publication.is_none()
+                    && h.inventory.temps.is_empty()
+                    && h.inventory.unpublished_holds.is_empty(),
+                "local_checkpoint_fresh_only",
+            )?;
+            require(
+                h.inventory.native_holds.is_empty(),
+                "local_checkpoint_native_holds",
+            )?;
+            window.entry(
+                h.latest.as_ref(),
+                &record,
+                unit,
+                (
+                    h.inventory.future_bytes,
+                    h.inventory.future_frames,
+                    h.inventory.stop_bytes,
+                    h.inventory.stop_frames,
+                ),
+            )?;
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        if let CheckpointRoute::QualifiedGroup(window) = &route {
+            window.entry(&h, unit)?;
+        }
         if let Some(e) = h.entries.get(&record.request.request_id) {
             require(
                 e.stage.record.as_ref().unwrap().request == record.request,
@@ -1842,6 +2245,14 @@ impl Journal {
             h.inventory.stop_bytes -= pair_bytes;
         }
         self.preflight(&h, &stage, &confirm)?;
+        #[cfg(all(test, target_os = "linux"))]
+        if let CheckpointRoute::QualifiedNonterminal(window) = &route {
+            window.check(super::local_checkpoint::Boundary::BeforeStage, &guard, unit)?;
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        if let CheckpointRoute::QualifiedGroup(window) = &route {
+            window.check(super::local_checkpoint::Boundary::BeforeStage, &guard, &h)?;
+        }
         unit.check()?;
         let durable = match self.append(&mut h, &stage, &guard, unit, io) {
             Err(e) if e.code() == "team_controller_uncreated" => {
@@ -1859,8 +2270,29 @@ impl Journal {
         if selection.is_some() {
             return Ok((result(&h, &stage, Durability::DurabilityUncertain)?, true));
         }
-        self.confirm(&mut h, stage, &guard, unit, io)
-            .map(|v| (v, true))
+        #[cfg(all(test, target_os = "linux"))]
+        if let CheckpointRoute::QualifiedNonterminal(window) = &route {
+            window.check(
+                super::local_checkpoint::Boundary::BeforeConfirm,
+                &guard,
+                unit,
+            )?;
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        if let CheckpointRoute::QualifiedGroup(window) = &route {
+            window.check(super::local_checkpoint::Boundary::BeforeConfirm, &guard, &h)?;
+        }
+        let ordinary = self.confirm(&mut h, stage, &guard, unit, io);
+        #[cfg(all(test, target_os = "linux"))]
+        if let CheckpointRoute::QualifiedNonterminal(window) = &route {
+            // Keep the actual ordinary result BEFORE a later qualification can fail.
+            window.after_ordinary(&ordinary, &guard, unit)?;
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        if let CheckpointRoute::QualifiedGroup(window) = &route {
+            window.after_ordinary(&ordinary, &guard, unit)?;
+        }
+        ordinary.map(|v| (v, true))
     }
     fn preflight(&self, h: &History, stage: &Frame, confirm: &Frame) -> Result<()> {
         let a = encode(stage)?.len();
@@ -1923,6 +2355,11 @@ impl Journal {
         let dir = self.root().join(DIRECTORY);
         let log_path = self.caller.inventory.join("ownership.log");
         let before = fs::metadata(&log_path)?.len();
+        #[cfg(all(test, target_os = "linux"))]
+        self.linked_publications
+            .set(self.linked_publications.get() + 1);
+        #[cfg(all(test, target_os = "linux"))]
+        self.local_note(super::local_checkpoint::Event::PublicationAttempted)?;
         let mut file = super::publication::anonymous(&dir)?;
         let stamp = file_identity(&file)?;
         h.inventory.publication = Some(PublicationEntry {
@@ -2001,6 +2438,10 @@ impl Journal {
                 frame_bytes(&file, &final_path, &stamp)? == bytes,
                 "team_controller_corrupt",
             )?;
+            #[cfg(all(test, target_os = "linux"))]
+            if frame.phase == FramePhase::Confirm {
+                self.local_note(super::local_checkpoint::Event::ConfirmObserved)?;
+            }
         }
         if let Err(error) = publication {
             if error.code() == "team_controller_publication_unsupported" {
@@ -2022,6 +2463,10 @@ impl Journal {
         h.inventory.publication = None;
         h.inventory.tip = Some(reference(Domain::Frame, frame)?);
         h.frames += 1;
+        #[cfg(all(test, target_os = "linux"))]
+        if frame.phase == FramePhase::Stage {
+            self.local_note(super::local_checkpoint::Event::StageAcknowledged)?;
+        }
         // A stage's durable outcome is combined with the confirm's ownership
         // save. A confirm must durably publish its final external outcome now.
         if frame.phase == FramePhase::Confirm {
@@ -2235,7 +2680,7 @@ fn decision(r: &Record, revision: u64) -> Result<Receipt> {
         checkpoint_ref: Some(reference(Domain::Checkpoint, &r.checkpoint)?),
     })
 }
-fn confirmation(stage: &Frame) -> Result<Frame> {
+pub(super) fn confirmation(stage: &Frame) -> Result<Frame> {
     Ok(Frame {
         contract: CONTRACT.into(),
         authority_id: stage.authority_id.clone(),

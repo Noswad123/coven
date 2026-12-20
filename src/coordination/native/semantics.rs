@@ -711,21 +711,43 @@ fn validate_live_source(
     now: u64,
     live: &SelectedSources<'_>,
 ) -> Result<(), Reason> {
+    validate_live_source_access(
+        state,
+        super::authority_callbacks::NativeAccess::ordinary(caller),
+        who,
+        now,
+        live,
+    )
+}
+fn validate_live_source_access(
+    state: &State,
+    access: super::authority_callbacks::NativeAccess<'_>,
+    who: &Caller,
+    now: u64,
+    live: &SelectedSources<'_>,
+) -> Result<(), Reason> {
+    let caller = access.caller;
     let slot = state.slot(who)?;
     let s = slot.selection.as_ref().ok_or(Reason::SelectionPending)?;
-    caller
-        .domain
-        .callback(|| {
-            live.resolver.validate(live.resolved, live.check, now)?;
-            #[cfg(all(test, target_os = "linux"))]
-            if let Some(hooks) = &caller.candidate_hooks {
-                hooks.source_validated(super::positive_publisher::CandidatePublicProbe::new(
-                    caller,
-                ))?;
-            }
-            Ok(())
-        })
-        .map_err(|_| Reason::SourceBlocked)?;
+    if access.importing() {
+        access
+            .validate_sources(live, now)
+            .map_err(|_| Reason::SourceBlocked)?;
+    } else {
+        caller
+            .domain
+            .callback(|| {
+                live.resolver.validate(live.resolved, live.check, now)?;
+                #[cfg(all(test, target_os = "linux"))]
+                if let Some(hooks) = &caller.candidate_hooks {
+                    hooks.source_validated(
+                        super::positive_publisher::CandidatePublicProbe::new(caller),
+                    )?;
+                }
+                Ok(())
+            })
+            .map_err(|_| Reason::SourceBlocked)?;
+    }
     let m = live.resolved.manifest();
     let p = live.resolved.packet();
     let pin = state
@@ -760,6 +782,7 @@ struct ReportingSource<'a> {
 pub(super) struct ReportingSources<'a, 'w> {
     state: &'a State,
     caller: &'a TrustedCoordinationCaller,
+    access: super::authority_callbacks::NativeAccess<'a>,
     now: u64,
     age: u64,
     window: Option<&'w mut MaterialWindow>,
@@ -774,9 +797,25 @@ impl<'a, 'w> ReportingSources<'a, 'w> {
         age: u64,
         window: Option<&'w mut MaterialWindow>,
     ) -> Self {
+        Self::with_access(
+            state,
+            super::authority_callbacks::NativeAccess::ordinary(caller),
+            now,
+            age,
+            window,
+        )
+    }
+    pub(super) fn with_access(
+        state: &'a State,
+        access: super::authority_callbacks::NativeAccess<'a>,
+        now: u64,
+        age: u64,
+        window: Option<&'w mut MaterialWindow>,
+    ) -> Self {
         Self {
             state,
-            caller,
+            caller: access.caller,
+            access,
             now,
             age: age.min(state.freshness),
             window,
@@ -790,7 +829,7 @@ impl<'a, 'w> ReportingSources<'a, 'w> {
             return Err(error.clone());
         }
         if !self.captured.contains_key(&key) {
-            let live = match self.caller.host.sources(who, revision, self.now) {
+            let live = match self.access.sources(who, revision, self.now) {
                 Ok(live) => live,
                 Err(error) => {
                     if let Some(w) = &mut self.window {
@@ -837,7 +876,7 @@ impl<'a, 'w> ReportingSources<'a, 'w> {
             .map_err(|_| Reason::SourceBlocked)?;
         let captured = self.captured.get_mut(&(who.clone(), revision)).unwrap();
         let outcome = *captured.semantic_valid.get_or_insert_with(|| {
-            validate_live_source(self.state, self.caller, who, self.now, &live)
+            validate_live_source_access(self.state, self.access, who, self.now, &live)
         });
         if outcome.is_err()
             && let Some(w) = &mut self.window

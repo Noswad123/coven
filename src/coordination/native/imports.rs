@@ -194,6 +194,20 @@ pub(super) fn validate_verified(
     profile: &NativeProfile,
     caller: &TrustedCoordinationCaller,
 ) -> Result<(), Reason> {
+    validate_verified_access(
+        r,
+        evidence,
+        profile,
+        super::authority_callbacks::NativeAccess::ordinary(caller),
+    )
+}
+pub(super) fn validate_verified_access(
+    r: &Request,
+    evidence: &VerifiedNativeEvidence,
+    profile: &NativeProfile,
+    access: super::authority_callbacks::NativeAccess<'_>,
+) -> Result<(), Reason> {
+    let caller = access.caller;
     let Control::ImportNative(p) = &r.control else {
         return Err(Reason::Unauthorized);
     };
@@ -208,8 +222,7 @@ pub(super) fn validate_verified(
         || profile.store_binding().authority_id != caller.authority
         || profile.store_binding().workspace_binding != caller.workspace
         || evidence.record()["store_binding_ref"] != json!(profile.data().store_binding_ref)
-        || !caller
-            .host
+        || !access
             .import_profile(p)
             .is_ok_and(|selected| std::ptr::eq(selected, profile))
     {
@@ -224,11 +237,20 @@ pub(super) fn reduce_record(
     record: &StoredRecord,
     caller: &TrustedCoordinationCaller,
 ) -> Result<(), Reason> {
+    reduce_record_selected(state, request, record, &caller.batches)
+}
+
+pub(super) fn reduce_record_selected(
+    state: &mut State,
+    request: &Request,
+    record: &StoredRecord,
+    batches: &[SelectedBatchAuthority],
+) -> Result<(), Reason> {
     if request.control.semantic() {
         return super::semantics::reduce(state, request, record);
     }
     let Control::ImportNative(p) = &request.control else {
-        return state.reduce(request, &record.source_checks, caller);
+        return state.reduce_selected(request, &record.source_checks, batches);
     };
     validate_record(request, record).map_err(|_| Reason::BindingMismatch)?;
     let e: EvidenceRecord =

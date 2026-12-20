@@ -24,9 +24,25 @@ pub(super) fn project_with_window(
     unsettled: Option<&[u64]>,
     window: Option<&mut MaterialWindow>,
 ) -> NativeResult<Progress> {
-    let mut sources = super::semantics::ReportingSources::new(
+    project_with_access(
+        h,
+        q,
+        super::authority_callbacks::NativeAccess::ordinary(caller),
+        unsettled,
+        window,
+    )
+}
+pub(super) fn project_with_access(
+    h: &History,
+    q: &ProgressQuery,
+    access: super::authority_callbacks::NativeAccess<'_>,
+    unsettled: Option<&[u64]>,
+    window: Option<&mut MaterialWindow>,
+) -> NativeResult<Progress> {
+    let caller = access.caller;
+    let mut sources = super::semantics::ReportingSources::with_access(
         &h.state,
-        caller,
+        access,
         q.now_unix_ms,
         q.max_age_ms,
         window,
@@ -134,13 +150,7 @@ pub(super) fn project_with_window(
                                     == serde_json::json!(check.decision_refs)
                                 && *live.resolved.manifest_ref() == check.source_manifest_ref =>
                         {
-                            let valid = caller
-                                .domain
-                                .callback(|| {
-                                    live.resolver
-                                        .validate(live.resolved, live.check, q.now_unix_ms)
-                                })
-                                .is_ok();
+                            let valid = access.validate_sources(&live, q.now_unix_ms).is_ok();
                             sources.row_validated(&pin.role.caller, s.revision, valid);
                             if !valid {
                                 source = "mismatch";

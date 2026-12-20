@@ -24,6 +24,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Preview or execute one foreground agent job; defaults to Djinn on PATH.
+    Job {
+        #[command(subcommand)]
+        command: Job,
+    },
     /// Fixture-backed coordination records; never dispatches native work.
     Coordination {
         #[command(subcommand)]
@@ -1563,8 +1568,107 @@ enum Coordination {
     },
 }
 
+#[derive(Subcommand)]
+enum Job {
+    /// Run an agent job. May use paid providers and modify files; --dry-run previews.
+    Run {
+        /// Existing project directory; Coven initialization is not required.
+        workspace: PathBuf,
+        /// Existing prompt file; relative paths use the current working directory, not the workspace.
+        #[arg(long)]
+        prompt_file: PathBuf,
+        /// Agent to run, discovered on PATH. Djinn is the default.
+        #[arg(long, value_enum, default_value = "djinn")]
+        agent: coven::jobs::Agent,
+        /// Validate and preview without launching the agent or creating job data.
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit only the retained JSON metadata, without progress or answer text.
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value_t = 600)]
+        timeout_seconds: u64,
+        #[arg(long, default_value_t = 4 * 1024 * 1024)]
+        max_output_bytes: usize,
+    },
+    /// Read a retained job record only; never resumes or retries execution.
+    Show {
+        job_directory: PathBuf,
+        /// Emit only the original JSON record, without reading answer text.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 fn run(cli: Cli) -> Result<TaskOutput> {
     let report = match cli.command {
+        Command::Job { command } => {
+            let (stdout, exit_code) = match command {
+                Job::Run {
+                    workspace,
+                    prompt_file,
+                    agent,
+                    dry_run,
+                    json,
+                    timeout_seconds,
+                    max_output_bytes,
+                } => {
+                    let options = coven::jobs::RunOptions {
+                        workspace,
+                        prompt_file,
+                        agent,
+                        executable: None,
+                        execute: !dry_run,
+                        timeout_seconds,
+                        max_output_bytes,
+                    };
+                    let mut progress = coven::jobs::StderrProgress::new();
+                    let result = if json {
+                        coven::jobs::run(&options)
+                    } else {
+                        coven::jobs::run_with_progress(&options, &mut |event| {
+                            progress.observe(event)
+                        })
+                    };
+                    let report = match result {
+                        Ok(report) => report,
+                        Err(error) => {
+                            return match job_prompt_failure(&error, &options.prompt_file) {
+                                Some(output) => Ok(output),
+                                None => Err(error),
+                            };
+                        }
+                    };
+                    let mut stdout = if json {
+                        serde_json::to_string_pretty(&report.summary)?
+                    } else {
+                        coven::jobs::render_human(&report)
+                    };
+                    if !json && progress.failed() {
+                        stdout.push_str(
+                            "\nNote: progress output unavailable; job outcome is unchanged.",
+                        );
+                    }
+                    (stdout, report.cli_exit_code)
+                }
+                Job::Show {
+                    job_directory,
+                    json,
+                } => {
+                    let stdout = if json {
+                        serde_json::to_string_pretty(&coven::jobs::show(&job_directory)?)?
+                    } else {
+                        coven::jobs::render_human(&coven::jobs::show_with_answer(&job_directory)?)
+                    };
+                    (stdout, 0)
+                }
+            };
+            return Ok(TaskOutput {
+                stdout,
+                warnings: Vec::new(),
+                exit_code,
+            });
+        }
         Command::Coordination { command } => {
             return Ok(match command {
                 Coordination::Apply {
@@ -2985,6 +3089,47 @@ fn command_output(stdout: String, exit_code: u8) -> TaskOutput {
     }
 }
 
+fn job_prompt_failure(error: &coven::Error, path: &std::path::Path) -> Option<TaskOutput> {
+    let explanation = match error.code() {
+        "job_prompt_file_not_found" => "The prompt file or a parent directory was not found.",
+        "job_prompt_file_permission_denied" => {
+            "Permission was denied while accessing the prompt file; check file and parent-directory permissions."
+        }
+        "job_prompt_file_symlink_not_allowed" => {
+            "The prompt path is a final symlink or encounters a symlink loop; use a regular file without a final symlink."
+        }
+        "job_prompt_file_not_regular" => {
+            "The prompt file must be a regular file, not a directory, FIFO, or device."
+        }
+        "job_prompt_file_too_large" => "The prompt file exceeds the 64 KiB limit.",
+        "job_prompt_file_unavailable" => {
+            "The prompt file could not be opened or read; check its path, type, and accessibility."
+        }
+        "job_prompt_not_utf8" => "The prompt file must contain valid UTF-8 text.",
+        "job_prompt_blank" => "The prompt file must contain nonblank text.",
+        _ => return None,
+    };
+    // JSON strings keep untrusted path controls out of the terminal output.
+    let requested = serde_json::to_string(&path.to_string_lossy()).ok()?;
+    let resolved = if path.is_absolute() {
+        Some(path.to_path_buf())
+    } else {
+        std::env::current_dir().ok().map(|cwd| cwd.join(path))
+    };
+    let resolved = resolved
+        .and_then(|path| serde_json::to_string(&path.to_string_lossy()).ok())
+        .map(|path| format!(" Resolved absolute path: {path}."))
+        .unwrap_or_default();
+    Some(TaskOutput {
+        stdout: String::new(),
+        warnings: vec![format!(
+            "[ERROR] {}: {explanation} Requested --prompt-file: {requested}.{resolved} Prompt files must exist before running. Relative --prompt-file paths are resolved against the current working directory, not the selected workspace. Pass an explicit path to the intended file. No agent was started and no job directory was created.",
+            error.code()
+        )],
+        exit_code: 1,
+    })
+}
+
 fn lead_operation(items: &[PathBuf], clear: bool) -> Result<lead::Operation> {
     if clear {
         return Ok(lead::Operation::Clear);
@@ -3347,6 +3492,71 @@ fn collection_exit(delivery: Delivery) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn jobs_default_to_human_output_with_explicit_json_opt_in() {
+        for json in [false, true] {
+            let mut args = vec![
+                "coven",
+                "job",
+                "run",
+                "/project",
+                "--prompt-file",
+                "/prompt",
+            ];
+            if json {
+                args.push("--json");
+            }
+            let cli = Cli::try_parse_from(args).unwrap();
+            let Command::Job {
+                command:
+                    Job::Run {
+                        agent,
+                        dry_run,
+                        json: parsed,
+                        ..
+                    },
+            } = cli.command
+            else {
+                panic!("expected job run");
+            };
+            assert!(matches!(agent, coven::jobs::Agent::Djinn));
+            assert!(!dry_run);
+            assert_eq!(parsed, json);
+            let mut args = vec!["coven", "job", "show", "/project/.coven/jobs/job-one"];
+            if json {
+                args.push("--json");
+            }
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(
+                matches!(cli.command, Command::Job { command: Job::Show { json: parsed, .. } } if parsed == json)
+            );
+        }
+        let cli = Cli::try_parse_from([
+            "coven",
+            "job",
+            "run",
+            "/project",
+            "--prompt-file",
+            "/prompt",
+            "--agent",
+            "opencode",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Job {
+                command: Job::Run {
+                    agent: coven::jobs::Agent::OpenCode,
+                    dry_run: true,
+                    json: true,
+                    ..
+                }
+            }
+        ));
+    }
+
     #[test]
     fn integration_setup_is_explicit_and_preview_first() {
         for operation in ["plan", "enable", "disable"] {

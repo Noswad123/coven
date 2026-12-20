@@ -43,6 +43,8 @@ pub(crate) struct DomainCapability {
     pin: Arc<ScopePin>,
     #[cfg(all(test, target_os = "linux"))]
     owned: Option<Arc<OwnedConsumeBinding>>,
+    #[cfg(all(test, target_os = "linux"))]
+    imports: Option<Arc<OwnedReserveImports>>,
 }
 pub(crate) struct AssociationPin {
     pin: Arc<ScopePin>,
@@ -118,54 +120,66 @@ impl ScopeAdmission for SelectorObservation {
     // Validation also runs inside a callback or raw entry lease, so it must
     // observe selected state without acquiring (or rejecting) the busy cell.
     fn validate(&self) -> crate::Result<()> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{FileExt, MetadataExt};
-            require(self.bytes.len() <= 4096, "selected_domain_policy")?;
-            require(
-                !self.controlled || self.original_process == std::process::id(),
-                "selected_domain_cold",
-            )?;
-            require(
-                root_identity(&self.root).map_err(|_| crate::Error("selected_domain_binding"))?
-                    == self.identity,
-                "selected_domain_binding",
-            )?;
-            let view = crate::ledger::read(&self.root)
-                .map_err(|_| crate::Error("selected_domain_binding"))?
-                .ok_or(crate::Error("selected_domain_binding"))?;
-            require(
-                view.workspace_id() == self.workspace.workspace_id
-                    && view.epoch_id() == self.workspace.epoch_id,
-                "selected_domain_binding",
-            )?;
-            let fd = self
-                .selector
-                .metadata()
-                .map_err(|_| crate::Error("selected_domain_anchor"))?;
-            let path = std::fs::symlink_metadata(&self.path)
-                .map_err(|_| crate::Error("selected_domain_anchor"))?;
-            require(
-                path.is_file()
-                    && !path.file_type().is_symlink()
-                    && fd.dev() == path.dev()
-                    && fd.ino() == path.ino()
-                    && fd.len() == self.bytes.len() as u64
-                    && path.mode() & 0o7777 == 0o600
-                    && path.nlink() == 1
-                    && path.uid() == unsafe { libc::geteuid() },
-                "selected_domain_anchor",
-            )?;
-            let mut bytes = vec![0; self.bytes.len()];
-            self.selector
-                .read_exact_at(&mut bytes, 0)
-                .map_err(|_| crate::Error("selected_domain_anchor"))?;
-            require(bytes == self.bytes, "selected_domain_policy")
+        let result = (|| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{FileExt, MetadataExt};
+                require(self.bytes.len() <= 4096, "selected_domain_policy")?;
+                require(
+                    !self.controlled || self.original_process == std::process::id(),
+                    "selected_domain_cold",
+                )?;
+                require(
+                    root_identity(&self.root)
+                        .map_err(|_| crate::Error("selected_domain_binding"))?
+                        == self.identity,
+                    "selected_domain_binding",
+                )?;
+                let view = crate::ledger::read(&self.root)
+                    .map_err(|_| crate::Error("selected_domain_binding"))?
+                    .ok_or(crate::Error("selected_domain_binding"))?;
+                require(
+                    view.workspace_id() == self.workspace.workspace_id
+                        && view.epoch_id() == self.workspace.epoch_id,
+                    "selected_domain_binding",
+                )?;
+                let fd = self
+                    .selector
+                    .metadata()
+                    .map_err(|_| crate::Error("selected_domain_anchor"))?;
+                let path = std::fs::symlink_metadata(&self.path)
+                    .map_err(|_| crate::Error("selected_domain_anchor"))?;
+                require(
+                    path.is_file()
+                        && !path.file_type().is_symlink()
+                        && fd.dev() == path.dev()
+                        && fd.ino() == path.ino()
+                        && fd.len() == self.bytes.len() as u64
+                        && path.mode() & 0o7777 == 0o600
+                        && path.nlink() == 1
+                        && path.uid() == unsafe { libc::geteuid() },
+                    "selected_domain_anchor",
+                )?;
+                let mut bytes = vec![0; self.bytes.len()];
+                self.selector
+                    .read_exact_at(&mut bytes, 0)
+                    .map_err(|_| crate::Error("selected_domain_anchor"))?;
+                require(bytes == self.bytes, "selected_domain_policy")
+            }
+            #[cfg(not(unix))]
+            {
+                Err(crate::Error("selected_domain_platform"))
+            }
+        })();
+        #[cfg(all(test, target_os = "linux"))]
+        if let Err(error) = &result {
+            super::store::terminal_import_diagnostic(super::store::TerminalImportDiagnostic {
+                origin: "selector_observation",
+                crate_error_code: Some(error.code()),
+                ..Default::default()
+            });
         }
-        #[cfg(not(unix))]
-        {
-            Err(crate::Error("selected_domain_platform"))
-        }
+        result
     }
 }
 struct SelectedDomain {
@@ -183,6 +197,10 @@ struct SelectedDomain {
     issuer: ScopeIssuer,
 }
 impl TrustedBootstrapSelection {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn duplicate_host_selector(&self) -> crate::Result<File> {
+        self.0.selector.try_clone().map_err(Into::into)
+    }
     /// Explicit cold DATA inspection. It never checks/creates an issuer, repairs
     /// selection, or changes a local retirement decision into a durable fact.
     #[cfg(all(test, target_os = "linux"))]
@@ -225,6 +243,8 @@ impl TrustedBootstrapSelection {
             pin: Arc::new(pin),
             #[cfg(all(test, target_os = "linux"))]
             owned: None,
+            #[cfg(all(test, target_os = "linux"))]
+            imports: None,
         })
     }
     pub(crate) fn pin(&self) -> crate::Result<ScopePin> {
@@ -405,7 +425,10 @@ impl DomainCapability {
     }
     pub(crate) fn fork(&self) -> crate::Result<Self> {
         #[cfg(all(test, target_os = "linux"))]
-        require(self.owned.is_none(), "candidate_member_not_exportable")?;
+        require(
+            self.owned.is_none() && self.imports.is_none(),
+            "candidate_member_not_exportable",
+        )?;
         self.pin.check()?;
         Ok(Self {
             root: self.root.clone(),
@@ -423,6 +446,8 @@ impl DomainCapability {
             pin: self.pin.clone(),
             #[cfg(all(test, target_os = "linux"))]
             owned: None,
+            #[cfg(all(test, target_os = "linux"))]
+            imports: None,
         })
     }
     /// Identity only. Public admission is deliberately separate from binding.
@@ -451,6 +476,10 @@ impl DomainCapability {
     }
     /// The only filesystem phase. Returned association is a PURE final check.
     pub(crate) fn admit(&self) -> crate::Result<Arc<AssociationPin>> {
+        #[cfg(all(test, target_os = "linux"))]
+        if self.imports.is_some() {
+            return Err(crate::Error("reserve_import_public_denied"));
+        }
         #[cfg(all(test, target_os = "linux"))]
         if self.owned.is_some() {
             self.pin.check()?;
@@ -483,6 +512,10 @@ impl DomainCapability {
         callback: impl FnOnce() -> crate::Result<T>,
     ) -> crate::Result<T> {
         #[cfg(all(test, target_os = "linux"))]
+        if self.imports.is_some() {
+            return Err(crate::Error("reserve_import_callback_denied"));
+        }
+        #[cfg(all(test, target_os = "linux"))]
         if let Some(owned) = &self.owned {
             owned.check()?;
             let pin = self.observe()?;
@@ -492,6 +525,711 @@ impl DomainCapability {
         }
         let pin = self.admit()?;
         pin.callback(callback)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ImportOperation {
+    OriginalRequest,
+    Progress,
+    Verify,
+    Publish,
+    Projection,
+    CheckpointRead,
+}
+#[derive(Clone, Copy)]
+pub(super) enum ImportCallback {
+    Admission,
+    Read,
+    Profile,
+    ImportProfile,
+    Control,
+    Verifier,
+    Inventory,
+    Sources,
+}
+
+/// Opaque source binding: actual parent/owner and group identities, not their JSON.
+/// The Host factory must pass its selected target and group, never allocate either.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) struct GroupImportBinding {
+    group: Arc<super::group_completion::GroupKey>,
+    target: Arc<crate::team_controller::group_completion::Target>,
+    caller: crate::native_delivery::wire::Caller,
+}
+#[cfg(all(test, target_os = "linux"))]
+impl GroupImportBinding {
+    /// `Target::require_import_group` is the mandatory T-owner seam: it must
+    /// compare the selected parent's actual group identity and original live
+    /// Owner/TStart custody. Matching plan/owner JSON alone cannot implement it.
+    pub(super) fn bind(
+        group: Arc<super::group_completion::GroupKey>,
+        target: Arc<crate::team_controller::group_completion::Target>,
+        caller: crate::native_delivery::wire::Caller,
+    ) -> crate::Result<Self> {
+        target.units.check()?;
+        target.require_import_group(&group)?;
+        target.scope_check(&target.fence)?;
+        require(!target.closed_gate(), "reserve_import_parent_closed")?;
+        require(
+            target.plan.roles.iter().any(|role| {
+                role.caller == caller && role.purpose == crate::team_controller::Purpose::Compose
+            }),
+            "reserve_import_composer",
+        )?;
+        Ok(Self {
+            group,
+            target,
+            caller,
+        })
+    }
+    fn check(&self) -> crate::Result<()> {
+        self.target.require_import_group(&self.group)?;
+        self.target.units.check()?;
+        self.target.scope_check(&self.target.fence)?;
+        require(!self.target.closed_gate(), "reserve_import_parent_closed")
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+struct OwnedReserveImports {
+    publication_profile: crate::native_sources::artifacts::SplitPublicationProfile,
+    parent: GroupImportBinding,
+    origin: crate::native_sources::artifacts::BudgetReadOrigin,
+    unit: Arc<super::controller::EffectBudget>,
+    profile: ExactRef,
+    store_binding: ExactRef,
+    prepared: ExactRef,
+    native_request: serde_json::Value,
+    member: std::sync::atomic::AtomicUsize,
+    entered: AtomicBool,
+    failed: Arc<AtomicBool>,
+}
+#[cfg(all(test, target_os = "linux"))]
+impl OwnedReserveImports {
+    fn check(&self) -> crate::Result<()> {
+        require(
+            self.publication_profile
+                == crate::native_sources::artifacts::SplitPublicationProfile::TerminalImport8k,
+            "reserve_import_publication_profile",
+        )?;
+        require(
+            !self.failed.load(Ordering::Acquire),
+            "reserve_import_fenced",
+        )?;
+        require(
+            Arc::ptr_eq(&self.unit, &self.parent.target.units.k),
+            "reserve_import_unit",
+        )?;
+        self.parent.check()?;
+        self.unit.check()
+    }
+}
+
+/// One original selected-FD issuer for both transactions and the terminal read.
+/// Drop retires every child, including retained publication/snapshot handles.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) struct OwnedImportsLease {
+    issuer: ScopeIssuer,
+    binding: Arc<OwnedReserveImports>,
+}
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for OwnedImportsLease {
+    fn drop(&mut self) {
+        self.binding.failed.store(true, Ordering::Release);
+        self.issuer.retire();
+    }
+}
+#[cfg(all(test, target_os = "linux"))]
+pub(super) struct ImportEntry<'a> {
+    binding: &'a Arc<OwnedReserveImports>,
+    scope: Arc<ScopePin>,
+    generation: u64,
+    operation: ImportOperation,
+    member: usize,
+    attempted: std::cell::Cell<bool>,
+    completed: std::cell::Cell<bool>,
+}
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for ImportEntry<'_> {
+    fn drop(&mut self) {
+        if self.attempted.get() && !self.completed.get() {
+            self.binding.failed.store(true, Ordering::Release);
+        }
+        self.binding.entered.store(false, Ordering::Release);
+    }
+}
+#[cfg(all(test, target_os = "linux"))]
+impl OwnedImportsLease {
+    pub(super) fn pin(&self) -> crate::Result<ScopePin> {
+        self.binding.check()?;
+        self.issuer.pin()
+    }
+    pub(super) fn unit(&self) -> &Arc<super::controller::EffectBudget> {
+        &self.binding.unit
+    }
+    pub(super) fn retire(&self) {
+        self.binding.failed.store(true, Ordering::Release);
+        self.issuer.retire();
+    }
+    pub(super) fn enter<'a>(
+        &'a self,
+        caller: &super::trust::TrustedCoordinationCaller,
+        operation: ImportOperation,
+    ) -> crate::Result<ImportEntry<'a>> {
+        require(
+            operation != ImportOperation::CheckpointRead,
+            "reserve_import_read_lease_required",
+        )?;
+        self.binding.enter(caller, operation)
+    }
+    /// Capture AFTER the final projection and before T entry. No mutation entry
+    /// or second projection can be issued after this one-way phase transition.
+    pub(super) fn original_read(
+        &self,
+        caller: &super::trust::TrustedCoordinationCaller,
+    ) -> crate::Result<OriginalReadLease> {
+        self.binding.check()?;
+        require(
+            !self.binding.entered.load(Ordering::Acquire),
+            "reserve_import_busy",
+        )?;
+        require(
+            self.binding.origin.matches(&caller.budget.read_origin()?)
+                && caller
+                    .domain
+                    .imports
+                    .as_ref()
+                    .is_some_and(|actual| Arc::ptr_eq(actual, &self.binding)),
+            "reserve_import_read_binding",
+        )?;
+        let scope = caller.domain.observe()?;
+        self.binding
+            .member
+            .compare_exchange(2, 3, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| crate::Error("reserve_import_read_phase"))?;
+        Ok(OriginalReadLease {
+            binding: self.binding.clone(),
+            scope,
+        })
+    }
+}
+#[cfg(all(test, target_os = "linux"))]
+pub(super) struct OriginalReadLease {
+    binding: Arc<OwnedReserveImports>,
+    scope: Arc<AssociationPin>,
+}
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for OriginalReadLease {
+    fn drop(&mut self) {
+        self.binding.failed.store(true, Ordering::Release);
+    }
+}
+#[cfg(all(test, target_os = "linux"))]
+impl OriginalReadLease {
+    /// Local T-side read admission over retained real identities, without Caller,
+    /// allocator access, actor RPC, or a new issuer. Main separately checks its
+    /// qualified frozen budget view and independently owned file observations.
+    pub(super) fn admit_local(
+        &self,
+        group: &Arc<super::group_completion::GroupKey>,
+        target: &Arc<crate::team_controller::group_completion::Target>,
+        unit: &Arc<super::controller::EffectBudget>,
+        origin: &crate::native_sources::artifacts::BudgetReadOrigin,
+    ) -> crate::Result<Arc<AssociationPin>> {
+        self.binding.check()?;
+        self.check()?;
+        require(
+            Arc::ptr_eq(group, &self.binding.parent.group)
+                && Arc::ptr_eq(target, &self.binding.parent.target)
+                && Arc::ptr_eq(unit, &self.binding.unit)
+                && self.binding.origin.matches(origin),
+            "reserve_import_read_binding",
+        )?;
+        self.scope.admit()?;
+        self.scope.check()?;
+        Ok(self.scope.clone())
+    }
+    pub(super) fn check(&self) -> crate::Result<()> {
+        require(
+            self.binding.member.load(Ordering::Acquire) == 3
+                && !self.binding.failed.load(Ordering::Acquire),
+            "reserve_import_read_phase",
+        )?;
+        self.scope.check()
+    }
+    pub(super) fn admit(
+        &self,
+        caller: &super::trust::TrustedCoordinationCaller,
+        budget: &super::controller::EffectBudget,
+    ) -> crate::Result<Arc<AssociationPin>> {
+        self.binding.check()?;
+        self.check()?;
+        require(
+            std::ptr::eq(budget, self.binding.unit.as_ref())
+                && self.binding.origin.matches(&caller.budget.read_origin()?)
+                && self.scope.matches(caller.domain.raw_pin())
+                && caller
+                    .domain
+                    .imports
+                    .as_ref()
+                    .is_some_and(|actual| Arc::ptr_eq(actual, &self.binding)),
+            "reserve_import_read_binding",
+        )?;
+        caller.domain.observe()
+    }
+    pub(super) fn enter<'a>(
+        &'a self,
+        caller: &super::trust::TrustedCoordinationCaller,
+    ) -> crate::Result<ImportEntry<'a>> {
+        self.admit(caller, &self.binding.unit)?;
+        self.binding.enter(caller, ImportOperation::CheckpointRead)
+    }
+}
+#[cfg(all(test, target_os = "linux"))]
+impl OwnedReserveImports {
+    fn enter<'a>(
+        self: &'a Arc<Self>,
+        caller: &super::trust::TrustedCoordinationCaller,
+        operation: ImportOperation,
+    ) -> crate::Result<ImportEntry<'a>> {
+        self.check()?;
+        let member = self.member.load(Ordering::Acquire);
+        require(
+            match operation {
+                ImportOperation::Projection => member == 2,
+                ImportOperation::CheckpointRead => member == 3,
+                _ => member < 2,
+            },
+            "reserve_import_phase",
+        )?;
+        require(
+            self.entered
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok(),
+            "reserve_import_busy",
+        )?;
+        let entry = ImportEntry {
+            binding: self,
+            scope: caller.domain.pin.clone(),
+            generation: caller.domain.generation,
+            operation,
+            member,
+            attempted: std::cell::Cell::new(false),
+            completed: std::cell::Cell::new(false),
+        };
+        entry.admit(&caller.domain, ImportCallback::Admission)?;
+        require(
+            self.origin.matches(&caller.budget.read_origin()?),
+            "reserve_import_budget",
+        )?;
+        Ok(entry)
+    }
+}
+#[cfg(all(test, target_os = "linux"))]
+impl ImportEntry<'_> {
+    pub(super) fn publication_profile(
+        &self,
+    ) -> crate::native_sources::artifacts::SplitPublicationProfile {
+        self.binding.publication_profile
+    }
+    pub(super) fn require_host_binding(
+        &self,
+        group: &Arc<super::group_completion::GroupKey>,
+        target: &Arc<crate::team_controller::group_completion::Target>,
+        budget: &crate::native_sources::artifacts::ArtifactBudget,
+        unit: &Arc<super::controller::EffectBudget>,
+    ) -> crate::Result<()> {
+        self.binding.check()?;
+        require(
+            Arc::ptr_eq(group, &self.binding.parent.group)
+                && Arc::ptr_eq(target, &self.binding.parent.target)
+                && Arc::ptr_eq(unit, &self.binding.unit)
+                && self.binding.origin.matches(&budget.read_origin()?),
+            "reserve_import_host_binding",
+        )
+    }
+    pub(super) fn member(&self) -> usize {
+        self.member
+    }
+    pub(super) fn unit(&self) -> &super::controller::EffectBudget {
+        &self.binding.unit
+    }
+    pub(super) fn require_operation(&self, operation: ImportOperation) -> crate::Result<()> {
+        require(self.operation == operation, "reserve_import_operation")
+    }
+    pub(super) fn admit(
+        &self,
+        domain: &DomainCapability,
+        family: ImportCallback,
+    ) -> crate::Result<Arc<AssociationPin>> {
+        self.check_current(domain)?;
+        let allowed = match family {
+            ImportCallback::Admission => true,
+            ImportCallback::Read | ImportCallback::Inventory => matches!(
+                self.operation,
+                ImportOperation::Progress
+                    | ImportOperation::Publish
+                    | ImportOperation::Projection
+                    | ImportOperation::CheckpointRead
+            ),
+            ImportCallback::Profile => self.operation == ImportOperation::OriginalRequest,
+            ImportCallback::ImportProfile | ImportCallback::Verifier => matches!(
+                self.operation,
+                ImportOperation::Verify | ImportOperation::Publish
+            ),
+            ImportCallback::Control => self.operation == ImportOperation::Publish,
+            ImportCallback::Sources => matches!(
+                self.operation,
+                ImportOperation::Progress | ImportOperation::Projection
+            ),
+        };
+        require(allowed, "reserve_import_callback_family")?;
+        domain.observe()
+    }
+    fn check_current(&self, domain: &DomainCapability) -> crate::Result<()> {
+        let binding = self.binding;
+        binding.check()?;
+        self.scope.check()?;
+        if self.operation != ImportOperation::CheckpointRead {
+            binding.parent.target.fence.require_active_reserve()?;
+        }
+        require(
+            domain
+                .imports
+                .as_ref()
+                .is_some_and(|actual| Arc::ptr_eq(actual, binding))
+                && self.scope.matches(domain.raw_pin())
+                && self.generation == domain.generation
+                && binding.entered.load(Ordering::Acquire)
+                && binding.member.load(Ordering::Acquire) == self.member,
+            "reserve_import_entry_binding",
+        )
+    }
+    /// Resource continuation of this borrowed Publish entry, never admission.
+    /// ScopePin::admit observes the original selected FD without reacquiring or
+    /// rejecting its busy latch; ordinary/reentrant entry still uses observe().
+    pub(super) fn check_entered_publication(
+        &self,
+        caller: &super::trust::TrustedCoordinationCaller,
+    ) -> crate::Result<()> {
+        self.require_operation(ImportOperation::Publish)?;
+        self.check_current(&caller.domain)?;
+        require(
+            self.attempted.get()
+                && !self.completed.get()
+                && caller.domain.busy.load(Ordering::Acquire)
+                && self.binding.origin.matches(&caller.budget.read_origin()?),
+            "reserve_import_publication_not_entered",
+        )?;
+        self.scope.admit()?;
+        self.check_current(&caller.domain)
+    }
+    pub(super) fn check_header(&self, header: &super::types::ImportHeader) -> crate::Result<()> {
+        require(
+            header.caller == self.binding.parent.caller
+                && header.expected_revision == 6 + 2 * self.member as u64
+                && header.assignment_revision == 1
+                && header.source_manifest_ref.is_none()
+                && header.profile_ref == self.binding.profile,
+            "reserve_import_member_binding",
+        )
+    }
+    pub(super) fn check_prepared(&self, prepared: &ExactRef) -> crate::Result<()> {
+        require(
+            *prepared == self.binding.prepared,
+            "reserve_import_prepared",
+        )
+    }
+    pub(super) fn check_selector(&self, selector: &serde_json::Value) -> crate::Result<()> {
+        require(
+            if self.member == 0 {
+                selector["kind"] == "receipt" && selector["request"] == self.binding.native_request
+            } else {
+                selector["kind"] == "observation"
+                    && selector["selector"]["caller"]
+                        == serde_json::json!(self.binding.parent.caller)
+            },
+            "reserve_import_selector",
+        )
+    }
+    pub(super) fn check_evidence(
+        &self,
+        evidence: &crate::native_profile::VerifiedNativeEvidence,
+    ) -> crate::Result<()> {
+        let record = evidence.record();
+        self.check_selector(&record["selector"])?;
+        require(
+            record["origin"] == "controlled_producer"
+                && record["profile_ref"] == serde_json::json!(self.binding.profile)
+                && record["store_binding_ref"] == serde_json::json!(self.binding.store_binding)
+                && record["source_manifest_ref"].is_null()
+                && record["seal"].is_null()
+                && record["result_artifact_ref"].is_null()
+                && evidence.result_bytes().is_none(),
+            "reserve_import_evidence",
+        )?;
+        require(
+            if self.member == 0 {
+                record["kind"] == "receipt"
+                    && record["receipt"]["operation"] == "reserve"
+                    && record["receipt"]["outcome"] == "reserved"
+            } else {
+                record["kind"] == "observation"
+                    && record["observation"]["state"] == "reserved"
+                    && record["observation"]["execution_id"].is_null()
+                    && record["observation"]["result_ref"].is_null()
+                    && record["observation"]["local_termination"] == "not_observed"
+            },
+            "reserve_import_successful_reserve",
+        )
+    }
+    pub(super) fn begin_publication(&self) -> crate::Result<()> {
+        self.require_operation(ImportOperation::Publish)?;
+        require(
+            !self.attempted.replace(true),
+            "reserve_import_packet_reused",
+        )
+    }
+    /// Called only by the canonical store AFTER live ACK and visible-history checks.
+    pub(super) fn complete(
+        &self,
+        _completed: super::store::CompletedReserveImport,
+    ) -> crate::Result<()> {
+        self.binding.check()?;
+        require(
+            self.attempted.get() && !self.completed.replace(true),
+            "reserve_import_packet_reused",
+        )?;
+        self.binding
+            .member
+            .compare_exchange(
+                self.member,
+                self.member + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map_err(|_| crate::Error("reserve_import_member_order"))?;
+        Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl TrustedBootstrapSelection {
+    pub(super) fn activate_reserve_imports(
+        &self,
+        guard: &WorkspaceGuard,
+        caller: &mut super::trust::TrustedCoordinationCaller,
+        parent: GroupImportBinding,
+    ) -> crate::Result<OwnedImportsLease> {
+        use sha2::{Digest, Sha256};
+        use std::os::unix::{fs::FileExt, io::AsRawFd};
+        self.require_original_controlled(guard, &caller.workspace, &caller.authority)?;
+        require(
+            self.pin()?.matches(caller.domain.raw_pin()),
+            "reserve_import_original_caller",
+        )?;
+        caller.binding(guard)?;
+        parent.check()?;
+        require(
+            parent.target.plan.workspace_binding == caller.workspace
+                && parent.target.plan.coordination_authority_id == caller.authority,
+            "reserve_import_parent_binding",
+        )?;
+        let unit = parent.target.units.k.clone();
+        unit.check()?;
+        // Actual BASE headroom, not a replacement reservation or serialized cap.
+        let actual = caller.budget.inventory(guard)?;
+        let claimed = caller.budget.controlled_claimed()?;
+        let publication_profile =
+            crate::native_sources::artifacts::SplitPublicationProfile::TerminalImport8k;
+        require(
+            actual
+                .reserved
+                .checked_sub(claimed.0)
+                .is_some_and(|n| n >= publication_profile.working_bytes())
+                && actual
+                    .reserved_frames
+                    .checked_sub(claimed.1)
+                    .is_some_and(|n| n >= 4),
+            "reserve_import_capacity",
+        )?;
+        let h = super::store::load_with_budget(caller, Some(&unit))
+            .map_err(|_| crate::Error("reserve_import_history"))?;
+        require(h.frames == 6 && h.pending.is_none(), "reserve_import_k6")?;
+        require(
+            h.state.batch.as_ref().is_some_and(|batch| {
+                batch.batch_ref == parent.target.plan.batch_ref
+                    && batch.batch.authorized_batch_vector_ref
+                        == parent.target.plan.authorized_batch_vector_ref
+            }),
+            "reserve_import_parent_batch",
+        )?;
+        let slot = h
+            .state
+            .slots
+            .get(&parent.caller)
+            .ok_or(crate::Error("reserve_import_composer"))?;
+        require(
+            h.entries.len() == 3
+                && h.state.slots.len() == 1
+                && slot.revision == 1
+                && slot.declaration.purpose == super::types::Purpose::Compose
+                && slot.selection.is_none()
+                && slot.check.is_none()
+                && slot.effects.len() == 1
+                && slot.unknown.is_none()
+                && slot.claims.is_empty()
+                && slot.facts.receipts.is_empty()
+                && slot.facts.reservation.is_none()
+                && slot.facts.observation.is_none()
+                && slot.facts.admission.is_none()
+                && slot.facts.cancellation.is_none()
+                && slot.facts.seal.is_none()
+                && h.state.contributions.is_empty()
+                && h.state.exclusions.is_empty()
+                && h.state.candidate.is_none()
+                && h.state.consumptions.is_empty()
+                && h.state.decisions.is_empty(),
+            "reserve_import_k6_profile",
+        )?;
+        let effect = &slot.effects[0];
+        require(
+            effect.operation == super::types::PilotOperation::Reserve
+                && effect.caller == parent.caller
+                && effect.assignment_revision == 1
+                && effect.request_sha256 == effect.request_ref.sha256,
+            "reserve_import_preparation",
+        )?;
+        let preparation = h
+            .entries
+            .values()
+            .find(|entry| entry.stage.revision == 5 && entry.confirmed)
+            .ok_or(crate::Error("reserve_import_preparation"))?;
+        let prepared = preparation
+            .stage
+            .receipt
+            .as_ref()
+            .filter(|r| r.outcome == super::types::Outcome::Recorded)
+            .and_then(|r| r.record_ref.clone())
+            .ok_or(crate::Error("reserve_import_preparation"))?;
+        let profile = slot.declaration.profile_ref.clone();
+        let role = parent
+            .target
+            .plan
+            .roles
+            .iter()
+            .find(|role| role.caller == parent.caller)
+            .ok_or(crate::Error("reserve_import_composer"))?;
+        let store_binding = role.store_binding_ref.clone();
+        let selected_profile = caller.host.profile(&profile)?;
+        let native_request = selected_profile
+            .selected_request("reserve", &effect.request_ref.id)
+            .ok_or(crate::Error("reserve_import_request"))?
+            .clone();
+        require(
+            super::codec::structured_hash("reserve", &native_request)? == effect.request_sha256
+                && native_request["caller"] == serde_json::json!(parent.caller)
+                && native_request["request_id"] == role.keys.reserve
+                && selected_profile.data().store_binding_ref == store_binding,
+            "reserve_import_request",
+        )?;
+        require(
+            super::store::inventory(caller, guard, &h)
+                .map_err(|_| crate::Error("reserve_import_inventory"))?
+                .is_empty(),
+            "reserve_import_inventory",
+        )?;
+        self.bind(guard, &caller.workspace, &caller.authority)?;
+        parent.check()?;
+        require(
+            caller.budget.inventory(guard)? == actual
+                && caller.budget.controlled_claimed()? == claimed
+                && caller
+                    .host
+                    .profile(&profile)
+                    .is_ok_and(|current| std::ptr::eq(current, selected_profile)),
+            "reserve_import_activation_changed",
+        )?;
+        require(
+            unsafe { libc::flock(self.0.selector.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+            "selected_domain_custody",
+        )?;
+        let binding = Arc::new(OwnedReserveImports {
+            publication_profile,
+            parent,
+            origin: caller.budget.read_origin()?,
+            unit,
+            profile,
+            store_binding,
+            prepared,
+            native_request,
+            member: std::sync::atomic::AtomicUsize::new(0),
+            entered: AtomicBool::new(false),
+            failed: Arc::new(AtomicBool::new(false)),
+        });
+        let mut nonce = [0; 32];
+        use std::io::Read;
+        File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+        let selected = super::encode(
+            &serde_json::json!({"policy":"SELECTED_RESERVE_IMPORTS", "generation":2,
+            "nonce":crate::coordination::codec::bytes_hash(&nonce), "members":2,
+            "native_frame_limit":publication_profile.frame_limit()}),
+        )?;
+        let mut bytes = self.0.bytes.clone();
+        bytes.extend_from_slice(b"\nSELECT_INTENT\n");
+        bytes.extend_from_slice(&selected);
+        require(bytes.len() <= 4096, "selected_domain_policy")?;
+        self.retire_setup();
+        self.write_select_intent()?;
+        self.sync_selector()?;
+        self.0
+            .selector
+            .write_all_at(&selected, (self.0.bytes.len() + 15) as u64)?;
+        self.sync_selector()?;
+        binding.check()?;
+        let retired = binding.failed.clone();
+        let busy = self.0.busy.clone();
+        let observation = Arc::new(SelectorObservation {
+            root: self.0.root.clone(),
+            workspace: self.0.workspace.clone(),
+            identity: self.0.identity.clone(),
+            selector: self.0.selector.try_clone()?,
+            path: self.0.path.clone(),
+            bytes: bytes.clone(),
+            controlled: true,
+            original_process: self.0.original_process,
+            busy: busy.clone(),
+        });
+        let issuer = ScopeIssuer::with_admission(
+            crate::scope_guard::ScopeKey::from_bytes(Sha256::digest(&bytes).into()),
+            retired.clone(),
+            observation,
+        );
+        let pin = Arc::new(issuer.pin()?);
+        pin.admit()?;
+        let domain = Arc::new(DomainCapability {
+            root: self.0.root.clone(),
+            workspace: self.0.workspace.clone(),
+            authority: self.0.authority.clone(),
+            identity: self.0.identity.clone(),
+            selector: self.0.selector.try_clone()?,
+            path: self.0.path.clone(),
+            bytes,
+            generation: 2,
+            controlled: true,
+            original_process: self.0.original_process,
+            retired,
+            busy,
+            pin,
+            owned: None,
+            imports: Some(binding.clone()),
+        });
+        caller.host.rebind_imports(domain.clone());
+        caller.inventory.rebind_imports(domain.clone());
+        caller.domain = domain;
+        Ok(OwnedImportsLease { issuer, binding })
     }
 }
 
@@ -571,6 +1309,7 @@ impl DomainCapability {
         &self,
         request: &super::types::Request,
     ) -> crate::Result<Arc<AssociationPin>> {
+        require(self.imports.is_none(), "reserve_import_public_denied")?;
         if let Some(owned) = &self.owned {
             owned.check()?;
             require(
@@ -723,6 +1462,7 @@ impl TrustedBootstrapSelection {
             busy,
             pin,
             owned: Some(binding.clone()),
+            imports: None,
         };
         Ok((
             OwnedOperationLease {

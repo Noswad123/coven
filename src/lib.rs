@@ -49,6 +49,9 @@ pub mod integration_setup;
 #[path = "../tests/support/interactive_session_server.rs"]
 mod interactive_session_fixture;
 pub mod interactive_sessions;
+#[cfg(target_os = "linux")]
+mod job_process;
+pub mod jobs;
 pub mod kitsune_comparison;
 pub mod kitsune_observation;
 mod launch;

@@ -2,6 +2,12 @@
 //! can be constructed from the public request and plan data.
 #![allow(dead_code)]
 mod budget;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod group_admission;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod group_completion;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use journal::checkpoint_read;
 #[cfg(unix)]
 mod cleanup;
 #[cfg(all(test, unix))]
@@ -27,6 +33,10 @@ mod fence_store;
 mod host;
 #[cfg(unix)]
 mod journal;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod linked_history;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod local_checkpoint;
 #[cfg(all(test, unix))]
 pub(crate) mod measurement;
 #[cfg(unix)]
