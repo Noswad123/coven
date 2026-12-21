@@ -5,8 +5,22 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+mod lineage;
+#[cfg(target_os = "linux")]
+mod managed;
+#[cfg(target_os = "linux")]
+mod managed_process;
 mod presentation;
-pub use presentation::{StderrProgress, render_human};
+#[cfg(target_os = "linux")]
+mod store;
+pub use presentation::{
+    StderrProgress, render_children_human, render_human, render_lineage_warning, render_list_human,
+    render_migration_human,
+};
+
+/// Optional, unauthenticated association data inherited at the CLI run boundary.
+pub const JOB_CONTEXT_ENV: &str = "COVEN_JOB_CONTEXT";
 
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -51,13 +65,22 @@ impl Agent {
 
 pub struct RunOptions {
     pub workspace: PathBuf,
+    /// Explicit selected data root; library runs never select a global store implicitly.
+    pub store_root: PathBuf,
     pub prompt_file: PathBuf,
     pub agent: Agent,
     /// Explicit library/test override; normal CLI calls resolve the agent on PATH.
     pub executable: Option<PathBuf>,
+    /// Explicit inherited association data; the library never reads ambient context.
+    pub inherited_context: Option<OsString>,
     pub execute: bool,
     pub timeout_seconds: u64,
     pub max_output_bytes: usize,
+}
+
+pub struct ManagedRunOptions {
+    pub leaf: RunOptions,
+    pub coven_executable: PathBuf,
 }
 
 pub struct RunReport {
@@ -65,6 +88,8 @@ pub struct RunReport {
     pub summary: Value,
     /// Presentation-only content, never injected into the persisted JSON summary.
     pub answer: Option<String>,
+    /// Actual physical directory, separate from possibly historical recorded paths.
+    pub location: Option<PathBuf>,
 }
 
 pub enum Progress {
@@ -74,6 +99,13 @@ pub enum Progress {
     },
     Started,
     Elapsed(Duration),
+    ManagedRoleStarted {
+        role: &'static str,
+    },
+    ManagedRoleFinished {
+        role: &'static str,
+        status: &'static str,
+    },
 }
 
 pub fn run(options: &RunOptions) -> Result<RunReport> {
@@ -104,15 +136,77 @@ pub fn run_with_progress(
     }
 }
 
-/// Read product data only; never resume a process or contact a provider.
-pub fn show(job_directory: &Path) -> Result<Value> {
+pub fn run_managed(options: &ManagedRunOptions) -> Result<RunReport> {
     #[cfg(target_os = "linux")]
     {
-        linux::show(job_directory)
+        managed::run(options, None)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = job_directory;
+        let _ = options;
+        Err(Error("jobs_require_linux"))
+    }
+}
+
+pub fn run_managed_with_progress(
+    options: &ManagedRunOptions,
+    observer: &mut dyn FnMut(Progress),
+) -> Result<RunReport> {
+    #[cfg(target_os = "linux")]
+    {
+        managed::run(options, Some(observer))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (options, observer);
+        Err(Error("jobs_require_linux"))
+    }
+}
+
+/// Read product data only; never resume a process or contact a provider.
+pub fn show(job_directory: &Path) -> Result<Value> {
+    show_in(&explicit_path_root(job_directory)?, job_directory)
+}
+
+fn explicit_path_root(reference: &Path) -> Result<PathBuf> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = reference;
+        Err(Error("jobs_require_linux"))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let parent = reference
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .ok_or(Error("job_store_root_required"))?;
+        Ok(if parent.is_absolute() {
+            parent.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(parent)
+        })
+    }
+}
+
+pub fn default_store_root() -> Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        store::default_root()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(Error("jobs_require_linux"))
+    }
+}
+
+pub fn show_in(store_root: &Path, reference: &Path) -> Result<Value> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::show_in(store_root, reference)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (store_root, reference);
         Err(Error("jobs_require_linux"))
     }
 }
@@ -120,13 +214,80 @@ pub fn show(job_directory: &Path) -> Result<Value> {
 /// Read the record and its locally constructed answer path, without resuming.
 /// Missing or unsafe answer data does not invalidate an otherwise readable record.
 pub fn show_with_answer(job_directory: &Path) -> Result<RunReport> {
+    show_with_answer_in(&explicit_path_root(job_directory)?, job_directory)
+}
+
+pub fn show_with_answer_in(store_root: &Path, reference: &Path) -> Result<RunReport> {
     #[cfg(target_os = "linux")]
     {
-        linux::show_with_answer(job_directory)
+        linux::show_with_answer_in(store_root, reference)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = job_directory;
+        let _ = (store_root, reference);
+        Err(Error("jobs_require_linux"))
+    }
+}
+
+/// Path-only compatibility for central job locations, without ambient context.
+/// Legacy-shaped paths, including aliases, require `children_in` with an explicit
+/// selected store: a workspace's `.coven/jobs` directory is not a central namespace.
+pub fn children(job_directory: &Path) -> Result<Value> {
+    #[cfg(target_os = "linux")]
+    if job_directory.parent().is_some_and(|parent| {
+        parent.file_name() == Some(OsStr::new("jobs"))
+            && parent.parent().and_then(Path::file_name) == Some(OsStr::new(".coven"))
+    }) {
+        return Err(Error("job_store_selection_required"));
+    }
+    children_in(&explicit_path_root(job_directory)?, job_directory)
+}
+
+pub fn children_in(store_root: &Path, reference: &Path) -> Result<Value> {
+    #[cfg(target_os = "linux")]
+    {
+        lineage::inspect(store_root, reference)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (store_root, reference);
+        Err(Error("jobs_require_linux"))
+    }
+}
+
+pub fn list_in(store_root: &Path, limit: usize) -> Result<Value> {
+    #[cfg(target_os = "linux")]
+    {
+        store::JobStore::from_root(store_root)?.list(limit)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (store_root, limit);
+        Err(Error("jobs_require_linux"))
+    }
+}
+
+pub fn migrate_in(store_root: &Path, workspace: &Path, dry_run: bool) -> Result<Value> {
+    #[cfg(target_os = "linux")]
+    {
+        store::JobStore::from_root(store_root)?.migrate(workspace, dry_run)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (store_root, workspace, dry_run);
+        Err(Error("jobs_require_linux"))
+    }
+}
+
+/// Explicit interactive editor action, never used by run/list/show/children.
+pub fn open_in(store_root: &Path, id: &str) -> Result<u8> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::open_in(store_root, id)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (store_root, id);
         Err(Error("jobs_require_linux"))
     }
 }
@@ -379,7 +540,7 @@ mod linux {
         protocol
     }
 
-    fn now() -> u64 {
+    pub(super) fn now() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -440,7 +601,7 @@ mod linux {
         Ok(bytes)
     }
 
-    fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    pub(super) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -454,28 +615,8 @@ mod linux {
         Ok(())
     }
 
-    fn sync_dir(path: &Path) -> Result<()> {
+    pub(super) fn sync_dir(path: &Path) -> Result<()> {
         File::open(path)?.sync_all()?;
-        Ok(())
-    }
-
-    fn managed_directory(path: &Path, private: bool) -> Result<()> {
-        match DirBuilder::new().mode(0o700).create(path) {
-            Ok(()) => {
-                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-                sync_dir(path.parent().ok_or(Error("job_storage_parent"))?)?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(_) => return Err(Error("job_storage_unavailable")),
-        }
-        let metadata = fs::symlink_metadata(path)?;
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            return Err(Error("job_storage_symlink_or_type"));
-        }
-        if private && (metadata.mode() & 0o077 != 0 || metadata.uid() != unsafe { libc::geteuid() })
-        {
-            return Err(Error("job_storage_not_private"));
-        }
         Ok(())
     }
 
@@ -493,10 +634,15 @@ mod linux {
         })
     }
 
-    pub(super) fn run(
-        options: &RunOptions,
-        observer: Option<&mut dyn FnMut(Progress)>,
-    ) -> Result<RunReport> {
+    pub(super) struct Prepared {
+        pub workspace: PathBuf,
+        pub store_root: PathBuf,
+        pub prompt: Vec<u8>,
+        pub summary: Value,
+        pub lineage_plan: lineage::Plan,
+    }
+
+    pub(super) fn prepare(options: &RunOptions) -> Result<Prepared> {
         if !(1..=3600).contains(&options.timeout_seconds)
             || !(1024..=16 * 1024 * 1024).contains(&options.max_output_bytes)
         {
@@ -526,6 +672,17 @@ mod linux {
         if text.trim().is_empty() {
             return Err(Error("job_prompt_blank"));
         }
+        let store_root = store::JobStore::from_root(&options.store_root)?
+            .root()
+            .to_path_buf();
+        if store_root.to_str().is_none() {
+            return Err(Error::non_unicode_operand());
+        }
+        let lineage_plan = lineage::prepare(
+            &store_root,
+            &workspace,
+            options.inherited_context.as_deref(),
+        );
         let digest = format!("{:x}", Sha256::digest(&prompt));
         let preview_arguments = options.agent.arguments(Path::new("<new-job-session>"));
         let mut summary = json!({
@@ -535,6 +692,7 @@ mod linux {
             "execute": options.execute,
             "dry_run": !options.execute,
             "workspace": workspace,
+            "job_store": store_root,
             "cwd": workspace,
             "executable": executable,
             "executable_requested": options.executable,
@@ -564,6 +722,7 @@ mod linux {
             "remote_cancellation_confirmed": false,
             "warnings": warnings()
         });
+        summary["lineage"] = lineage::preview(&lineage_plan);
         match options.agent {
             Agent::Djinn => {
                 summary["adapter"] = json!("djinn-folder-session-v1");
@@ -585,24 +744,55 @@ mod linux {
                 summary["protocol_source_pin"] = json!(PROTOCOL_PIN);
             }
         }
+        Ok(Prepared {
+            workspace,
+            store_root,
+            prompt,
+            summary,
+            lineage_plan,
+        })
+    }
+
+    pub(super) fn allocate(store_root: &Path) -> Result<PathBuf> {
+        store::JobStore::from_root(store_root)?.allocate()
+    }
+
+    pub(super) fn publish_initial(directory: &Path, summary: &Value) -> Result<()> {
+        let initial = serde_json::to_vec_pretty(summary)?;
+        write_new(&directory.join("running.json"), &initial)?;
+        fs::hard_link(
+            directory.join("running.json"),
+            directory.join("result.json"),
+        )?;
+        sync_dir(directory)
+    }
+
+    pub(super) fn run(
+        options: &RunOptions,
+        observer: Option<&mut dyn FnMut(Progress)>,
+    ) -> Result<RunReport> {
+        let Prepared {
+            workspace,
+            store_root,
+            prompt,
+            mut summary,
+            lineage_plan,
+        } = prepare(options)?;
         if !options.execute {
             return Ok(RunReport {
                 cli_exit_code: 0,
                 summary,
                 answer: None,
+                location: None,
             });
         }
 
-        let coven = workspace.join(".coven");
-        managed_directory(&coven, false)?;
-        let jobs = coven.join("jobs");
-        managed_directory(&jobs, true)?;
-        let directory = tempfile::Builder::new()
-            .prefix("job-")
-            .tempdir_in(&jobs)?
-            .keep();
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
-        sync_dir(&jobs)?;
+        let executable = PathBuf::from(
+            summary["executable"]
+                .as_str()
+                .ok_or(Error("job_executable_unavailable"))?,
+        );
+        let directory = allocate(&store_root)?;
         let session = directory.join("session");
         let mut session_parents = Vec::new();
         if matches!(options.agent, Agent::Djinn) {
@@ -624,7 +814,7 @@ mod linux {
             sync_dir(&session)?;
             for parent in session.ancestors() {
                 session_parents.push((parent.to_path_buf(), directory_identity(parent)?));
-                if parent == workspace.as_path() {
+                if parent == store_root.as_path() {
                     break;
                 }
             }
@@ -653,21 +843,21 @@ mod linux {
             summary["artifacts"]["session_summary"] = json!(session.join("summary.md"));
         }
         write_new(&directory.join("prompt.txt"), &prompt)?;
+        let lineage::Registration {
+            record,
+            outgoing_context,
+        } = lineage::register(&lineage_plan, &directory);
+        summary["lineage"] = record;
         summary["status"] = json!("running");
         summary["started_at_unix_seconds"] = json!(now());
         summary["attempts"] = json!(1);
-        let initial = serde_json::to_vec_pretty(&summary)?;
-        write_new(&directory.join("running.json"), &initial)?;
-        fs::hard_link(
-            directory.join("running.json"),
-            directory.join("result.json"),
-        )?;
-        sync_dir(&directory)?;
+        publish_initial(&directory, &summary)?;
 
         // This is the only spawn boundary. No retries, fallback, or resume.
         let request = Request {
             executable,
             arguments,
+            job_context: outgoing_context,
             cwd: workspace,
             prompt: match options.agent {
                 Agent::Djinn => Vec::new(),
@@ -753,10 +943,11 @@ mod linux {
             cli_exit_code: if accepted { 0 } else { 1 },
             summary,
             answer: Some(protocol.answer),
+            location: Some(directory),
         })
     }
 
-    fn persist_final(directory: &Path, summary: &Value) -> Result<()> {
+    pub(super) fn persist_final(directory: &Path, summary: &Value) -> Result<()> {
         let persist = || -> Result<()> {
             write_new(
                 &directory.join("result.pending"),
@@ -789,12 +980,8 @@ mod linux {
         Ok(())
     }
 
-    pub(super) fn show(directory: &Path) -> Result<Value> {
-        let metadata = fs::symlink_metadata(directory)?;
-        if !metadata.is_dir() || metadata.file_type().is_symlink() {
-            return Err(Error("job_directory_invalid"));
-        }
-        let bytes = read_regular(&directory.join("result.json"), 1024 * 1024)?;
+    fn stored_summary(directory: &File) -> Result<Value> {
+        let bytes = store::read_file(directory, "result.json", 1024 * 1024)?;
         let value = crate::strict_json::decode(&bytes)?;
         if value.get("schema_version").and_then(Value::as_u64) != Some(1)
             || value.get("task_verification").and_then(Value::as_str) != Some("not_performed")
@@ -804,22 +991,136 @@ mod linux {
         Ok(value)
     }
 
-    pub(super) fn show_with_answer(directory: &Path) -> Result<RunReport> {
-        let summary = show(directory)?;
-        let answer = read_regular(&directory.join("answer.txt"), ANSWER_LIMIT)
+    pub(super) fn show_in(store_root: &Path, reference: &Path) -> Result<Value> {
+        let resolved = store::JobStore::from_root(store_root)?.resolve(reference)?;
+        stored_summary(&resolved.directory)
+    }
+
+    pub(super) fn show_with_answer_in(store_root: &Path, reference: &Path) -> Result<RunReport> {
+        let resolved = store::JobStore::from_root(store_root)?.resolve(reference)?;
+        let summary = stored_summary(&resolved.directory)?;
+        let answer = store::read_file(&resolved.directory, "answer.txt", ANSWER_LIMIT)
             .ok()
             .and_then(|bytes| String::from_utf8(bytes).ok());
         Ok(RunReport {
             cli_exit_code: 0,
             summary,
             answer,
+            location: Some(resolved.location),
         })
+    }
+
+    pub(super) fn open_in(store_root: &Path, id: &str) -> Result<u8> {
+        let resolved = store::JobStore::from_root(store_root)?.open_job(id)?;
+        // Resolve relative/empty PATH entries against the invocation cwd before
+        // assigning the editor's cwd. Never discover an executable in the job dir.
+        let path = std::env::var_os("PATH").ok_or(Error("job_editor_not_found_on_path"))?;
+        let editor = std::env::split_paths(&path)
+            .find_map(|directory| canonical_executable(&directory.join("nvim")))
+            .ok_or(Error("job_editor_not_found_on_path"))?;
+        let status = std::process::Command::new(editor)
+            .arg("--")
+            .arg(&resolved.location)
+            .current_dir(&resolved.location)
+            .status()
+            .map_err(|_| Error("job_editor_failed"))?;
+        Ok(status
+            .code()
+            .and_then(|code| u8::try_from(code).ok())
+            .unwrap_or(1))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn legacy_children_wrapper_requires_explicit_store_before_path_access() {
+        for reference in [
+            "/nonexistent-coven-legacy-workspace/.coven/jobs/job-parent",
+            ".coven/jobs/job-parent",
+            "workspace/.coven/jobs/job-parent",
+            "../workspace/.coven/jobs/job-parent/",
+        ] {
+            assert_eq!(
+                children(Path::new(reference)).unwrap_err().code(),
+                "job_store_selection_required"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn legacy_children_wrapper_neither_opens_nor_enumerates_records_or_aliases() {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{DirBuilderExt, symlink};
+
+        let fixture = tempfile::Builder::new()
+            .prefix("coven-legacy-children-")
+            .tempdir_in(std::env::var_os("TMPDIR").expect("QA must supply disk-backed TMPDIR"))
+            .unwrap();
+        let legacy = fixture.path().join("workspace/.coven/jobs");
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&legacy)
+            .unwrap();
+        let parent = legacy.join("job-parent");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&parent)
+            .unwrap();
+        let original = br#"{"private_test_data":"must not be inspected"}"#;
+        std::fs::write(parent.join("running.json"), original).unwrap();
+        std::fs::write(parent.join("result.json"), original).unwrap();
+        let alias = legacy.join("job-alias");
+        symlink(
+            fixture.path().join("unselected-central/jobs/job-parent"),
+            &alias,
+        )
+        .unwrap();
+
+        let raw_fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(raw_fd >= 0);
+        let watch = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let name = CString::new(legacy.as_os_str().as_bytes()).unwrap();
+        let mask = libc::IN_OPEN
+            | libc::IN_ACCESS
+            | libc::IN_CREATE
+            | libc::IN_DELETE
+            | libc::IN_MOVED_FROM
+            | libc::IN_MOVED_TO
+            | libc::IN_ATTRIB;
+        assert!(unsafe { libc::inotify_add_watch(watch.as_raw_fd(), name.as_ptr(), mask) } >= 0);
+        for reference in [&parent, &alias] {
+            assert_eq!(
+                children(reference).unwrap_err().code(),
+                "job_store_selection_required"
+            );
+        }
+        let mut events = [0u8; 4096];
+        let count =
+            unsafe { libc::read(watch.as_raw_fd(), events.as_mut_ptr().cast(), events.len()) };
+        let error = std::io::Error::last_os_error();
+        assert_eq!(
+            count, -1,
+            "legacy namespace must not be opened or enumerated"
+        );
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(
+            std::fs::read(parent.join("running.json")).unwrap(),
+            original
+        );
+        assert_eq!(std::fs::read(parent.join("result.json")).unwrap(), original);
+        assert_eq!(
+            std::fs::read_link(alias).unwrap(),
+            fixture.path().join("unselected-central/jobs/job-parent")
+        );
+    }
 
     fn parse(events: &[Value]) -> Protocol {
         let mut bytes = Vec::new();

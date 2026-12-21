@@ -12,7 +12,7 @@ use std::{
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{
-        Mutex,
+        Mutex, MutexGuard,
         atomic::{AtomicI32, Ordering},
     },
     time::{Duration, Instant},
@@ -21,6 +21,7 @@ use std::{
 pub(crate) struct Request {
     pub executable: PathBuf,
     pub arguments: Vec<OsString>,
+    pub job_context: Option<OsString>,
     pub cwd: PathBuf,
     pub prompt: Vec<u8>,
     pub timeout: Duration,
@@ -80,6 +81,7 @@ static RUN: Mutex<()> = Mutex::new(());
 static CANCEL: AtomicI32 = AtomicI32::new(0);
 const GRACE: Duration = Duration::from_secs(2);
 const FINAL_WAIT: Duration = Duration::from_secs(1);
+const JOB_CONTEXT_ENV: &str = "COVEN_JOB_CONTEXT";
 
 extern "C" fn cancel(signal: libc::c_int) {
     let _ = CANCEL.compare_exchange(0, signal, Ordering::Relaxed, Ordering::Relaxed);
@@ -116,6 +118,36 @@ impl Drop for Signals {
             libc::sigaction(libc::SIGTERM, &self.term, std::ptr::null_mut());
             libc::sigaction(libc::SIGINT, &self.int, std::ptr::null_mut());
         }
+    }
+}
+
+/// One process-wide owner of foreground cancellation and child-reaping policy.
+/// Keep this lease for the entire workflow, including gaps between phases.
+/// The embedding application must not reap owned children or change SIGCHLD.
+pub(crate) struct SignalLease {
+    // Restore dispositions before releasing the mutex (fields drop in order).
+    _signals: Signals,
+    _exclusive: MutexGuard<'static, ()>,
+}
+
+pub(crate) fn acquire_signal_lease() -> Option<SignalLease> {
+    let exclusive = RUN.try_lock().ok()?;
+    let mut disposition = unsafe { std::mem::zeroed::<libc::sigaction>() };
+    if unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut disposition) } != 0
+        || disposition.sa_sigaction != libc::SIG_DFL
+        || disposition.sa_flags & libc::SA_NOCLDWAIT != 0
+    {
+        return None;
+    }
+    Some(SignalLease {
+        _signals: Signals::install().ok()?,
+        _exclusive: exclusive,
+    })
+}
+
+impl SignalLease {
+    pub(crate) fn cancelled(&self) -> bool {
+        CANCEL.load(Ordering::Relaxed) != 0
     }
 }
 
@@ -212,6 +244,10 @@ fn valid(request: &Request) -> bool {
         && request.arguments.iter().fold(0usize, |total, arg| {
             total.saturating_add(arg.as_encoded_bytes().len())
         }) <= 65536
+        && request.job_context.as_ref().is_none_or(|context| {
+            let bytes = context.as_encoded_bytes();
+            bytes.len() <= 4096 && !bytes.contains(&0)
+        })
         && request.cwd.is_absolute()
         && request.prompt.len() <= 64 * 1024
         && (Duration::from_secs(1)..=Duration::from_secs(3600)).contains(&request.timeout)
@@ -274,28 +310,18 @@ pub(crate) fn run_with_progress(
         child_reaped: false,
         local_group_absent: false,
     };
-    let Ok(_exclusive) = RUN.try_lock() else {
-        return outcome;
-    };
     if !valid(request) {
         return outcome;
     }
     let deadline = started + request.timeout;
-    let mut disposition = unsafe { std::mem::zeroed::<libc::sigaction>() };
-    if unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut disposition) } != 0
-        || disposition.sa_sigaction != libc::SIG_DFL
-        || disposition.sa_flags & libc::SA_NOCLDWAIT != 0
-    {
+    let Some(lease) = acquire_signal_lease() else {
         return outcome;
-    }
+    };
     let Ok(bound) = crate::platform::job_descriptor_bound() else {
         return outcome;
     };
-    let Ok(_signals) = Signals::install() else {
-        return outcome;
-    };
-    if CANCEL.load(Ordering::Relaxed) != 0 || Instant::now() >= deadline {
-        outcome.status = if CANCEL.load(Ordering::Relaxed) != 0 {
+    if lease.cancelled() || Instant::now() >= deadline {
+        outcome.status = if lease.cancelled() {
             Status::Cancelled
         } else {
             Status::Timeout
@@ -309,6 +335,10 @@ pub(crate) fn run_with_progress(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    command.env_remove(JOB_CONTEXT_ENV);
+    if let Some(context) = &request.job_context {
+        command.env(JOB_CONTEXT_ENV, context);
+    }
     unsafe {
         command.pre_exec(move || {
             if libc::setsid() < 0 {
@@ -355,7 +385,7 @@ pub(crate) fn run_with_progress(
     loop {
         let now = Instant::now();
         if stopping.is_none() {
-            let reason = if CANCEL.load(Ordering::Relaxed) != 0 {
+            let reason = if lease.cancelled() {
                 Some(Status::Cancelled)
             } else if now >= deadline {
                 Some(Status::Timeout)
@@ -572,6 +602,7 @@ mod tests {
         let mut request = Request {
             executable: "/inert/fixture".into(),
             arguments: vec!["run".into()],
+            job_context: None,
             cwd: "/".into(),
             prompt: vec![0; 65536],
             timeout: Duration::from_secs(1),
@@ -597,6 +628,14 @@ mod tests {
         request.arguments = vec!["run\0".into()];
         assert!(!valid(&request));
         request.arguments = vec!["run".into()];
+        request.job_context = Some("x".repeat(4096).into());
+        assert!(valid(&request));
+        request.job_context = Some("x".repeat(4097).into());
+        assert!(!valid(&request));
+        request.job_context = Some("context\0".into());
+        assert!(!valid(&request));
+        request.job_context = None;
+        assert!(valid(&request));
         request.executable = "fixture".into();
         assert!(!valid(&request));
     }

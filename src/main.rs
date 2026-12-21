@@ -1573,6 +1573,7 @@ enum Job {
     /// Run an agent job. May use paid providers and modify files; --dry-run previews.
     Run {
         /// Existing project directory; Coven initialization is not required.
+        #[arg(default_value = ".")]
         workspace: PathBuf,
         /// Existing prompt file; relative paths use the current working directory, not the workspace.
         #[arg(long)]
@@ -1580,6 +1581,9 @@ enum Job {
         /// Agent to run, discovered on PATH. Djinn is the default.
         #[arg(long, value_enum, default_value = "djinn")]
         agent: coven::jobs::Agent,
+        /// 1 is a single job; 2 runs two parallel contributors then synthesis, up to 3 direct agent jobs sharing the workspace.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
+        workers: u8,
         /// Validate and preview without launching the agent or creating job data.
         #[arg(long)]
         dry_run: bool,
@@ -1593,8 +1597,33 @@ enum Job {
     },
     /// Read a retained job record only; never resumes or retries execution.
     Show {
+        #[arg(value_name = "ID_OR_PATH")]
         job_directory: PathBuf,
         /// Emit only the original JSON record, without reading answer text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect recorded child associations only; never checks live processes or resumes jobs.
+    Children {
+        #[arg(value_name = "ID_OR_PATH")]
+        job_directory: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List bounded metadata from the central job store; never starts an agent.
+    List {
+        #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u16).range(1..=256))]
+        limit: u16,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open a central job ID in nvim with inherited terminal I/O.
+    Open { job_id: String },
+    /// Move historical workspace job directories into the selected central store.
+    Migrate {
+        workspace: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
         #[arg(long)]
         json: bool,
     },
@@ -1603,27 +1632,44 @@ enum Job {
 fn run(cli: Cli) -> Result<TaskOutput> {
     let report = match cli.command {
         Command::Job { command } => {
+            let store_root = coven::jobs::default_store_root()?;
             let (stdout, exit_code) = match command {
                 Job::Run {
                     workspace,
                     prompt_file,
                     agent,
+                    workers,
                     dry_run,
                     json,
                     timeout_seconds,
                     max_output_bytes,
                 } => {
+                    let requested_prompt = prompt_file.clone();
                     let options = coven::jobs::RunOptions {
                         workspace,
+                        store_root,
                         prompt_file,
                         agent,
                         executable: None,
+                        inherited_context: std::env::var_os(coven::jobs::JOB_CONTEXT_ENV),
                         execute: !dry_run,
                         timeout_seconds,
                         max_output_bytes,
                     };
                     let mut progress = coven::jobs::StderrProgress::new();
-                    let result = if json {
+                    let result = if workers == 2 {
+                        let managed = coven::jobs::ManagedRunOptions {
+                            leaf: options,
+                            coven_executable: std::env::current_exe()?,
+                        };
+                        if json {
+                            coven::jobs::run_managed(&managed)
+                        } else {
+                            coven::jobs::run_managed_with_progress(&managed, &mut |event| {
+                                progress.observe(event)
+                            })
+                        }
+                    } else if json {
                         coven::jobs::run(&options)
                     } else {
                         coven::jobs::run_with_progress(&options, &mut |event| {
@@ -1633,7 +1679,7 @@ fn run(cli: Cli) -> Result<TaskOutput> {
                     let report = match result {
                         Ok(report) => report,
                         Err(error) => {
-                            return match job_prompt_failure(&error, &options.prompt_file) {
+                            return match job_prompt_failure(&error, &requested_prompt) {
                                 Some(output) => Ok(output),
                                 None => Err(error),
                             };
@@ -1642,7 +1688,13 @@ fn run(cli: Cli) -> Result<TaskOutput> {
                     let mut stdout = if json {
                         serde_json::to_string_pretty(&report.summary)?
                     } else {
-                        coven::jobs::render_human(&report)
+                        let mut text = coven::jobs::render_human(&report);
+                        if let Some(warning) = coven::jobs::render_lineage_warning(&report.summary)
+                        {
+                            text.push('\n');
+                            text.push_str(&warning);
+                        }
+                        text
                     };
                     if !json && progress.failed() {
                         stdout.push_str(
@@ -1656,11 +1708,57 @@ fn run(cli: Cli) -> Result<TaskOutput> {
                     json,
                 } => {
                     let stdout = if json {
-                        serde_json::to_string_pretty(&coven::jobs::show(&job_directory)?)?
+                        serde_json::to_string_pretty(&coven::jobs::show_in(
+                            &store_root,
+                            &job_directory,
+                        )?)?
                     } else {
-                        coven::jobs::render_human(&coven::jobs::show_with_answer(&job_directory)?)
+                        coven::jobs::render_human(&coven::jobs::show_with_answer_in(
+                            &store_root,
+                            &job_directory,
+                        )?)
                     };
                     (stdout, 0)
+                }
+                Job::Children {
+                    job_directory,
+                    json,
+                } => {
+                    let summary = coven::jobs::children_in(&store_root, &job_directory)?;
+                    let exit_code = job_inspection_exit(&summary);
+                    let stdout = if json {
+                        serde_json::to_string_pretty(&summary)?
+                    } else {
+                        coven::jobs::render_children_human(&summary)
+                    };
+                    (stdout, exit_code)
+                }
+                Job::List { limit, json } => {
+                    let summary = coven::jobs::list_in(&store_root, usize::from(limit))?;
+                    let exit_code = job_inspection_exit(&summary);
+                    let stdout = if json {
+                        serde_json::to_string_pretty(&summary)?
+                    } else {
+                        coven::jobs::render_list_human(&summary)
+                    };
+                    (stdout, exit_code)
+                }
+                Job::Open { job_id } => {
+                    (String::new(), coven::jobs::open_in(&store_root, &job_id)?)
+                }
+                Job::Migrate {
+                    workspace,
+                    dry_run,
+                    json,
+                } => {
+                    let summary = coven::jobs::migrate_in(&store_root, &workspace, dry_run)?;
+                    let exit_code = job_inspection_exit(&summary);
+                    let stdout = if json {
+                        serde_json::to_string_pretty(&summary)?
+                    } else {
+                        coven::jobs::render_migration_human(&summary)
+                    };
+                    (stdout, exit_code)
                 }
             };
             return Ok(TaskOutput {
@@ -3089,6 +3187,14 @@ fn command_output(stdout: String, exit_code: u8) -> TaskOutput {
     }
 }
 
+fn job_inspection_exit(summary: &serde_json::Value) -> u8 {
+    if summary["inspection"]["suggested_exit_code"].as_u64() == Some(0) {
+        0
+    } else {
+        1
+    }
+}
+
 fn job_prompt_failure(error: &coven::Error, path: &std::path::Path) -> Option<TaskOutput> {
     let explanation = match error.code() {
         "job_prompt_file_not_found" => "The prompt file or a parent directory was not found.",
@@ -3102,6 +3208,9 @@ fn job_prompt_failure(error: &coven::Error, path: &std::path::Path) -> Option<Ta
             "The prompt file must be a regular file, not a directory, FIFO, or device."
         }
         "job_prompt_file_too_large" => "The prompt file exceeds the 64 KiB limit.",
+        "job_managed_prompt_too_large" => {
+            "The prompt file exceeds the 8 KiB managed-task limit (--workers 2); single-agent jobs accept up to 64 KiB."
+        }
         "job_prompt_file_unavailable" => {
             "The prompt file could not be opened or read; check its path, type, and accessibility."
         }
@@ -3493,6 +3602,105 @@ fn collection_exit(delivery: Delivery) -> u8 {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn job_run_defaults_workspace_to_invocation_cwd_and_queries_accept_ids() {
+        let cli = Cli::try_parse_from(["coven", "job", "run", "--prompt-file", "task.md"]).unwrap();
+        assert!(
+            matches!(cli.command, Command::Job { command: Job::Run { workspace, workers: 1, dry_run: false, .. } } if workspace == PathBuf::from("."))
+        );
+        for operation in ["show", "children"] {
+            let cli =
+                Cli::try_parse_from(["coven", "job", operation, "job-example", "--json"]).unwrap();
+            assert!(
+                matches!(cli.command, Command::Job { command: Job::Show { job_directory, json: true } | Job::Children { job_directory, json: true } } if job_directory == PathBuf::from("job-example"))
+            );
+        }
+    }
+
+    #[test]
+    fn job_store_list_open_and_migrate_have_explicit_scopes_and_limits() {
+        let cli = Cli::try_parse_from(["coven", "job", "list"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Job {
+                command: Job::List {
+                    limit: 50,
+                    json: false
+                }
+            }
+        ));
+        let cli =
+            Cli::try_parse_from(["coven", "job", "list", "--limit", "256", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Job {
+                command: Job::List {
+                    limit: 256,
+                    json: true
+                }
+            }
+        ));
+        for limit in ["0", "257", "-1"] {
+            assert!(Cli::try_parse_from(["coven", "job", "list", "--limit", limit]).is_err());
+        }
+        let cli = Cli::try_parse_from(["coven", "job", "open", "job-example"]).unwrap();
+        assert!(
+            matches!(cli.command, Command::Job { command: Job::Open { job_id } } if job_id == "job-example")
+        );
+        assert!(Cli::try_parse_from(["coven", "job", "open", "job-example", "--json"]).is_err());
+        let cli =
+            Cli::try_parse_from(["coven", "job", "migrate", "/project", "--dry-run", "--json"])
+                .unwrap();
+        assert!(
+            matches!(cli.command, Command::Job { command: Job::Migrate { workspace, dry_run: true, json: true } } if workspace == PathBuf::from("/project"))
+        );
+        assert!(Cli::try_parse_from(["coven", "job", "migrate", "--dry-run"]).is_err());
+        assert_eq!(
+            job_inspection_exit(&serde_json::json!({"inspection": {"suggested_exit_code": 0}})),
+            0
+        );
+        assert_eq!(
+            job_inspection_exit(&serde_json::json!({"inspection": {"suggested_exit_code": 1}})),
+            1
+        );
+        assert_eq!(job_inspection_exit(&serde_json::json!({})), 1);
+    }
+
+    #[test]
+    fn job_children_accepts_only_record_inspection_options() {
+        for json in [false, true] {
+            let mut args = vec![
+                "coven",
+                "job",
+                "children",
+                "/project/.coven/jobs/job-parent",
+            ];
+            if json {
+                args.push("--json");
+            }
+            let cli = Cli::try_parse_from(args).unwrap();
+            let Command::Job {
+                command:
+                    Job::Children {
+                        job_directory,
+                        json: parsed,
+                    },
+            } = cli.command
+            else {
+                panic!("expected job children");
+            };
+            assert_eq!(
+                job_directory,
+                PathBuf::from("/project/.coven/jobs/job-parent")
+            );
+            assert_eq!(parsed, json);
+        }
+        assert!(Cli::try_parse_from(["coven", "job", "children", "/job", "--dry-run"]).is_err());
+        assert!(
+            Cli::try_parse_from(["coven", "job", "children", "/job", "--agent", "djinn"]).is_err()
+        );
+    }
+
+    #[test]
     fn jobs_default_to_human_output_with_explicit_json_opt_in() {
         for json in [false, true] {
             let mut args = vec![
@@ -3511,6 +3719,7 @@ mod tests {
                 command:
                     Job::Run {
                         agent,
+                        workers,
                         dry_run,
                         json: parsed,
                         ..
@@ -3520,6 +3729,7 @@ mod tests {
                 panic!("expected job run");
             };
             assert!(matches!(agent, coven::jobs::Agent::Djinn));
+            assert_eq!(workers, 1);
             assert!(!dry_run);
             assert_eq!(parsed, json);
             let mut args = vec!["coven", "job", "show", "/project/.coven/jobs/job-one"];
@@ -3555,6 +3765,43 @@ mod tests {
                 }
             }
         ));
+    }
+
+    #[test]
+    fn job_workers_selects_single_or_fixed_managed_workflow_only() {
+        for workers in ["1", "2"] {
+            let cli = Cli::try_parse_from([
+                "coven",
+                "job",
+                "run",
+                "/project",
+                "--prompt-file",
+                "/prompt",
+                "--workers",
+                workers,
+                "--dry-run",
+                "--json",
+            ])
+            .unwrap();
+            assert!(matches!(cli.command, Command::Job { command: Job::Run {
+                workers: selected, dry_run: true, json: true, ..
+            } } if selected.to_string() == workers));
+        }
+        for workers in ["0", "3", "-1", "256"] {
+            assert!(
+                Cli::try_parse_from([
+                    "coven",
+                    "job",
+                    "run",
+                    "/project",
+                    "--prompt-file",
+                    "/prompt",
+                    "--workers",
+                    workers,
+                ])
+                .is_err()
+            );
+        }
     }
 
     #[test]
