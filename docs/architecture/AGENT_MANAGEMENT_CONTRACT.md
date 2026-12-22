@@ -171,6 +171,78 @@ Default inventory/serve output is pretty JSON; `--json` is compact. The CLI adds
 a terminal LF. Graceful duration expiry or Ctrl-C returns exit **0** with
 `type: stopped`; this route does not promise the watch command's exit-130 policy.
 
+### Normal publisher recovery
+
+Only normal attached `agent run` publication supervises fresh lease attempts;
+reference `agent serve`, group presenters and individual transport calls remain
+single-attempt. A healthy receiver is not restarted when publication fails.
+
+Timeout, incomplete response, narrowly classified unavailable connections,
+validated open-busy/expired-owner refusals and exhausted coherent-candidate
+refresh windows reconnect with 250 ms, 500 ms, 1 s, 2 s, 4 s then 5 s capped
+backoff for the receiver's lifetime. Five seconds between successful publication
+ACKs resets backoff; merely opening a lease does not. Cancellation interrupts IO
+and waits, with at most the existing separate 200 ms close budget.
+
+The first selected endpoint's path/device/inode identity stays pinned. Every new
+attempt validates a fresh complete compatible snapshot at that endpoint and waits
+until the source epoch is null before opening. Busy races return to backoff,
+never ownership takeover. A null epoch does not prove an old delayed request
+cannot execute: fresh lease tokens/epochs fence late old-owner calls. Recovery
+never resends an uncertain request, polls or closes an uncertain owner, or guesses
+an unknown lease. Cleanup failure diagnostics survive shutdown.
+
+Each lease starts at revision zero with no selected row or cached frame; its first
+frame is rebuilt from the current coherent receiver projection after open. Native
+evidence and attachment deadlines are not renewed by recovery; labels and terminal
+references must qualify again. No provider input, resume, restart, job execution or
+navigation intent is replayed. Endpoint replacement/unsafe permissions, malformed
+or uncorrelated responses, incompatible protocol/source, and unknown rejections
+stop the publisher, not the receiver. Naming RPC failures retain this distinction;
+valid but absent optional display metadata may still fall back normally.
+
+### Normal publisher health
+
+Successful normal `coven.observation-control.v1` `observations` reads may add
+`publisher_health` to the original six-field `coven.normal-observations.v1` result.
+The optional object has exactly four required fields:
+
+```json
+{"state":"starting","attempts":0,"recoveries":0,"last_error":null}
+```
+
+`state` is `starting`, `publishing`, `reconnecting`, `failed` or `stopped`.
+`attempts` and `recoveries` are saturating unsigned 64-bit counters, reset with the
+receiver process. Each explicit publisher attempt increments `attempts`; only its
+first successful frame ACK changes health to `publishing`. A recovery increments once
+on that ACK if a previous attempt failed, including failure before the first
+publication. Repeated ACKs do not increment counters. The last failure remains
+visible through retry attempts and stop, and clears on the successful ACK.
+
+`last_error` is null or one fixed local code: `timeout`,
+`connection_unavailable`, `incomplete_response`, `io_error`, `view_busy`,
+`view_lease_expired`, `presentation_refresh_needed`, `endpoint_replaced`,
+`unsafe_endpoint`, `unsupported_protocol`, `integration_view_unsupported`,
+`source_disabled`, `integration_view_source_disabled`, `schema_error`,
+`integration_view_schema_error`, `presentation_projection_error`,
+`presentation_worker_unavailable`, `presentation_worker_panicked` or
+`presentation_failed`. Unknown local codes sanitize to `presentation_failed`;
+unrecognized codes in received health objects reject. No paths, peer error text,
+timestamps or unbounded history are retained.
+
+Health is a read-only runtime diagnostic, not UI selection, native evidence,
+provider readiness or execution authority. It is shared in process, never stored
+in `NativeStore`, facts, receipt storage or the private publisher projection.
+Snapshots copy fixed-size state under a short lock; no lock spans IO. Receivers
+without a publisher omit the field. Inventory, reports, attention/navigation
+results and frozen `agent serve` retain their existing schemas.
+
+Validation accepts the original six fields without health or all six plus the
+validated health object, rejecting null, missing/extra fields and malformed types.
+Use clients from the same pinned executable/payload as the receiver: older strict
+clients can reject the added health field, so mixed-version observations reads
+are not promised interoperable.
+
 ## Data Flow
 
 1. Decode and validate the native root payload or strict Pi/OpenCode envelope, then construct a **new** minimal

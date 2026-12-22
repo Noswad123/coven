@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent_management_presentation::health::PublisherHealth;
 #[path = "navigation.rs"]
 mod navigation;
 use crate::observation_socket::{NoCancel, ReadBudget};
@@ -238,7 +239,7 @@ pub(super) fn run(
     projection: Arc<Mutex<Value>>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<TaskOutput> {
-    run_inner(request, projection, cancel, None)
+    run_inner(request, projection, cancel, None, None)
 }
 
 pub(crate) fn run_presentation(
@@ -246,8 +247,9 @@ pub(crate) fn run_presentation(
     projection: Arc<Mutex<Value>>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     naming: Arc<std::sync::atomic::AtomicU64>,
+    health: PublisherHealth,
 ) -> Result<TaskOutput> {
-    run_inner(request, projection, cancel, Some(naming))
+    run_inner(request, projection, cancel, Some(naming), Some(health))
 }
 
 fn run_inner(
@@ -255,6 +257,7 @@ fn run_inner(
     projection: Arc<Mutex<Value>>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     naming: Option<Arc<std::sync::atomic::AtomicU64>>,
+    health: Option<PublisherHealth>,
 ) -> Result<TaskOutput> {
     let interrupt = crate::observation_socket::InterruptGuard::install()?;
     TERMINATED.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -343,13 +346,14 @@ fn run_inner(
                     )?;
                     #[cfg(test)]
                     super::receipt_trace::stage("admitted");
-                    handle_normal_navigation_with_clock(
+                    handle_normal_navigation_with_health(
                         &mut store,
                         &mut native,
                         &mut associations,
                         &bytes,
                         naming.as_deref(),
                         Instant::now,
+                        health.as_ref(),
                     )
                 });
                 #[cfg(test)]
@@ -435,13 +439,26 @@ fn handle_normal_navigation(
     handle_normal_navigation_with_clock(store, native, associations, bytes, None, Instant::now)
 }
 
+#[cfg(test)]
 fn handle_normal_navigation_with_clock(
     store: &mut store::Store,
     native: &mut native::NativeStore,
     associations: &mut navigation::Associations,
     bytes: &[u8],
     admission: Option<&std::sync::atomic::AtomicU64>,
+    now: impl FnMut() -> Instant,
+) -> Result<Vec<u8>> {
+    handle_normal_navigation_with_health(store, native, associations, bytes, admission, now, None)
+}
+
+fn handle_normal_navigation_with_health(
+    store: &mut store::Store,
+    native: &mut native::NativeStore,
+    associations: &mut navigation::Associations,
+    bytes: &[u8],
+    admission: Option<&std::sync::atomic::AtomicU64>,
     mut now: impl FnMut() -> Instant,
+    health: Option<&PublisherHealth>,
 ) -> Result<Vec<u8>> {
     let request = decode(bytes, 196_608)?;
     require(
@@ -526,7 +543,16 @@ fn handle_normal_navigation_with_clock(
         native::RPC
     };
     let value = match result {
-        Ok(result) => json!({"id":id,"contract":contract,"type":"result","result":result}),
+        Ok(mut result) => {
+            // Runtime diagnostics decorate only this public read, never stored facts
+            // or the private projection consumed by the publisher.
+            if contract == native::CONTROL_RPC && request["method"] == "observations" {
+                if let Some(health) = health {
+                    result["publisher_health"] = health.snapshot();
+                }
+            }
+            json!({"id":id,"contract":contract,"type":"result","result":result})
+        }
         Err(error) => {
             json!({"id":id,"contract":contract,"type":"error","error":{"code":error.code()}})
         }
@@ -910,6 +936,95 @@ fn validate_result(method: &str, value: &Value) -> Result<()> {
 mod tests {
     use super::*;
     use std::{cell::RefCell, fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn publisher_health_decorates_only_successful_normal_observations_reads() {
+        let root = private_root();
+        fs::write(root.path().join("coven.json"), b"{}").unwrap();
+        let mut store = store::Store::open(root.path()).unwrap();
+        let mut native = native::NativeStore::default();
+        let mut associations = navigation::Associations::default();
+        let health = PublisherHealth::default();
+        health.attempt();
+        health.reconnecting("timeout");
+        let now = Instant::now();
+        let before = run_projection(&store, &native, &associations, now, true);
+        for (contract, method, params, decorated) in [
+            (native::CONTROL_RPC, "observations", json!({}), true),
+            (native::CONTROL_RPC, "attention.list", json!({}), false),
+            (
+                native::CONTROL_RPC,
+                "observations",
+                json!({"extra":true}),
+                false,
+            ),
+            (native::CONTROL_RPC, "unknown", json!({}), false),
+            (CONTRACT, "inventory", json!({}), false),
+            (CONTRACT, "observations", json!({}), false),
+        ] {
+            let bytes = serde_json::to_vec(&json!({
+                "id":"a".repeat(32),"contract":contract,"method":method,"params":params
+            }))
+            .unwrap();
+            let reply: Value = serde_json::from_slice(
+                &handle_normal_navigation_with_health(
+                    &mut store,
+                    &mut native,
+                    &mut associations,
+                    &bytes,
+                    None,
+                    || now,
+                    Some(&health),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(reply["result"].get("publisher_health").is_some(), decorated);
+            if decorated {
+                assert_eq!(reply["result"]["publisher_health"], health.snapshot());
+                native::validate_control_result("observations", &reply["result"]).unwrap();
+                let legacy: Value = serde_json::from_slice(
+                    &handle_normal(&mut store, &mut native, &bytes).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(legacy["result"].as_object().unwrap().len(), 6);
+                assert!(legacy["result"].get("publisher_health").is_none());
+            }
+        }
+        let mut invalid = json!({"id":"a".repeat(32),"contract":native::CONTROL_RPC,
+            "method":"observations","params":{},"extra":true});
+        let reply: Value = serde_json::from_slice(
+            &handle_normal_navigation_with_health(
+                &mut store,
+                &mut native,
+                &mut associations,
+                &serde_json::to_vec(&invalid).unwrap(),
+                None,
+                || now,
+                Some(&health),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(reply["type"], "error");
+        assert!(reply["result"].get("publisher_health").is_none());
+        invalid.as_object_mut().unwrap().remove("extra");
+        let frozen: Value = serde_json::from_slice(
+            &handle(&mut store, &serde_json::to_vec(&invalid).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(frozen["type"], "error");
+        assert_eq!(
+            run_projection(&store, &native, &associations, now, true),
+            before
+        );
+        assert!(before.get("publisher_health").is_none());
+        assert!(
+            run_projection(&store, &native, &associations, now, false)
+                .get("publisher_health")
+                .is_none()
+        );
+    }
 
     #[test]
     fn run_projection_without_presentation_is_the_public_six_field_history() {

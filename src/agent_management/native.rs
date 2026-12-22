@@ -1154,7 +1154,7 @@ pub(super) fn validate_control_result(method: &str, value: &Value) -> Result<()>
         value.as_object().is_some_and(|o| {
             o.len()
                 == if normal {
-                    6
+                    6 + usize::from(o.contains_key("publisher_health"))
                 } else if method == "attention.acknowledge" {
                     5
                 } else {
@@ -1168,6 +1168,12 @@ pub(super) fn validate_control_result(method: &str, value: &Value) -> Result<()>
         "agent_contract_mismatch",
     )?;
     if normal {
+        if let Some(health) = value.get("publisher_health") {
+            require(
+                crate::agent_management_presentation::health::validate(health),
+                "agent_invalid_schema",
+            )?;
+        }
         require(
             value["omitted_observations"].as_u64().is_some()
                 && value["retired_native_observations"].as_u64().is_some(),
@@ -1341,6 +1347,64 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
     use std::time::Duration;
+
+    #[test]
+    fn observations_health_is_optional_closed_and_never_native_state() {
+        let now = Instant::now();
+        let mut store = NativeStore::default();
+        let legacy = json!({"server_epoch":"a".repeat(32),"records":[]});
+        let original = store.projection(legacy.clone(), now);
+        validate_control_result("observations", &original).unwrap();
+        assert_eq!(original.as_object().unwrap().len(), 6);
+        let health = crate::agent_management_presentation::health::PublisherHealth::default();
+        let mut public = original.clone();
+        public["publisher_health"] = health.snapshot();
+        validate_control_result("observations", &public).unwrap();
+        for (field, value) in [
+            ("state", json!("unrecognized")),
+            ("attempts", json!(-1)),
+            ("recoveries", json!(1.5)),
+            ("last_error", json!("/private/peer-error")),
+            ("extra", json!(true)),
+        ] {
+            let mut bad = public.clone();
+            bad["publisher_health"][field] = value;
+            assert!(validate_control_result("observations", &bad).is_err());
+        }
+        for health in [Value::Null, json!({}), json!([]), json!(false)] {
+            let mut bad = public.clone();
+            bad["publisher_health"] = health;
+            assert!(validate_control_result("observations", &bad).is_err());
+        }
+        let mut extra = public.clone();
+        extra["unknown"] = json!(true);
+        assert!(validate_control_result("observations", &extra).is_err());
+        for field in [
+            "contract",
+            "server_epoch",
+            "authorization",
+            "observations",
+            "omitted_observations",
+            "retired_native_observations",
+        ] {
+            let mut bad = public.clone();
+            bad.as_object_mut().unwrap().remove(field);
+            assert!(validate_control_result("observations", &bad).is_err());
+        }
+        let mut attention = store
+            .control("attention.list", &json!({}), legacy.clone(), now)
+            .unwrap();
+        validate_control_result("attention.list", &attention).unwrap();
+        attention["publisher_health"] = health.snapshot();
+        assert!(validate_control_result("attention.list", &attention).is_err());
+        assert_eq!(store.projection(legacy.clone(), now), original);
+        assert!(
+            store
+                .publisher_projection(legacy, now, &BTreeMap::new())
+                .get("publisher_health")
+                .is_none()
+        );
+    }
 
     fn attach(client: u64, revision: u64) -> Value {
         json!({"expected_epoch":"a".repeat(32),"client_id":format!("12345678-1234-1234-1234-{client:012x}"),

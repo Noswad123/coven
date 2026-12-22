@@ -17,6 +17,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "agent_management_presentation/health.rs"]
+pub(crate) mod health;
+#[path = "agent_management_presentation/reconnect.rs"]
+mod reconnect;
+
 pub struct PresentationRequest {
     pub socket: String,
     pub source: String,
@@ -46,16 +51,37 @@ pub fn run_arguments_with_cancel(
     let stop = Arc::new(Stop(AtomicBool::new(false)));
     let model = projection.clone();
     let cancel = stop.clone();
+    let health = health::PublisherHealth::default();
+    let worker_health = health.clone();
     let request = PresentationRequest {
         socket: presentation.socket.clone(),
         source: presentation.source.clone(),
     };
     let worker = thread::Builder::new()
         .name("coven-normal-view".into())
-        .spawn(move || worker_report(&request, &model, &cancel, Some(&worker_naming)));
+        .spawn(move || {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                reconnect::worker_report(&request, &model, &cancel, &worker_naming, &worker_health)
+            })) {
+                Ok(report) => report,
+                Err(_) => {
+                    worker_health.failed("presentation_worker_panicked");
+                    json!({"outcome":"failed","diagnostics":["presentation_worker_panicked"],
+                        "health":worker_health.snapshot()})
+                }
+            }
+        });
+    if worker.is_err() {
+        health.failed("presentation_worker_unavailable");
+    }
     #[cfg(unix)]
-    let result =
-        agent_management::unix::run_presentation(core, projection, cancel_receiver, naming);
+    let result = agent_management::unix::run_presentation(
+        core,
+        projection,
+        cancel_receiver,
+        naming,
+        health.clone(),
+    );
     #[cfg(not(unix))]
     let result =
         agent_management::run_with_projection_and_cancel(core, projection, cancel_receiver);
@@ -66,7 +92,9 @@ pub fn run_arguments_with_cancel(
         Ok(worker) => worker.join().unwrap_or_else(
             |_| json!({"outcome":"failed","diagnostics":["presentation_worker_panicked"]}),
         ),
-        Err(_) => json!({"outcome":"failed","diagnostics":["presentation_worker_unavailable"]}),
+        Err(_) => {
+            json!({"outcome":"failed","diagnostics":["presentation_worker_unavailable"],"health":health.snapshot()})
+        }
     };
     let mut output = result?;
     let mut report: Value = serde_json::from_str(&output.stdout)?;
@@ -920,6 +948,85 @@ fn naming_result(reply: &socket::Reply) -> Option<Value> {
     value.get("result").cloned()
 }
 
+fn naming_response(
+    reply: WireResult<socket::Reply>,
+    endpoint: &socket::Endpoint,
+    kind: &str,
+    normal: bool,
+) -> WireResult<Value> {
+    if !normal {
+        return reply
+            .ok()
+            .filter(|r| r.endpoint == *endpoint)
+            .and_then(|r| naming_result(&r))
+            .ok_or_else(|| Failure::new(REFRESH_NEEDED));
+    }
+    let reply = reply?;
+    if reply.endpoint != *endpoint {
+        return Err(Failure::new("endpoint_replaced"));
+    }
+    let schema = || Failure::new("integration_view_schema_error");
+    crate::strict_json::check_depth(&reply.payload, 32).map_err(|_| schema())?;
+    let native = crate::values::parse(&reply.payload, crate::values::Profile::Authority)
+        .map_err(|_| schema())?;
+    let value: Value =
+        serde_json::from_slice(&native.compact().map_err(|_| schema())?).map_err(|_| schema())?;
+    let object = value.as_object().ok_or_else(schema)?;
+    if object.len() != 2 || value["id"] != reply.request_id {
+        return Err(schema());
+    }
+    if let Some(error) = object.get("error") {
+        let error = error.as_object().ok_or_else(schema)?;
+        let code = error
+            .get("code")
+            .and_then(Value::as_str)
+            .ok_or_else(schema)?;
+        if error.len() != 2
+            || error.get("message").and_then(Value::as_str).is_none()
+            || code.is_empty()
+            || code.len() > 64
+            || !code
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        {
+            return Err(schema());
+        }
+        return Err(Failure {
+            code: "view_rejected".into(),
+            delivery: Delivery::Rejected,
+            interrupted: false,
+        });
+    }
+    let result = object
+        .get("result")
+        .filter(|v| v.is_object())
+        .ok_or_else(schema)?;
+    if result["type"] != kind {
+        return Err(schema());
+    }
+    if kind == "session_snapshot" && !result["snapshot"].is_object() {
+        return Err(schema());
+    }
+    if kind == "terminal_inspected"
+        && (result.as_object().is_none_or(|o| o.len() != 7)
+            || result["terminal_id"].as_str().is_none_or(str::is_empty)
+            || !matches!(
+                result["availability"].as_str(),
+                Some("live" | "exited" | "unavailable" | "detached")
+            )
+            || ["runtime_generation", "workspace_id", "tab_id", "pane_id"]
+                .iter()
+                .any(|key| {
+                    result
+                        .get(*key)
+                        .is_none_or(|v| !v.is_null() && v.as_str().is_none_or(str::is_empty))
+                }))
+    {
+        return Err(schema());
+    }
+    Ok(result.clone())
+}
+
 fn matched_pane<'a>(panes: &'a [Value], target: &Value, inspected: &Value) -> Option<&'a Value> {
     if inspected.as_object()?.len() != 7
         || inspected["type"] != "terminal_inspected"
@@ -992,6 +1099,17 @@ fn resolve_names(
     stop: &Stop,
     naming: Option<&AtomicU64>,
 ) -> WireResult<()> {
+    resolve_names_policy(shared, current, endpoint, stop, naming, false)
+}
+
+fn resolve_names_policy(
+    shared: &Mutex<Value>,
+    current: &mut Model,
+    endpoint: &socket::Endpoint,
+    stop: &Stop,
+    naming: Option<&AtomicU64>,
+    normal: bool,
+) -> WireResult<()> {
     // Refresh the entire bundle, never retain metadata from a failed lookup,
     // moved pane, old association, or contended receiver projection.
     for row in &mut current.rows {
@@ -1033,13 +1151,12 @@ fn resolve_names(
         return Ok(());
     }
     let mut budget = socket::ReadBudget::new(1024 * 1024);
-    let Some(snapshot) = socket::naming_snapshot(endpoint, end, &mut budget, stop)
-        .ok()
-        .filter(|r| r.endpoint == *endpoint)
-        .and_then(|r| naming_result(&r))
-    else {
-        return Err(Failure::new(REFRESH_NEEDED));
-    };
+    let snapshot = naming_response(
+        socket::naming_snapshot(endpoint, end, &mut budget, stop),
+        endpoint,
+        "session_snapshot",
+        normal,
+    )?;
     if snapshot["type"] != "session_snapshot"
         || snapshot["snapshot"]["terminal_navigation"]["version"] != 1
     {
@@ -1053,21 +1170,25 @@ fn resolve_names(
     };
     let mut names = Vec::new();
     for hint in candidates {
-        if socket::check(end, stop).is_err() {
+        if let Err(error) = socket::check(end, stop) {
+            if normal {
+                return Err(error);
+            }
             break;
         }
         let target = &hint["target"];
-        let Some(inspected) = socket::naming_inspect(
+        let inspected = naming_response(
+            socket::naming_inspect(
+                endpoint,
+                target["terminal_id"].as_str().unwrap(),
+                end,
+                &mut budget,
+                stop,
+            ),
             endpoint,
-            target["terminal_id"].as_str().unwrap(),
-            end,
-            &mut budget,
-            stop,
-        )
-        .ok()
-        .and_then(|r| naming_result(&r)) else {
-            return Err(Failure::new(REFRESH_NEEDED));
-        };
+            "terminal_inspected",
+            normal,
+        )?;
         if let Some(pane) = matched_pane(panes, target, &inspected) {
             let name = explicit_name(&pane["label"]);
             let Some(context) = workspace_context(&snapshot["snapshot"]["workspaces"], pane) else {
@@ -1087,10 +1208,17 @@ fn resolve_names(
             names.push((hint, name, context));
         }
     }
-    if socket::check(end, stop).is_err() {
+    if let Err(error) = socket::check(end, stop) {
+        if normal {
+            return Err(error);
+        }
         return Err(Failure::new(REFRESH_NEEDED));
     }
-    if socket::select(&endpoint.selected).ok().as_ref() != Some(endpoint) {
+    if normal {
+        if socket::select(&endpoint.selected)? != *endpoint {
+            return Err(Failure::new("endpoint_replaced"));
+        }
+    } else if socket::select(&endpoint.selected).ok().as_ref() != Some(endpoint) {
         return Ok(());
     }
     // Requalify against the receiver's latest epoch, association revision/target and
@@ -1165,6 +1293,17 @@ fn run(
     report: &mut Value,
     naming: Option<&AtomicU64>,
 ) -> WireResult<()> {
+    run_attempt(request, model, stop, report, naming, None)
+}
+
+fn run_attempt(
+    request: &PresentationRequest,
+    model: &Mutex<Value>,
+    stop: &Stop,
+    report: &mut Value,
+    naming: Option<&AtomicU64>,
+    mut normal: Option<&mut reconnect::Attempt<'_>>,
+) -> WireResult<()> {
     let initial = loop {
         if stop.interrupted() {
             return Ok(());
@@ -1176,26 +1315,49 @@ fn run(
     };
     socket::validate_path(&request.socket).map_err(|e| Failure::new(e.code()))?;
     crate::groups::source(&request.source).map_err(|e| Failure::new(e.code()))?;
-    let endpoint = socket::select(&request.socket)?;
-    let reply = socket::read(
-        &request.socket,
-        socket::ReadMethod::Snapshot,
-        &json!({}),
-        deadline(),
-        &mut socket::ReadBudget::new(1024 * 1024),
-        stop,
-    )?;
+    let endpoint = if let Some(attempt) = normal.as_ref() {
+        (*attempt.endpoint).clone()
+    } else {
+        socket::select(&request.socket)?
+    };
+    let reply = if normal.is_some() {
+        socket::naming_snapshot(
+            &endpoint,
+            deadline(),
+            &mut socket::ReadBudget::new(1024 * 1024),
+            stop,
+        )?
+    } else {
+        socket::read(
+            &request.socket,
+            socket::ReadMethod::Snapshot,
+            &json!({}),
+            deadline(),
+            &mut socket::ReadBudget::new(1024 * 1024),
+            stop,
+        )?
+    };
     if reply.endpoint != endpoint {
         return Err(Failure::new("endpoint_replaced"));
     }
-    let version = wire::presentation_version(&reply, &request.source)?;
+    let version = if normal.is_some() {
+        wire::normal_presentation_version(&reply, &request.source)?
+    } else {
+        wire::presentation_version(&reply, &request.source)?
+    };
     let opened = socket::view_call(
         &endpoint,
         "integration.view.open",
         &json!({"source":request.source,"version":version}),
         deadline(),
         stop,
-        &wire::opened,
+        &|bytes, id| {
+            if normal.is_some() {
+                wire::normal_opened(bytes, id)
+            } else {
+                wire::opened(bytes, id)
+            }
+        },
     )
     .inspect_err(|error| {
         if error.delivery == Delivery::Uncertain {
@@ -1242,7 +1404,13 @@ fn run(
             }
             next.expire_current(naming_tick(Instant::now()));
             let prepared = replace_preflight(model, &server_epoch, naming, admission, &next.rows)
-                .and_then(|_| resolve_names(model, &mut next, &endpoint, stop, naming))
+                .and_then(|_| {
+                    if normal.is_some() {
+                        resolve_names_policy(model, &mut next, &endpoint, stop, naming, true)
+                    } else {
+                        resolve_names(model, &mut next, &endpoint, stop, naming)
+                    }
+                })
                 .and_then(|_| {
                     next.expire_current(naming_tick(Instant::now()));
                     replace_preflight(model, &server_epoch, naming, admission, &next.rows)
@@ -1276,7 +1444,13 @@ fn run(
                     &frame,
                     deadline(),
                     stop,
-                    &|bytes, id| wire::replaced(bytes, id, epoch, next_revision),
+                    &|bytes, id| {
+                        if normal.is_some() {
+                            wire::normal_replaced(bytes, id, epoch, next_revision)
+                        } else {
+                            wire::replaced(bytes, id, epoch, next_revision)
+                        }
+                    },
                     &|| replace_preflight(model, &server_epoch, naming, admission, &next.rows),
                 );
                 match replaced {
@@ -1292,6 +1466,9 @@ fn run(
                     Ok(_) => {}
                 }
                 revision = next_revision;
+                if let Some(attempt) = normal.as_mut() {
+                    attempt.ack();
+                }
                 report["frames"] = json!(revision);
                 shown = items;
                 ceiling = next.publication_ceiling();
@@ -1326,7 +1503,13 @@ fn run(
                 &owner,
                 deadline(),
                 stop,
-                &|bytes, id| wire::polled(bytes, id, epoch, revision),
+                &|bytes, id| {
+                    if normal.is_some() {
+                        wire::normal_polled(bytes, id, epoch, revision)
+                    } else {
+                        wire::polled(bytes, id, epoch, revision)
+                    }
+                },
                 &|| replace_preflight(model, &server_epoch, naming, admission, &current.rows),
             );
             let polled = match polled {
@@ -1340,6 +1523,18 @@ fn run(
                 Ok(polled) => polled,
             };
             report["polls"] = json!(report["polls"].as_u64().unwrap_or(0) + 1);
+            if let Some(attempt) = normal.as_mut() {
+                attempt.ack();
+                // A poll can span a receiver mutation. Requalify admission and
+                // borrowed evidence before interpreting any returned selection.
+                match replace_preflight(model, &server_epoch, naming, admission, &current.rows) {
+                    Err(error) if error.code == REFRESH_NEEDED => {
+                        defer_candidate(stop, ceiling)?;
+                        continue;
+                    }
+                    other => other?,
+                }
+            }
             ceiling = current.publication_ceiling();
             current.expire_current(naming_tick(Instant::now()));
             for intent in polled["intents"].as_array().expect("validated intents") {
@@ -1364,13 +1559,28 @@ fn run(
         report["cleanup"] = json!("ttl_only_uncertain");
         return result;
     }
+    if normal.is_some()
+        && result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.code == "view_lease_expired")
+    {
+        // The peer has fenced this owner. Never send further ownership requests.
+        return result;
+    }
     let closed = socket::view_call(
         &endpoint,
         "integration.view.close",
         &owner,
         Instant::now() + Duration::from_millis(200),
         &socket::NoCancel,
-        &wire::closed,
+        &|bytes, id| {
+            if normal.is_some() {
+                wire::normal_closed(bytes, id)
+            } else {
+                wire::closed(bytes, id)
+            }
+        },
     );
     match closed {
         Ok(_) => report["cleanup"] = json!("closed"),
@@ -1380,7 +1590,15 @@ fn run(
             } else {
                 "ttl_only"
             });
-            if result.is_ok() {
+            if result.is_ok()
+                || (normal.is_some()
+                    && result.as_ref().err().is_some_and(|original| {
+                        original.interrupted || reconnect::retryable(original)
+                    })
+                    && !error.interrupted)
+            {
+                // Cleanup supersedes interruption or recoverable admission
+                // failure, but never erases an earlier terminal failure.
                 return Err(error);
             }
         }

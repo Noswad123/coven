@@ -115,8 +115,10 @@ exist or be renamed now; OSC title, CWD and historical `agent_name` are never ma
 identity fallbacks. Publisher-only private hints are not public raw targets. The
 read-only lookup has a shared 300 ms bound, uses no blocking receiver mutex, and
 creates no association, focus, input or acknowledgement. Confirmed association,
-generation or endpoint loss uses the provider default; temporary incoherence defers
-publication instead. Name refresh changes no activity time or evidence authority.
+generation or association-target loss uses the provider default; temporary
+incoherence defers publication instead. Replacement of the pinned Kit endpoint
+stops normal publication rather than adopting a new runtime. Name refresh changes
+no activity time or evidence authority.
 Flat fallback Details shows `Status: running`/`Status: neutral` even with blank
 captions; structured v3 uses the concise source-owned information above.
 
@@ -172,6 +174,44 @@ combinations losslessly fitting a frame. V1/v2 keep legacy provider fallback bud
 local Djinn selected-root producer associations as well as unchanged temporary
 explicit user assertions. Producer display attachment is not execution ownership.
 See the [approved adoption record](../changelog/FEATURE_ADOPTION_STATUS.md) for current scope.
+
+## Publisher health
+
+Normal publication now reconnects after transient connection/time-budget failures
+without restarting the healthy report receiver. It abandons an uncertain lease,
+waits for source availability, and acquires a new lease on the same pinned endpoint.
+Recovery publishes current reports, never replays old selections or provider actions.
+Backoff caps at five seconds and remains cancellable; a busy source is not stolen.
+See the [recovery contract](../architecture/AGENT_MANAGEMENT_CONTRACT.md#normal-publisher-recovery).
+
+Normal observations reads can include a read-only top-level `publisher_health`
+object with `state`, `attempts`, `recoveries` and `last_error`. It distinguishes
+publisher startup, acknowledged publication, reconnecting, terminal failure and
+stop without asserting agent readiness or changing native evidence. It is
+process-local and absent when no publisher is configured; other read/report
+schemas are unchanged. See the [closed health contract](../architecture/AGENT_MANAGEMENT_CONTRACT.md#normal-publisher-health)
+for counter semantics and the fixed diagnostic codes. Pin observation clients to
+the same executable/payload as the receiver; an older strict client can reject
+the added field. Mixed-version observations interoperability is not promised.
+
+Inspect it with the executable pinned in the affected pane's
+`KITSUNE_INTEGRATION_REPORT_COMMAND`, for example:
+
+```sh
+/absolute/path/to/pinned/coven agent observations --from-kitsune \
+  --state-root /absolute/private/state-root --json
+```
+
+`publishing` means a frame was acknowledged, not that agents are ready.
+`reconnecting` is automatic recovery in progress; `last_error` identifies its last
+local failure. `failed` requires deliberate repair/restart after resolving the
+cause. Do not run another presenter against the same source as a repair.
+
+Installing this source does not repair an already-running old helper: Kitsune
+pins its runtime executable at server startup. Activate a tested build deliberately,
+then arrange a controlled affected-server restart; config reload alone does not
+replace that helper. New panes/providers must inherit the newly selected reporter
+route. Reference `agent serve` and group presenters retain one-shot failure behavior.
 
 ## API / Interfaces
 

@@ -176,6 +176,91 @@ fn native_call(path: &std::path::Path, contract: &str, method: &str, params: Val
     reply["result"].clone()
 }
 
+fn assert_public_health(value: &Value) -> &Value {
+    let object = value.as_object().unwrap();
+    assert_eq!(object.len(), 7, "{value}");
+    assert!(object.keys().all(|key| matches!(
+        key.as_str(),
+        "contract"
+            | "server_epoch"
+            | "authorization"
+            | "observations"
+            | "omitted_observations"
+            | "retired_native_observations"
+            | "publisher_health"
+    )));
+    assert_eq!(value["contract"], "coven.normal-observations.v1");
+    assert_eq!(value["authorization"], "none");
+    let epoch = value["server_epoch"].as_str().unwrap();
+    assert!(epoch.len() == 32 && epoch.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert!(value["observations"].is_array());
+    assert!(value["omitted_observations"].as_u64().is_some());
+    assert!(value["retired_native_observations"].as_u64().is_some());
+    let health = &value["publisher_health"];
+    let fields = health.as_object().unwrap();
+    assert_eq!(fields.len(), 4, "{health}");
+    assert!(fields.keys().all(|key| matches!(
+        key.as_str(),
+        "state" | "attempts" | "recoveries" | "last_error"
+    )));
+    assert!(matches!(
+        health["state"].as_str(),
+        Some("starting" | "publishing" | "reconnecting" | "failed" | "stopped")
+    ));
+    assert!(health["attempts"].as_u64().is_some());
+    assert!(health["recoveries"].as_u64().is_some());
+    assert!(
+        health["last_error"].is_null()
+            || matches!(
+                health["last_error"].as_str(),
+                Some(
+                    "timeout"
+                        | "connection_unavailable"
+                        | "incomplete_response"
+                        | "io_error"
+                        | "view_busy"
+                        | "view_lease_expired"
+                        | "presentation_refresh_needed"
+                        | "endpoint_replaced"
+                        | "unsafe_endpoint"
+                        | "unsupported_protocol"
+                        | "integration_view_unsupported"
+                        | "source_disabled"
+                        | "integration_view_source_disabled"
+                        | "schema_error"
+                        | "integration_view_schema_error"
+                        | "presentation_projection_error"
+                        | "presentation_worker_unavailable"
+                        | "presentation_worker_panicked"
+                        | "presentation_failed"
+                )
+            )
+    );
+    health
+}
+
+fn wait_publisher_state(path: &std::path::Path, expected: &str) -> Value {
+    let end = Instant::now() + Duration::from_secs(8);
+    loop {
+        let output = agent_management::observations_arguments(path.to_str().unwrap(), true);
+        if let Ok(output) = &output {
+            let value: Value = serde_json::from_str(&output.stdout).unwrap();
+            if assert_public_health(&value)["state"] == expected {
+                return value;
+            }
+        }
+        assert!(
+            Instant::now() < end,
+            "publisher never became {expected}: {:?}",
+            output
+                .as_ref()
+                .map(|o| o.stdout.as_str())
+                .map_err(|e| e.code())
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn wait_name(kit: &Kit, expected: &str) -> Value {
     let end = Instant::now() + Duration::from_secs(3);
     loop {
@@ -315,7 +400,7 @@ fn native_execution_capture_reaches_presenter_and_expires_without_losing_current
             .stdout,
     )
     .unwrap();
-    assert_eq!(public.as_object().unwrap().len(), 6);
+    assert_public_health(&public);
     assert!(!public.to_string().contains("_publisher"));
     assert_eq!(public["observations"][0]["reported_state"], "idle");
     drop(receiver.0.stdin.take());
@@ -417,7 +502,7 @@ fn real_djinn_reporter_reaches_native_ingress_and_presentation() {
     )
     .unwrap();
     assert_eq!(public["observations"].as_array().unwrap().len(), 1);
-    assert_eq!(public.as_object().unwrap().len(), 6);
+    assert_public_health(&public);
     assert!(!public.to_string().contains("_publisher"));
     drop(producer.0.stdin.take());
     producer.finish();
@@ -778,7 +863,7 @@ fn observer_read_storm_keeps_live_hosted_unknown_available_without_renewing_evid
                 .stdout,
         )
         .unwrap();
-        assert_eq!(observed.as_object().unwrap().len(), 6);
+        assert_public_health(&observed);
         let state = kit.providers.lock().unwrap();
         let items = state["queueSource2"]["items"]
             .as_array()
@@ -837,6 +922,202 @@ fn observer_read_storm_keeps_live_hosted_unknown_available_without_renewing_evid
     }
     drop(receiver.0.stdin.take());
     receiver.finish();
+}
+
+#[test]
+fn normal_cli_receiver_survives_publisher_reconnect_recovery_and_terminal_schema_failure() {
+    let root = physical_temp::tempdir();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(root.path().join("coven.json"), "{}").unwrap();
+    let kit = Kit::start(root.path(), "supervised");
+    let build_before = kit.providers.lock().unwrap()["build"].clone();
+    let path = root.path().join("native.sock");
+    let mut receiver = Receiver(
+        Command::new(env!("CARGO_BIN_EXE_coven"))
+            .args(["agent", "run"])
+            .arg(root.path())
+            .arg("--socket")
+            .arg(&path)
+            .arg("--kitsune-socket")
+            .arg(root.path().join("kit.sock"))
+            .args(["--source", "queueSource2", "--json"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let read = || {
+        let value = native_call(
+            &path,
+            "coven.observation-control.v1",
+            "observations",
+            json!({}),
+        );
+        assert_public_health(&value);
+        value
+    };
+    let report = |sequence, status| {
+        let payload = json!({"contract":"djinn.native-events.v1",
+            "instance_id":"12345678-1234-1234-1234-123456789abc",
+            "session_id":"PRIVATE-HEALTH-SESSION","sequence":sequence,
+            "event":"session.status","status":status});
+        let output = agent_management::native_report_payload(
+            path.to_str().unwrap(),
+            payload.to_string().as_bytes(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&output.stdout).unwrap(),
+            json!({"type":"accepted","delivery":"volatile"})
+        );
+        read()
+    };
+    let unchanged = |before: &Value, after: &Value| {
+        assert!(
+            after["observations"][0]["age_ms"].as_u64().unwrap()
+                >= before["observations"][0]["age_ms"].as_u64().unwrap()
+        );
+        let normalize = |value: &Value| {
+            let mut value = value.clone();
+            value.as_object_mut().unwrap().remove("publisher_health");
+            for row in value["observations"].as_array_mut().unwrap() {
+                row["age_ms"] = Value::Null;
+            }
+            value
+        };
+        assert_eq!(
+            normalize(before),
+            normalize(after),
+            "publisher changed native evidence"
+        );
+    };
+
+    let initial = wait_publisher_state(&path, "publishing");
+    assert_eq!(initial["publisher_health"]["attempts"], 1);
+    assert_eq!(initial["publisher_health"]["recoveries"], 0);
+    assert!(initial["publisher_health"]["last_error"].is_null());
+    let working = report(1, "busy");
+    let original_row = wait_name(&kit, "Djinn");
+    assert!(original_row["detail"].as_str().unwrap().contains("WORKING"));
+
+    // Expire the current owner, then keep new opens busy until ingress is checked.
+    kit.providers.lock().unwrap()["_publisher_fault"] = json!("expired");
+    let reconnecting = wait_publisher_state(&path, "reconnecting");
+    assert!(matches!(
+        reconnecting["publisher_health"]["last_error"].as_str(),
+        Some("view_lease_expired" | "view_busy")
+    ));
+    assert_eq!(reconnecting["publisher_health"]["recoveries"], 0);
+    unchanged(&working, &reconnecting);
+    let idle = report(2, "idle");
+    assert_eq!(idle["publisher_health"]["state"], "reconnecting");
+    assert_eq!(idle["observations"][0]["reported_state"], "idle");
+    assert_eq!(
+        idle["observations"][0]["observation_id"],
+        working["observations"][0]["observation_id"]
+    );
+    assert!(receiver.0.try_wait().unwrap().is_none());
+
+    kit.providers.lock().unwrap()["_publisher_fault"] = Value::Null;
+    let recovered = wait_publisher_state(&path, "publishing");
+    let health = assert_public_health(&recovered);
+    assert!(health["attempts"].as_u64().unwrap() >= 2);
+    assert_eq!(health["recoveries"], 1);
+    assert!(health["last_error"].is_null());
+    unchanged(&idle, &recovered);
+    let fresh_row = wait_name(&kit, "Djinn");
+    assert_eq!(fresh_row["id"], original_row["id"]);
+    assert!(fresh_row["detail"].as_str().unwrap().contains("IDLE"));
+    {
+        let calls = kit.calls.lock().unwrap();
+        let fresh = calls
+            .iter()
+            .find(|call| {
+                call["method"] == "integration.view.replace"
+                    && call["params"]["lease"] == "queue-lease-2"
+            })
+            .expect("no fresh lease publication");
+        assert_eq!(fresh["params"]["epoch"], "queue-epoch-2");
+        assert_eq!(fresh["params"]["revision"], 1);
+        assert!(
+            fresh["params"]["items"][0]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("IDLE")
+        );
+        let first_fresh = calls
+            .iter()
+            .position(|call| call["params"]["lease"] == "queue-lease-2")
+            .unwrap();
+        assert!(
+            calls[first_fresh..]
+                .iter()
+                .all(|call| call["params"]["lease"] != "queue-lease-1")
+        );
+    }
+
+    // Another expiry forces rediscovery; its malformed descriptor is terminal.
+    kit.providers.lock().unwrap()["_publisher_fault"] = json!("bad_descriptor");
+    let failed = wait_publisher_state(&path, "failed");
+    assert_eq!(
+        failed["publisher_health"]["last_error"],
+        "integration_view_schema_error"
+    );
+    assert_eq!(failed["publisher_health"]["recoveries"], 1);
+    unchanged(&recovered, &failed);
+    let calls_at_failure = kit.calls.lock().unwrap().len();
+    kit.providers.lock().unwrap()["_publisher_fault"] = Value::Null;
+    let still_ingesting = report(3, "busy");
+    assert_eq!(
+        still_ingesting["observations"][0]["reported_state"],
+        "working"
+    );
+    assert_eq!(
+        still_ingesting["publisher_health"],
+        failed["publisher_health"]
+    );
+    let inventory = native_call(&path, agent_management::CONTRACT, "inventory", json!({}));
+    assert_eq!(inventory.as_object().unwrap().len(), 4);
+    assert!(inventory.get("publisher_health").is_none());
+    assert!(inventory["records"].as_array().unwrap().is_empty());
+    let attention = native_call(
+        &path,
+        "coven.observation-control.v1",
+        "attention.list",
+        json!({}),
+    );
+    assert_eq!(attention.as_object().unwrap().len(), 4);
+    assert!(attention.get("publisher_health").is_none());
+    thread::sleep(Duration::from_millis(600));
+    let final_read = read();
+    unchanged(&still_ingesting, &final_read);
+    assert_eq!(final_read["publisher_health"], failed["publisher_health"]);
+    assert_eq!(
+        kit.calls.lock().unwrap().len(),
+        calls_at_failure,
+        "terminal worker retried"
+    );
+    assert!(receiver.0.try_wait().unwrap().is_none());
+    assert!(!root.path().join("state/agent-management.json").exists());
+
+    drop(receiver.0.stdin.take());
+    receiver.finish();
+    assert!(!path.exists());
+    assert_eq!(kit.providers.lock().unwrap()["build"], build_before);
+    let calls = kit.calls.lock().unwrap();
+    assert!(calls.iter().all(|call| matches!(
+        call["method"].as_str(),
+        Some(
+            "session.snapshot"
+                | "integration.view.open"
+                | "integration.view.replace"
+                | "integration.view.poll"
+                | "integration.view.close"
+        )
+    )));
+    assert!(!serde_json::to_string(&*calls).unwrap().contains("PRIVATE"));
 }
 
 #[test]
@@ -1229,6 +1510,9 @@ impl Kit {
         let worker = thread::spawn(move || {
             let mut revision = 0;
             let mut selected = false;
+            let mut opens = 0;
+            let mut lease = String::from("queue-lease");
+            let mut epoch = String::from("queue-epoch");
             while !done.load(Ordering::Acquire) {
                 let (mut stream, _) = match listener.accept() {
                     Ok(value) => value,
@@ -1240,6 +1524,9 @@ impl Kit {
                 };
                 stream
                     .set_read_timeout(Some(Duration::from_secs(1)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(1)))
                     .unwrap();
                 let mut line = String::new();
                 let count = BufReader::new(stream.try_clone().unwrap())
@@ -1256,8 +1543,33 @@ impl Kit {
                 if method.starts_with("integration.view.") {
                     assert_eq!(params["source"], "queueSource2");
                     if method != "integration.view.open" {
-                        assert_eq!(params["lease"], "queue-lease");
-                        assert_eq!(params["epoch"], "queue-epoch");
+                        assert_eq!(params["lease"], lease);
+                        assert_eq!(params["epoch"], epoch);
+                    }
+                }
+                if mode == "supervised" {
+                    let fault = state.lock().unwrap()["_publisher_fault"].clone();
+                    let code = match (fault.as_str(), method) {
+                        (Some("expired"), "integration.view.open") => Some("integration_view_busy"),
+                        (
+                            Some("expired" | "bad_descriptor"),
+                            "integration.view.replace" | "integration.view.poll",
+                        ) => {
+                            state
+                                .lock()
+                                .unwrap()
+                                .as_object_mut()
+                                .unwrap()
+                                .remove("queueSource2");
+                            Some("integration_view_lease_invalid_or_expired")
+                        }
+                        _ => None,
+                    };
+                    if let Some(code) = code {
+                        let reply = json!({"id":request["id"],"error":{
+                            "code":code,"message":"PRIVATE PEER ERROR /private/path"}});
+                        let _ = writeln!(stream, "{reply}");
+                        continue;
                     }
                 }
                 if matches!(mode, "busy" | "reject_v2" | "reject_v3")
@@ -1291,7 +1603,10 @@ impl Kit {
                             reply["snapshot"]["integration_views"]["supported_versions"] =
                                 json!([1, 99]);
                         }
-                        if mode == "bad_versions" {
+                        if mode == "bad_versions"
+                            || (mode == "supervised"
+                                && state.lock().unwrap()["_publisher_fault"] == "bad_descriptor")
+                        {
                             reply["snapshot"]["integration_views"]["supported_versions"] =
                                 json!([1, 2, 2]);
                         }
@@ -1329,6 +1644,12 @@ impl Kit {
                     }
                     "integration.view.open" => {
                         revision = 0;
+                        selected = false;
+                        if mode == "supervised" {
+                            opens += 1;
+                            lease = format!("queue-lease-{opens}");
+                            epoch = format!("queue-epoch-{opens}");
+                        }
                         assert_eq!(
                             params["version"],
                             if matches!(mode, "v3" | "lost_open_v3" | "names" | "execution") {
@@ -1343,7 +1664,7 @@ impl Kit {
                         if matches!(mode, "lost_open" | "lost_open_v2" | "lost_open_v3") {
                             continue;
                         }
-                        json!({"type":"view_opened","lease":"queue-lease","epoch":"queue-epoch","revision":0,"ttl_ms":5000})
+                        json!({"type":"view_opened","lease":lease,"epoch":epoch,"revision":0,"ttl_ms":5000})
                     }
                     "integration.view.replace" => {
                         assert_eq!(params["revision"].as_u64(), Some(revision + 1));
@@ -1392,7 +1713,7 @@ impl Kit {
                             }
                         }
                         state.lock().unwrap()["queueSource2"]["items"] = params["items"].clone();
-                        json!({"type":"view_replaced","epoch":"queue-epoch","revision":revision})
+                        json!({"type":"view_replaced","epoch":epoch,"revision":revision})
                     }
                     "integration.view.poll" => {
                         if mode == "lost_poll" {
@@ -1409,14 +1730,14 @@ impl Kit {
                             selected = true;
                             json!([
                                 {"epoch":"build-epoch","revision":revision,"item_id":item},
-                                {"epoch":"queue-epoch","revision":revision-1,"item_id":item},
-                                {"epoch":"queue-epoch","revision":revision,"item_id":"agent:unknown"},
-                                {"epoch":"queue-epoch","revision":revision,"item_id":item}
+                                {"epoch":epoch,"revision":revision-1,"item_id":item},
+                                {"epoch":epoch,"revision":revision,"item_id":"agent:unknown"},
+                                {"epoch":epoch,"revision":revision,"item_id":item}
                             ])
                         } else {
                             json!([])
                         };
-                        json!({"type":"view_intents","epoch":"queue-epoch","revision":revision,"ttl_ms":5000,"intents":intents})
+                        json!({"type":"view_intents","epoch":epoch,"revision":revision,"ttl_ms":5000,"intents":intents})
                     }
                     "integration.view.close" => {
                         state

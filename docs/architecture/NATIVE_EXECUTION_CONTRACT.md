@@ -42,7 +42,10 @@ Truncation reads `Response truncated: output limit reached`. Cancellation and
 abandonment are neutral, not success. Expired/unavailable evidence is unknown.
 No prompt, answer, raw error, request/run ID or terminal identity is presented.
 
-The public closed `coven.normal-observations.v1` schema remains unchanged.
+The public observation/evidence fields of `coven.normal-observations.v1` remain
+unchanged. Normal attached receivers can additionally include the separate,
+optional [publisher health](AGENT_MANAGEMENT_CONTRACT.md#normal-publisher-health)
+object; this is not execution evidence and requires a compatible pinned client.
 Validated in-process publisher hints carry generic status/reason and monotonic
 semantic deadlines separately from current hosting deadlines. Cached publisher
 models cannot renew expired result colors merely because hosting remains current.

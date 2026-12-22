@@ -45,9 +45,36 @@ impl Drop for SocketConstructionGuard {
     }
 }
 
+thread_local! {
+    static CLASSIFY_CONNECTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Opt-in classification for the normal publisher supervisor only. Other callers
+/// retain the single-attempt transport's original error contract, including on unwind.
+pub(crate) fn with_connection_classification<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CLASSIFY_CONNECTION.with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore = Restore(CLASSIFY_CONNECTION.with(|flag| flag.replace(true)));
+    run()
+}
+
 fn io_failure(error: io::Error) -> Failure {
     Failure::new(if error.kind() == io::ErrorKind::TimedOut {
         "timeout"
+    } else if CLASSIFY_CONNECTION.with(|flag| flag.get())
+        && matches!(
+            error.kind(),
+            io::ErrorKind::NotFound
+                | io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::BrokenPipe
+        )
+    {
+        "connection_unavailable"
     } else {
         "io_error"
     })
