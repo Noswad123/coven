@@ -19,6 +19,10 @@ fn project(value: &Native, keys: &[&str]) -> WireResult<Value> {
     Ok(out)
 }
 fn result(bytes: &[u8], id: &str, kind: &str) -> WireResult<Native> {
+    result_policy(bytes, id, kind, None)
+}
+
+fn result_policy(bytes: &[u8], id: &str, kind: &str, retry: Option<&str>) -> WireResult<Native> {
     let root = crate::observation_wire::decode_native(bytes).map_err(|e| Failure::new(e.code()))?;
     if field(&root, "id")?.as_str() != Some(id) {
         return Err(schema());
@@ -40,7 +44,16 @@ fn result(bytes: &[u8], id: &str, kind: &str) -> WireResult<Native> {
         }
         // Do not expose peer-supplied messages or codes in user output.
         return Err(Failure {
-            code: "view_rejected".into(),
+            code: if retry == Some(code) {
+                match code {
+                    "integration_view_busy" => "view_busy",
+                    "integration_view_lease_invalid_or_expired" => "view_lease_expired",
+                    _ => "view_rejected",
+                }
+            } else {
+                "view_rejected"
+            }
+            .into(),
             delivery: Delivery::Rejected,
             interrupted: false,
         });
@@ -98,6 +111,69 @@ pub(crate) fn presentation_version(reply: &socket::Reply, source: &str) -> WireR
     } else {
         1
     })
+}
+
+/// Normal reconnects never take over an occupied source, even after an uncertain
+/// open. Validate the whole descriptor/version advertisement before this gate.
+pub(crate) fn normal_presentation_version(reply: &socket::Reply, source: &str) -> WireResult<u64> {
+    let version = presentation_version(reply, source)?;
+    let descriptor = descriptor(reply, source)?;
+    for entry in field(&descriptor, "sources")?
+        .as_array()
+        .ok_or_else(schema)?
+    {
+        if field(entry, "id")?.as_str() == Some(source)
+            && !matches!(field(entry, "epoch")?, Native::Null)
+        {
+            return Err(Failure::new("view_busy"));
+        }
+    }
+    Ok(version)
+}
+
+pub(crate) fn normal_opened(bytes: &[u8], id: &str) -> WireResult<Value> {
+    result_policy(bytes, id, "view_opened", Some("integration_view_busy"))?;
+    opened(bytes, id)
+}
+
+pub(crate) fn normal_replaced(
+    bytes: &[u8],
+    id: &str,
+    epoch: &str,
+    revision: u64,
+) -> WireResult<Value> {
+    result_policy(
+        bytes,
+        id,
+        "view_replaced",
+        Some("integration_view_lease_invalid_or_expired"),
+    )?;
+    replaced(bytes, id, epoch, revision)
+}
+
+pub(crate) fn normal_polled(
+    bytes: &[u8],
+    id: &str,
+    epoch: &str,
+    revision: u64,
+) -> WireResult<Value> {
+    result_policy(
+        bytes,
+        id,
+        "view_intents",
+        Some("integration_view_lease_invalid_or_expired"),
+    )?;
+    polled(bytes, id, epoch, revision)
+}
+
+pub(crate) fn normal_closed(bytes: &[u8], id: &str) -> WireResult<Value> {
+    result_policy(
+        bytes,
+        id,
+        "view_closed",
+        Some("integration_view_lease_invalid_or_expired"),
+    )?;
+    closed(bytes, id)
 }
 
 fn descriptor(reply: &socket::Reply, source: &str) -> WireResult<Native> {
