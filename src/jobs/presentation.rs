@@ -39,6 +39,44 @@ fn label(value: &Value) -> String {
     inline(value.as_str().unwrap_or("not recorded"), INLINE_LIMIT)
 }
 
+fn input_context_note(record: &Value) -> String {
+    let Some(context) = record
+        .get("input_context")
+        .filter(|value| value.is_object())
+    else {
+        return String::new();
+    };
+    let bytes = context["source_answer_bytes"]
+        .as_u64()
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "unknown".into());
+    let mut text = format!(
+        "\nSaved input: {}; recorded status: {}; source answer: {bytes} bytes (untrusted data, not a resume or execution parent).\nCaptured answer SHA-256: {}",
+        label(&context["source_job_id"]),
+        label(&context["source_recorded_status"]),
+        label(&context["source_answer_sha256"]),
+    );
+    if context["source_partial"].as_bool() == Some(true)
+        || !matches!(
+            context["source_recorded_status"].as_str(),
+            Some("process_succeeded" | "managed_completed")
+        )
+    {
+        text.push_str(
+            "\nWarning: saved input is partial or from a non-successful source and is unverified.",
+        );
+    }
+    text
+}
+
+fn inline_privacy_note(record: &Value) -> &'static str {
+    if record["task_input"]["kind"].as_str() == Some("inline") {
+        "\nInline input may be visible in process arguments and shell history; use --prompt-file to avoid that exposure."
+    } else {
+        ""
+    }
+}
+
 fn retained_footer(report: &RunReport) -> String {
     let (answer, directory) = match &report.location {
         Some(directory) => (
@@ -54,7 +92,8 @@ fn retained_footer(report: &RunReport) -> String {
         ),
     };
     format!(
-        "\n\nRetained answer: {answer}\nJob directory: {directory}\nTask verification: not performed."
+        "\n\nRetained answer: {answer}\nJob directory: {directory}{}\nTask verification: not performed.",
+        input_context_note(&report.summary)
     )
 }
 
@@ -68,8 +107,10 @@ pub fn render_human(report: &RunReport) -> String {
     let agent = label(&record["agent"]);
     let workspace = label(&record["workspace"]);
     if record["status"].as_str() == Some("preflight") {
+        let context = input_context_note(record);
+        let inline_privacy = inline_privacy_note(record);
         return format!(
-            "Dry run: {agent}\nExecutable: {}\nWorkspace: {workspace}\nPrompt: {} bytes\nLimits: {}s timeout; {} bytes captured output\nNo agent started; no job data created.\nNot a sandbox: a real run may use paid providers, network and credentials, and modify files.\nTask verification: not performed.",
+            "Dry run: {agent}\nExecutable: {}\nWorkspace: {workspace}\nPrompt: {} bytes{context}{inline_privacy}\nLimits: {}s timeout; {} bytes captured output\nNo agent started; no job data created.\nNot a sandbox: a real run may use paid providers, network and credentials, and modify files.\nTask verification: not performed.",
             label(&record["executable"]),
             record["prompt"]["bytes"]
                 .as_u64()
@@ -138,6 +179,14 @@ pub fn render_human(report: &RunReport) -> String {
 
 fn render_managed_human(report: &RunReport) -> String {
     let record = &report.summary;
+    let implement_review = record["workflow"]["kind"].as_str() == Some("implement_review_v1");
+    let review_only = record["workflow"]["kind"].as_str() == Some("review_changes_v1");
+    let review_report = implement_review || review_only;
+    let unsupported = record["workflow"].get("kind").is_some()
+        && !matches!(
+            record["workflow"]["kind"].as_str(),
+            Some("implement_review_v1" | "review_changes_v1" | "two_contributors_synthesis_v1")
+        );
     let seconds = record["limits"]["timeout_seconds"]
         .as_u64()
         .map(|n| n.to_string())
@@ -146,18 +195,47 @@ fn render_managed_human(report: &RunReport) -> String {
         .as_u64()
         .map(|n| n.to_string())
         .unwrap_or_else(|| "not recorded".into());
-    let limits = format!(
-        "Whole-run deadline: {seconds}s; captured output cap per leaf: {bytes} bytes.\nManaged task: 8 KiB; each contribution/synthesis answer: 24 KiB; generated prompt: 64 KiB.",
-    );
-    let caution = "Shared workspace: read-only work is requested, not enforced; no automatic merge.\nNot a sandbox or a provider-call cap; backends may delegate.";
+    let limits = if review_only {
+        format!(
+            "Whole-run deadline: {seconds}s; captured output cap per leaf: {bytes} bytes.\nAssembled task: 8 KiB; reviewer report: 24 KiB; generated prompt: 64 KiB.\nExisting change bundle including manifest: 24 KiB total, at most 32 paths."
+        )
+    } else if implement_review {
+        format!(
+            "Whole-run deadline: {seconds}s; captured output cap per leaf: {bytes} bytes.\nAssembled task: 8 KiB; each implementer/reviewer report: 24 KiB; generated prompt: 64 KiB.\nActual change bundle including manifest: 24 KiB total, at most 32 paths."
+        )
+    } else {
+        format!(
+            "Whole-run deadline: {seconds}s; captured output cap per leaf: {bytes} bytes.\nManaged task: 8 KiB; each contribution/synthesis answer: 24 KiB; generated prompt: 64 KiB.",
+        )
+    };
+    let caution = if review_only {
+        "No implementer is run. Reviewer read-only work is requested, not enforced; this is not a sandbox.\nIgnored, outside-workspace and transient changes are not covered. No automatic fixes, retries, acceptance, commits, merge or push; later drift is reported without attribution or reset."
+    } else if implement_review {
+        "Implementation may change the shared workspace. Reviewer read-only work is requested, not enforced; this is not a sandbox.\nNo automatic fixes, retries, commits, merge or push; direct-job limits are not provider-call caps."
+    } else {
+        "Shared workspace: read-only work is requested, not enforced; no automatic merge.\nNot a sandbox or a provider-call cap; backends may delegate."
+    };
     if record["status"].as_str() == Some("preflight") {
+        let context = input_context_note(record);
+        let inline_privacy = inline_privacy_note(record);
+        let plan = if unsupported {
+            "Unsupported workflow kind; no execution plan can be inferred from this metadata."
+        } else if review_only {
+            "One fresh reviewer of the full existing staged/unstaged/nonignored untracked capture; at most 1 direct agent job.\nRequires existing dirty changes at the canonical Git toplevel with an existing HEAD, a supported nonsparse/non-unmerged index without submodules or filters, and a job store outside the repository.\nCapture is prepared read-only before allocation, including dry-run; no supported changes is refused. Reviewer receives original task and workspace changes, not an implementation report.\nReview completion means a report was generated, not acceptance or correctness."
+        } else if implement_review {
+            "Implementer, then automatic fresh review; up to 2 direct agent jobs, serial.\nRequires a clean Git toplevel with existing HEAD; nonignored untracked dirt, sparse/unmerged state and submodules are unsupported; job store must be outside the repository.\nActual captured staged/unstaged/untracked changes plus manifest: 24 KiB total, at most 32 paths. Reviewer receives that capture and the implementer report, not a resumed session.\nReview completion means a report was generated, not acceptance or correctness."
+        } else {
+            "2 parallel contributors, then 1 synthesis; up to 3 direct agent jobs."
+        };
         return format!(
-            "Managed run dry run\nWorkspace: {}\nSelected agent: {}\nPlan: 2 parallel contributors, then 1 synthesis; up to 3 direct agent jobs.\n{limits}\n{caution}\nNo agent started; no job data created.\nTask verification: not performed.",
+            "Managed run dry run\nWorkspace: {}\nSelected agent: {}\nPlan: {plan}\n{limits}{context}{inline_privacy}\n{caution}\nNo agent started; no job data created.\nTask verification: not performed.",
             label(&record["workspace"]),
             label(&record["agent"]),
         );
     }
     let status = match record["status"].as_str() {
+        _ if unsupported => "unsupported managed workflow kind (record data only)",
+        Some("managed_completed") if review_report => "review completed; not accepted or verified",
         Some("managed_completed") => "managed workflow completed",
         Some("managed_partial") => "managed workflow partial",
         Some("managed_cancelled") => "managed workflow cancelled",
@@ -182,12 +260,27 @@ fn render_managed_human(report: &RunReport) -> String {
         text.push_str(&format!("\nWorkflow reason: {}", inline(reason, 256)));
     }
     if let Some(roles) = record["workflow"]["roles"].as_array() {
-        text.push_str("\nRoles (recorded, not a live check):");
-        for role in roles.iter().take(3) {
+        text.push_str(if review_report {
+            "\nRoles (recorded process/report checks, not acceptance or verification):"
+        } else {
+            "\nRoles (recorded, not a live check):"
+        });
+        for role in roles.iter().take(if review_only {
+            1
+        } else if implement_review {
+            2
+        } else {
+            3
+        }) {
+            let role_status = if review_report && role["status"] == "accepted" {
+                "report captured (process/data checks only)".to_owned()
+            } else {
+                label(&role["status"])
+            };
             text.push_str(&format!(
                 "\n- {}: {}; job {}",
                 label(&role["role"]),
-                label(&role["status"]),
+                role_status,
                 label(&role["job_id"]),
             ));
         }
@@ -202,7 +295,13 @@ fn render_managed_human(report: &RunReport) -> String {
             if record["status"].as_str() == Some("managed_completed")
                 && record["answer"]["partial"].as_bool() != Some(true)
             {
-                "\n\nManaged synthesis answer:\n"
+                if unsupported {
+                    "\n\nRecorded answer (unsupported workflow kind):\n"
+                } else if review_report {
+                    "\n\nReview report (not acceptance or verification):\n"
+                } else {
+                    "\n\nManaged synthesis answer:\n"
+                }
             } else {
                 "\n\nPartial managed answer (workflow incomplete):\n"
             },
@@ -303,6 +402,14 @@ pub fn render_children_human(record: &Value) -> String {
                 Some("recorded_running") => "recorded running (not a live check)",
                 Some("process_succeeded") => "process succeeded",
                 Some("not_completed") => "not completed",
+                Some("managed_completed")
+                    if matches!(
+                        row["workflow"]["kind"].as_str(),
+                        Some("implement_review_v1" | "review_changes_v1")
+                    ) =>
+                {
+                    "review completed; not accepted or verified"
+                }
                 Some("managed_completed") => "managed workflow completed",
                 Some("managed_partial") => "managed workflow partial",
                 Some("managed_cancelled") => "managed workflow cancelled",
@@ -373,13 +480,27 @@ pub fn render_list_human(record: &Value) -> String {
             "bounded/incomplete namespace scan"
         },
     );
+    let owner_column = record["jobs"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|row| row.get("owner").is_some()));
     if let Some(rows) = record["jobs"].as_array().filter(|rows| !rows.is_empty()) {
         text.push_str("\n\nID | Recorded status | Created (unix s) | Duration | Agent | Model | Workspace (data) | Parent | Diagnostic");
+        if owner_column {
+            text.push_str(" | Owner (Coven runtime)");
+        }
         for row in rows.iter().take(256) {
             let status = match row["status"].as_str() {
                 Some("recorded_running") => "recorded running (not live)",
                 Some("process_succeeded") => "process succeeded",
                 Some("not_completed") => "not completed",
+                Some("managed_completed")
+                    if matches!(
+                        row["workflow_kind"].as_str(),
+                        Some("implement_review_v1" | "review_changes_v1")
+                    ) =>
+                {
+                    "review completed; not accepted or verified"
+                }
                 Some("managed_completed") => "managed workflow completed",
                 Some("managed_partial") => "managed workflow partial",
                 Some("managed_cancelled") => "managed workflow cancelled",
@@ -403,6 +524,22 @@ pub fn render_list_human(record: &Value) -> String {
                 cell(&row["parent_id"]),
                 cell(&row["diagnostic"]),
             ));
+            if owner_column {
+                let owner = &row["owner"];
+                text.push_str(&format!(
+                    " | {}",
+                    inline(owner["owner_state"].as_str().unwrap_or("not checked"), 256)
+                ));
+                if let Some(phase) = owner["live_owner_phase"].as_str() {
+                    text.push_str(&format!(": {}", inline(phase, 256)));
+                }
+                if let Some(effective) = row["effective_status"].as_str() {
+                    text.push_str(&format!("; effective: {}", inline(effective, 256)));
+                }
+                if let Some(reason) = owner["reason"].as_str() {
+                    text.push_str(&format!(" ({})", inline(reason, 256)));
+                }
+            }
         }
     } else {
         text.push_str(
@@ -426,7 +563,54 @@ pub fn render_list_human(record: &Value) -> String {
         }
     }
     text.push_str("\n\nRecorded states are not liveness checks; associations are unauthenticated data.\nTask verification: not performed.");
+    if owner_column {
+        text.push_str(
+            "\nOwner observations concern the Coven runtime, not backend or task liveness.",
+        );
+    }
     text
+}
+
+fn owner_record_fields(record: &Value) -> String {
+    let mut text = format!(
+        "Job ID: {}\nRecorded status: {}\nOwner state: {}\nLive owner phase: {}\nEffective status: {}\nSource: {}",
+        label(&record["job_id"]),
+        label(&record["recorded_status"]),
+        label(&record["owner_state"]),
+        label(&record["live_owner_phase"]),
+        label(&record["effective_status"]),
+        label(&record["source"]),
+    );
+    if let Some(diagnostic) = record["diagnostic"].as_str() {
+        text.push_str(&format!("\nDiagnostic: {}", inline(diagnostic, 256)));
+    }
+    if let Some(diagnostic) = record["inspection"]["metadata_diagnostic"].as_str() {
+        text.push_str(&format!(
+            "\nMetadata diagnostic: {}",
+            inline(diagnostic, 256)
+        ));
+    }
+    text
+}
+
+pub fn render_status_human(record: &Value) -> String {
+    format!(
+        "Job status\n{}\n\nOwner observations concern the Coven runtime, not backend or task liveness.\nTask verification: not performed.",
+        owner_record_fields(record)
+    )
+}
+
+pub fn render_cancel_human(record: &Value) -> String {
+    let requested = match record["cancel_requested"].as_bool() {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "not confirmed",
+    };
+    format!(
+        "Job cancel request\nReceipt outcome: {}\nCancel requested: {requested}\n{}\n\nA request receipt does not confirm process termination.\nRemote cancellation and backend/server quiescence are not confirmed.\nOwner observations concern the Coven runtime, not backend or task liveness.\nTask verification: not performed.",
+        label(&record["outcome"]),
+        owner_record_fields(record),
+    )
 }
 
 /// Migration report contract: root/workspace/dry_run, entries of id/status/diagnostic,
@@ -731,6 +915,84 @@ mod tests {
     }
 
     #[test]
+    fn owner_column_is_separate_from_recorded_status_and_backend_liveness() {
+        let record = json!({"root":"/jobs", "observed_total":2, "has_more":false,
+        "coverage":{"complete":true}, "inspection":{"suggested_exit_code":0},
+        "jobs":[
+            {"id":"job-a", "status":"recorded_running", "recorded_status":"running",
+                "effective_status":"running", "owner":{"owner_state":"confirmed", "live_owner_phase":"running"}},
+            {"id":"job-b", "status":"recorded_running", "recorded_status":"running",
+                "effective_status":"interrupted_or_unknown", "owner":{"owner_state":"not_probed", "reason":"budget"}}
+        ]});
+        let original = record.clone();
+        let text = render_list_human(&record);
+        assert!(text.contains("Owner (Coven runtime)"));
+        assert_eq!(text.matches("recorded running (not live)").count(), 2);
+        assert!(text.contains("confirmed: running; effective: running"));
+        assert!(text.contains("not_probed; effective: interrupted_or_unknown (budget)"));
+        assert!(text.contains("not backend or task liveness"));
+        assert_eq!(record, original);
+    }
+
+    #[test]
+    fn status_distinguishes_stale_metadata_from_confirmed_runtime_phase() {
+        let mut record = json!({"contract":"coven.job-status.v1", "job_id":"job-a",
+            "recorded_status":"running", "live_owner_phase":null,
+            "effective_status":"interrupted_or_unknown", "source":"recorded_metadata",
+            "owner_state":"unconfirmed", "diagnostic":"job_control_unconfirmed",
+            "inspection":{"suggested_exit_code":1}, "provider_error":"private-provider-error",
+            "answer":"private-answer", "pid":123});
+        let text = render_status_human(&record);
+        assert!(text.contains("Recorded status: running"));
+        assert!(text.contains("Owner state: unconfirmed"));
+        assert!(text.contains("Effective status: interrupted_or_unknown"));
+        assert!(!text.contains("private-provider-error"));
+        assert!(!text.contains("private-answer"));
+        assert!(!text.contains("123"));
+        assert!(!text.contains("dead"));
+        record["owner_state"] = json!("confirmed");
+        record["live_owner_phase"] = json!("finalizing");
+        record["effective_status"] = json!("finalizing");
+        record["source"] = json!("live_owner");
+        record["diagnostic"] = json!("bad\x1b\r\u{202e}record");
+        let original = record.clone();
+        let text = render_status_human(&record);
+        assert!(text.contains("Live owner phase: finalizing"));
+        assert!(text.contains("bad\\u{1b}\\r\\u{202e}record"));
+        assert!(!text.contains('\x1b'));
+        assert!(text.ends_with("Task verification: not performed."));
+        assert_eq!(record, original);
+    }
+
+    #[test]
+    fn cancel_receipts_never_claim_confirmed_termination_or_remote_cancellation() {
+        for outcome in [
+            "requested",
+            "already_requested",
+            "already_stopping",
+            "already_finishing",
+            "already_recorded_terminal",
+            "owner_unconfirmed",
+        ] {
+            let record = json!({"contract":"coven.job-cancel.v1", "job_id":"job-a", "outcome":outcome,
+                "cancel_requested":matches!(outcome, "requested" | "already_requested"),
+                "termination_confirmed":false, "remote_cancellation_confirmed":false,
+                "recorded_status":"running", "owner_state":"unconfirmed",
+                "effective_status":"interrupted_or_unknown"});
+            let text = render_cancel_human(&record);
+            assert!(text.contains(&format!("Receipt outcome: {outcome}")));
+            assert!(text.contains("does not confirm process termination"));
+            assert!(
+                text.contains(
+                    "Remote cancellation and backend/server quiescence are not confirmed"
+                )
+            );
+            assert!(!text.contains("successfully cancelled"));
+            assert!(!text.ends_with('\n'));
+        }
+    }
+
+    #[test]
     fn migration_report_distinguishes_preview_classifications_and_query_health() {
         let record = json!({"contract": "coven.job-migration.v1", "root": "/data/coven/jobs", "workspace": "/project", "dry_run": true, "applied": false,
             "counts": {"planned": 1, "migrated": 0, "already_present": 1, "conflict": 1, "failed": 0, "skipped": 0, "partial": 1},
@@ -770,6 +1032,106 @@ mod tests {
         assert!(!text.contains("Retained answer:"));
     }
 
+    #[test]
+    fn inline_preview_explains_argv_privacy_without_body_or_normal_output_changes() {
+        for mut report in [report("preflight", None), managed_report("preflight", None)] {
+            report.summary["task_input"] = json!({"kind":"inline", "command_line_visible":true});
+            let text = render_human(&report);
+            assert!(
+                text.contains("Inline input may be visible in process arguments and shell history")
+            );
+            assert!(text.contains("use --prompt-file to avoid that exposure"));
+            assert!(text.contains("No agent started; no job data created"));
+            assert!(report.summary["task_input"].get("text").is_none());
+        }
+        let mut completed = report("process_succeeded", Some("actual answer\n"));
+        let before = render_human(&completed);
+        completed.summary["task_input"] = json!({"kind":"inline", "command_line_visible":true});
+        assert_eq!(render_human(&completed), before);
+    }
+
+    #[test]
+    fn context_preview_and_results_show_only_sanitized_metadata_not_source_bodies() {
+        let metadata = json!({
+            "contract":"coven.job-input-context.v1", "source_job_id":"job-source\x1b\u{202e}",
+            "source_recorded_status":"not_completed", "source_partial":true,
+            "source_answer_bytes":13000, "trust":"untrusted_saved_answer",
+            "source_answer_sha256":"a".repeat(64),
+            "source_answer":"PRIVATE_SOURCE_BODY", "control":{"instance_id":"PRIVATE_SOURCE_CONTROL"}
+        });
+        for mut report in [
+            report("preflight", None),
+            managed_report("preflight", None),
+            report("process_succeeded", Some("NEW_ANSWER_ONLY")),
+            managed_report("managed_completed", Some("NEW_ANSWER_ONLY")),
+        ] {
+            report.summary["input_context"] = metadata.clone();
+            let original = report.summary.clone();
+            let text = render_human(&report);
+            assert!(text.contains("Saved input: job-source\\u{1b}\\u{202e}"));
+            assert!(text.contains("recorded status: not_completed; source answer: 13000 bytes"));
+            assert!(text.contains(&format!("Captured answer SHA-256: {}", "a".repeat(64))));
+            assert!(text.contains("untrusted data, not a resume or execution parent"));
+            assert!(text.contains(
+                "saved input is partial or from a non-successful source and is unverified"
+            ));
+            assert!(!text.contains("PRIVATE_SOURCE_BODY"));
+            assert!(!text.contains("PRIVATE_SOURCE_CONTROL"));
+            assert!(!text.contains('\x1b'));
+            if report.answer.is_some() {
+                assert!(text.contains("NEW_ANSWER_ONLY"));
+            }
+            assert_eq!(report.summary, original);
+        }
+    }
+
+    #[test]
+    fn captured_answer_digest_distinguishes_otherwise_identical_leaf_and_managed_previews() {
+        for mut preview in [report("preflight", None), managed_report("preflight", None)] {
+            preview.summary["input_context"] = json!({
+                "source_job_id":"job-source", "source_recorded_status":"process_succeeded",
+                "source_answer_bytes":12, "source_partial":false, "trust":"untrusted_saved_answer",
+                "source_answer_sha256":"a".repeat(64),
+                "source_answer":"PRIVATE_SOURCE_BODY", "control":{"instance_id":"PRIVATE_SOURCE_CONTROL"}
+            });
+            let first = render_human(&preview);
+            preview.summary["input_context"]["source_answer_sha256"] = json!("b".repeat(64));
+            let second = render_human(&preview);
+            assert_ne!(first, second);
+            assert!(first.contains(&format!("Captured answer SHA-256: {}", "a".repeat(64))));
+            assert!(second.contains(&format!("Captured answer SHA-256: {}", "b".repeat(64))));
+            for text in [&first, &second] {
+                assert!(text.contains("untrusted data"));
+                assert!(!text.contains("PRIVATE_SOURCE_BODY"));
+                assert!(!text.contains("PRIVATE_SOURCE_CONTROL"));
+                assert!(!text.contains('\x1b'));
+            }
+            preview.summary["input_context"]["source_answer_sha256"] =
+                json!("digest\x1b\r\u{202e}");
+            let original = preview.summary.clone();
+            let escaped = render_human(&preview);
+            assert!(escaped.contains("Captured answer SHA-256: digest\\u{1b}\\r\\u{202e}"));
+            assert!(!escaped.contains('\x1b'));
+            assert!(!escaped.contains('\r'));
+            assert!(!escaped.contains('\u{202e}'));
+            assert_eq!(preview.summary, original);
+        }
+    }
+
+    #[test]
+    fn successful_saved_input_is_still_untrusted_without_a_partial_warning() {
+        let mut report = report("preflight", None);
+        let without_context = render_human(&report);
+        assert!(!without_context.contains("Saved input:"));
+        report.summary["input_context"] = json!({
+            "source_job_id":"job-source", "source_recorded_status":"process_succeeded",
+            "source_partial":false, "source_answer_bytes":12, "trust":"untrusted_saved_answer"
+        });
+        let text = render_human(&report);
+        assert!(text.contains("untrusted data"));
+        assert!(!text.contains("Warning: saved input is partial"));
+    }
+
     fn managed_report(status: &str, answer: Option<&str>) -> RunReport {
         let mut report = report(status, answer);
         report.summary["record_kind"] = json!("managed_run");
@@ -793,6 +1155,100 @@ mod tests {
         report.summary["coordinator"] =
             json!({"outcome": if status == "managed_completed" { "completed" } else { "error" }});
         report
+    }
+
+    fn review_report(status: &str, answer: Option<&str>) -> RunReport {
+        let mut report = managed_report(status, answer);
+        report.summary["workflow"]["kind"] = json!("implement_review_v1");
+        report.summary["workflow"]["workers"] = json!(1);
+        report.summary["workflow"]["max_direct_agent_jobs"] = json!(2);
+        report.summary["workflow"]["roles"] = json!([
+            {"role":"implementer","status":"accepted","job_id":"job-implementation"},
+            {"role":"reviewer","status":"accepted","job_id":"job-review"}
+        ]);
+        report
+    }
+
+    #[test]
+    fn implement_review_preview_describes_serial_changes_and_read_only_request_not_acceptance() {
+        let text = render_human(&review_report("preflight", None));
+        assert!(text.contains(
+            "Implementer, then automatic fresh review; up to 2 direct agent jobs, serial"
+        ));
+        assert!(text.contains("clean Git toplevel with existing HEAD"));
+        assert!(text.contains("job store must be outside the repository"));
+        assert!(
+            text.contains(
+                "Actual change bundle including manifest: 24 KiB total, at most 32 paths"
+            )
+        );
+        assert!(text.contains("each implementer/reviewer report: 24 KiB"));
+        assert!(text.contains("Reviewer read-only work is requested, not enforced"));
+        assert!(text.contains("No automatic fixes, retries, commits, merge or push"));
+        assert!(text.contains("No agent started; no job data created"));
+        assert!(!text.contains("2 parallel contributors"));
+        assert!(!text.contains("contribution/synthesis answer"));
+    }
+
+    #[test]
+    fn generated_review_report_and_findings_are_not_task_acceptance_or_correctness() {
+        let completed = review_report(
+            "managed_completed",
+            Some("BLOCKER: implementation is incorrect.\nRequest changes."),
+        );
+        let text = render_human(&completed);
+        assert!(text.contains("Status: review completed; not accepted or verified"));
+        assert!(text.contains("Review report (not acceptance or verification):"));
+        assert!(text.contains("BLOCKER: implementation is incorrect"));
+        assert!(text.contains("reviewer: report captured (process/data checks only)"));
+        assert!(!text.contains("Managed synthesis answer"));
+        assert!(!text.contains("Model:"));
+        assert!(text.ends_with("Task verification: not performed."));
+        let mut partial = review_report("managed_partial", Some("Partial review context"));
+        partial.summary["workflow"]["reason"] = json!("head_changed\x1b\r\u{202e}");
+        let text = render_human(&partial);
+        assert!(text.contains("head_changed\\u{1b}\\r\\u{202e}"));
+        assert!(text.contains("Partial managed answer (workflow incomplete)"));
+        assert!(!text.contains('\x1b'));
+        let mut unknown = completed;
+        unknown.summary["workflow"]["kind"] = json!("unknown_v1");
+        assert!(render_human(&unknown).contains("unsupported managed workflow kind"));
+    }
+
+    #[test]
+    fn review_only_preview_and_report_accept_dirty_input_without_implementation_or_acceptance_claims()
+     {
+        let mut preview = review_report("preflight", None);
+        preview.summary["workflow"]["kind"] = json!("review_changes_v1");
+        preview.summary["workflow"]["max_direct_agent_jobs"] = json!(1);
+        preview.summary["workflow"]["roles"] = json!([{"role":"reviewer","status":"planned"}]);
+        preview.summary["workflow"]["handoff"] =
+            json!({"private_body":"PRIVATE_CHANGE_BUNDLE", "paths":["PRIVATE_PATH_LIST"]});
+        preview.summary["baseline"] = json!({"observed_initial_clean":false});
+        let text = render_human(&preview);
+        assert!(text.contains("One fresh reviewer"));
+        assert!(text.contains("at most 1 direct agent job"));
+        assert!(text.contains("Requires existing dirty changes"));
+        assert!(!text.contains("Requires a clean Git"));
+        assert!(text.contains("no supported changes is refused"));
+        assert!(text.contains("No implementer is run"));
+        assert!(text.contains("Ignored, outside-workspace and transient changes are not covered"));
+        assert!(!text.contains("PRIVATE_CHANGE_BUNDLE"));
+        assert!(!text.contains("PRIVATE_PATH_LIST"));
+        assert!(text.contains("No agent started; no job data created"));
+        preview.summary["status"] = json!("managed_completed");
+        preview.summary["workflow"]["status"] = json!("completed");
+        preview.summary["workflow"]["roles"][0]["status"] = json!("accepted");
+        preview.summary["coordinator"]["outcome"] = json!("completed");
+        preview.summary["answer"]["partial"] = json!(false);
+        preview.answer = Some("BLOCKER: existing change needs fixes.\n".into());
+        let text = render_human(&preview);
+        assert!(text.contains("review completed; not accepted or verified"));
+        assert!(text.contains("Review report (not acceptance or verification):"));
+        assert!(text.contains("BLOCKER: existing change needs fixes"));
+        assert!(!text.contains("Managed synthesis answer"));
+        assert!(!text.contains("- implementer:"));
+        assert!(text.ends_with("Task verification: not performed."));
     }
 
     #[test]

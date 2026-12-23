@@ -20,9 +20,10 @@ does not approve the work or change task status.
 ## Native agents, observation and browser access
 
 - [Foreground jobs](FOREGROUND_JOBS.md) — Djinn by default, optional OpenCode,
-  optional two-contributor/synthesis workflow, `--dry-run` preview and child inspection (Linux).
+  saved-answer follow-ups, research synthesis or explicit implementation/automatic
+  review and review-only existing changes, with `--dry-run` previews (Linux).
 - [Job history](JOB_HISTORY.md) — central persistent storage, list/show/open by ID,
-  and explicit preview-first migration of project-local histories.
+  owner status/cooperative cancel, and preview-first migration of project-local histories.
 - [Coven Web](COVEN_WEB.md) — browser cards, bound conversations, follow-ups,
   requests, alerts and stale/uncertain states.
 - [Normal agent workflow](NORMAL_AGENT_WORKFLOW.md) — opt-in native-agent invocation

@@ -6,6 +6,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
+mod context_input;
+#[cfg(target_os = "linux")]
+mod control;
+#[cfg(target_os = "linux")]
+mod implement_review;
+#[cfg(target_os = "linux")]
 mod lineage;
 #[cfg(target_os = "linux")]
 mod managed;
@@ -13,10 +19,14 @@ mod managed;
 mod managed_process;
 mod presentation;
 #[cfg(target_os = "linux")]
+mod review_changes;
+#[cfg(target_os = "linux")]
 mod store;
+#[cfg(target_os = "linux")]
+mod workspace_changes;
 pub use presentation::{
-    StderrProgress, render_children_human, render_human, render_lineage_warning, render_list_human,
-    render_migration_human,
+    StderrProgress, render_cancel_human, render_children_human, render_human,
+    render_lineage_warning, render_list_human, render_migration_human, render_status_human,
 };
 
 /// Optional, unauthenticated association data inherited at the CLI run boundary.
@@ -63,11 +73,19 @@ impl Agent {
     }
 }
 
+#[derive(Clone)]
+pub enum TaskInput {
+    File(PathBuf),
+    Inline(String),
+}
+
 pub struct RunOptions {
     pub workspace: PathBuf,
     /// Explicit selected data root; library runs never select a global store implicitly.
     pub store_root: PathBuf,
-    pub prompt_file: PathBuf,
+    pub task: TaskInput,
+    /// Saved answer data for a fresh job, never a parent/session/authority selection.
+    pub from_job: Option<String>,
     pub agent: Agent,
     /// Explicit library/test override; normal CLI calls resolve the agent on PATH.
     pub executable: Option<PathBuf>,
@@ -144,6 +162,60 @@ pub fn run_managed(options: &ManagedRunOptions) -> Result<RunReport> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = options;
+        Err(Error("jobs_require_linux"))
+    }
+}
+
+pub fn run_implement_review(options: &ManagedRunOptions) -> Result<RunReport> {
+    #[cfg(target_os = "linux")]
+    {
+        implement_review::run(options, None)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = options;
+        Err(Error("jobs_require_linux"))
+    }
+}
+
+pub fn run_implement_review_with_progress(
+    options: &ManagedRunOptions,
+    observer: &mut dyn FnMut(Progress),
+) -> Result<RunReport> {
+    #[cfg(target_os = "linux")]
+    {
+        implement_review::run(options, Some(observer))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (options, observer);
+        Err(Error("jobs_require_linux"))
+    }
+}
+
+pub fn run_review(options: &ManagedRunOptions) -> Result<RunReport> {
+    #[cfg(target_os = "linux")]
+    {
+        review_changes::run(options, None)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = options;
+        Err(Error("jobs_require_linux"))
+    }
+}
+
+pub fn run_review_with_progress(
+    options: &ManagedRunOptions,
+    observer: &mut dyn FnMut(Progress),
+) -> Result<RunReport> {
+    #[cfg(target_os = "linux")]
+    {
+        review_changes::run(options, Some(observer))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (options, observer);
         Err(Error("jobs_require_linux"))
     }
 }
@@ -263,6 +335,40 @@ pub fn list_in(store_root: &Path, limit: usize) -> Result<Value> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (store_root, limit);
+        Err(Error("jobs_require_linux"))
+    }
+}
+
+/// Probe the actual owner separately from the retained record; never inject into show.
+pub fn status_in(store_root: &Path, id: &str) -> Result<Value> {
+    #[cfg(target_os = "linux")]
+    {
+        control::status(
+            &store::JobStore::from_root(store_root)?,
+            id,
+            Duration::from_secs(1),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (store_root, id);
+        Err(Error("jobs_require_linux"))
+    }
+}
+
+/// Request cancellation from the owning runtime, never by a recorded PID.
+pub fn cancel_in(store_root: &Path, id: &str) -> Result<Value> {
+    #[cfg(target_os = "linux")]
+    {
+        control::cancel(
+            &store::JobStore::from_root(store_root)?,
+            id,
+            Duration::from_secs(1),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (store_root, id);
         Err(Error("jobs_require_linux"))
     }
 }
@@ -601,6 +707,23 @@ mod linux {
         Ok(bytes)
     }
 
+    fn read_task(task: &TaskInput) -> Result<Vec<u8>> {
+        let bytes = match task {
+            TaskInput::File(path) => read_prompt(path)?,
+            TaskInput::Inline(text) => {
+                if text.len() > PROMPT_LIMIT {
+                    return Err(Error("job_inline_prompt_too_large"));
+                }
+                text.as_bytes().to_vec()
+            }
+        };
+        let text = std::str::from_utf8(&bytes).map_err(|_| Error("job_prompt_not_utf8"))?;
+        if text.trim().is_empty() {
+            return Err(Error("job_prompt_blank"));
+        }
+        Ok(bytes)
+    }
+
     pub(super) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
         let mut file = OpenOptions::new()
             .write(true)
@@ -640,6 +763,7 @@ mod linux {
         pub prompt: Vec<u8>,
         pub summary: Value,
         pub lineage_plan: lineage::Plan,
+        pub input_context: Option<context_input::Snapshot>,
     }
 
     pub(super) fn prepare(options: &RunOptions) -> Result<Prepared> {
@@ -667,17 +791,21 @@ mod linux {
         if !identity.is_file() || identity.mode() & 0o111 == 0 {
             return Err(Error("job_executable_not_regular_executable"));
         }
-        let prompt = read_prompt(&options.prompt_file)?;
-        let text = std::str::from_utf8(&prompt).map_err(|_| Error("job_prompt_not_utf8"))?;
-        if text.trim().is_empty() {
-            return Err(Error("job_prompt_blank"));
-        }
-        let store_root = store::JobStore::from_root(&options.store_root)?
-            .root()
-            .to_path_buf();
+        let prompt = read_task(&options.task)?;
+        let selected_store = store::JobStore::from_root(&options.store_root)?;
+        let store_root = selected_store.root().to_path_buf();
         if store_root.to_str().is_none() {
             return Err(Error::non_unicode_operand());
         }
+        let input_context = options
+            .from_job
+            .as_deref()
+            .map(|id| context_input::prepare(&selected_store, id, &prompt))
+            .transpose()?;
+        let prompt = match &input_context {
+            Some(snapshot) => snapshot.effective_prompt.clone(),
+            None => prompt,
+        };
         let lineage_plan = lineage::prepare(
             &store_root,
             &workspace,
@@ -723,6 +851,12 @@ mod linux {
             "warnings": warnings()
         });
         summary["lineage"] = lineage::preview(&lineage_plan);
+        if matches!(&options.task, TaskInput::Inline(_)) {
+            summary["task_input"] = json!({"kind":"inline", "command_line_visible":true});
+        }
+        if let Some(snapshot) = &input_context {
+            summary["input_context"] = snapshot.metadata.clone();
+        }
         match options.agent {
             Agent::Djinn => {
                 summary["adapter"] = json!("djinn-folder-session-v1");
@@ -750,6 +884,7 @@ mod linux {
             prompt,
             summary,
             lineage_plan,
+            input_context,
         })
     }
 
@@ -777,6 +912,7 @@ mod linux {
             prompt,
             mut summary,
             lineage_plan,
+            input_context,
         } = prepare(options)?;
         if !options.execute {
             return Ok(RunReport {
@@ -843,6 +979,11 @@ mod linux {
             summary["artifacts"]["session_summary"] = json!(session.join("summary.md"));
         }
         write_new(&directory.join("prompt.txt"), &prompt)?;
+        if let Some(snapshot) = &input_context {
+            context_input::persist(snapshot, &directory)?;
+            summary["artifacts"]["task"] = json!(directory.join("task.txt"));
+            summary["artifacts"]["context_answer"] = json!(directory.join("context.answer.txt"));
+        }
         let lineage::Registration {
             record,
             outgoing_context,
@@ -851,7 +992,19 @@ mod linux {
         summary["status"] = json!("running");
         summary["started_at_unix_seconds"] = json!(now());
         summary["attempts"] = json!(1);
+        // Declaration order keeps the owner alive through persistence, but drops
+        // its listener before releasing/restoring the process-wide signal lease.
+        let lease =
+            job_process::acquire_signal_lease().ok_or(Error("job_signal_lease_unavailable"))?;
+        let job_id = directory
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or(Error("job_id_invalid"))?;
+        let resolved = store::JobStore::from_root(&store_root)?.open_job(job_id)?;
+        let mut owner = control::Owner::bind(resolved.directory, job_id)?;
+        summary["control"] = owner.registration();
         publish_initial(&directory, &summary)?;
+        owner.ready();
 
         // This is the only spawn boundary. No retries, fallback, or resume.
         let request = Request {
@@ -872,15 +1025,24 @@ mod linux {
                     agent: options.agent,
                     job_directory: directory.clone(),
                 });
-                job_process::run_with_progress(&request, &mut |progress| {
-                    observer(match progress {
-                        TransportProgress::Started => Progress::Started,
-                        TransportProgress::Elapsed(elapsed) => Progress::Elapsed(elapsed),
-                    });
-                })
+                job_process::run_with_progress(
+                    &request,
+                    &lease,
+                    &mut |progress| {
+                        observer(match progress {
+                            TransportProgress::Started => Progress::Started,
+                            TransportProgress::Elapsed(elapsed) => Progress::Elapsed(elapsed),
+                        });
+                    },
+                    &mut |stopping| owner.poll(stopping),
+                )
             }
-            None => job_process::run(&request),
+            None => job_process::run(&request, &lease, &mut |stopping| owner.poll(stopping)),
         };
+        // The transport's final active poll has closed the process decision.
+        // Later requests receive a finalizing receipt, never a retroactive cancel.
+        owner.begin_finalizing();
+        let _ = owner.poll(false);
         // Defensively bound retained output even if a transport violates its cap.
         let stdout_end = outcome.stdout.len().min(options.max_output_bytes);
         let stderr_end = outcome
@@ -895,9 +1057,13 @@ mod linux {
             Agent::Djinn => djinn_protocol(stdout, &session, &session_parents),
             Agent::OpenCode => parse_protocol(stdout),
         };
+        let _ = owner.poll(false);
         write_new(&directory.join(options.agent.stdout_name()), stdout)?;
+        let _ = owner.poll(false);
         write_new(&directory.join("stderr.log"), stderr)?;
+        let _ = owner.poll(false);
         write_new(&directory.join("answer.txt"), protocol.answer.as_bytes())?;
+        let _ = owner.poll(false);
         let process_succeeded = matches!(outcome.status, Status::Exited)
             && outcome.exit_code == Some(0)
             && outcome.child_reaped;
@@ -938,7 +1104,9 @@ mod linux {
             "partial": !accepted
         });
         summary["cli_exit_code"] = json!(if accepted { 0 } else { 1 });
+        let _ = owner.poll(false);
         persist_final(&directory, &summary)?;
+        let _ = owner.poll(false);
         Ok(RunReport {
             cli_exit_code: if accepted { 0 } else { 1 },
             summary,
@@ -1028,6 +1196,86 @@ mod linux {
             .code()
             .and_then(|code| u8::try_from(code).ok())
             .unwrap_or(1))
+    }
+
+    #[cfg(test)]
+    mod task_tests {
+        use super::*;
+
+        #[test]
+        fn inline_task_preserves_literal_utf8_whitespace_and_shell_metacharacters() {
+            let literal = "  quoted \" ' $HOME $(never-run) `never-run` ; \\ \n\r\t\u{1f980}  ";
+            let task = TaskInput::Inline(literal.into());
+            assert_eq!(read_task(&task).unwrap(), literal.as_bytes());
+            assert_eq!(read_task(&task.clone()).unwrap(), literal.as_bytes());
+            for blank in ["", " \t\r\n", "\u{2003}"] {
+                assert_eq!(
+                    read_task(&TaskInput::Inline(blank.into()))
+                        .unwrap_err()
+                        .code(),
+                    "job_prompt_blank"
+                );
+            }
+        }
+
+        #[test]
+        fn inline_task_limit_counts_utf8_bytes_not_characters() {
+            let exact = "\u{e9}".repeat(PROMPT_LIMIT / 2);
+            assert_eq!(
+                read_task(&TaskInput::Inline(exact.clone())).unwrap().len(),
+                PROMPT_LIMIT
+            );
+            assert_eq!(
+                read_task(&TaskInput::Inline(format!("{exact}x")))
+                    .unwrap_err()
+                    .code(),
+                "job_inline_prompt_too_large"
+            );
+        }
+
+        #[test]
+        fn inline_preparation_is_hash_only_metadata_without_staged_files_or_control() {
+            let temp = tempfile::Builder::new()
+                .prefix("coven-inline-prepare-")
+                .tempdir_in(std::env::var_os("TMPDIR").expect("QA must supply disk-backed TMPDIR"))
+                .unwrap();
+            let store_root = temp.path().join("data/coven/jobs");
+            let literal = "INLINE_PRIVATE_PAYLOAD_NEVER_METADATA\n$HOME ' \" \u{1f980}\n";
+            let prepared = prepare(&RunOptions {
+                workspace: temp.path().into(),
+                store_root: store_root.clone(),
+                task: TaskInput::Inline(literal.into()),
+                from_job: None,
+                agent: Agent::OpenCode,
+                executable: Some(std::env::current_exe().unwrap()),
+                inherited_context: None,
+                execute: false,
+                timeout_seconds: 600,
+                max_output_bytes: 4096,
+            })
+            .unwrap();
+            assert_eq!(prepared.prompt, literal.as_bytes());
+            assert_eq!(prepared.summary["prompt"]["bytes"], literal.len());
+            assert_eq!(
+                prepared.summary["prompt"]["sha256"],
+                format!("{:x}", Sha256::digest(literal.as_bytes()))
+            );
+            assert_eq!(
+                prepared.summary["task_input"],
+                json!({"kind":"inline", "command_line_visible":true})
+            );
+            assert!(
+                !prepared
+                    .summary
+                    .to_string()
+                    .contains("INLINE_PRIVATE_PAYLOAD_NEVER_METADATA")
+            );
+            assert!(prepared.summary.get("control").is_none());
+            assert!(prepared.summary.get("artifacts").is_none());
+            assert!(!store_root.exists());
+            assert!(!temp.path().join("prompt.txt").exists());
+            assert!(!temp.path().join(".coven").exists());
+        }
     }
 }
 

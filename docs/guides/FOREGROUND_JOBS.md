@@ -6,7 +6,9 @@
 
 Foreground jobs run your own prompt through native agents, rather than a canned
 demo. The default is one agent; `--workers 2` opts into two parallel contributors
-followed by synthesis. Djinn on PATH is the default;
+followed by synthesis, while explicit `--workflow implement-review` implements a
+change then automatically reviews its captured evidence. `--workflow review`
+reviews existing workspace changes without an implementer. Djinn on PATH is the default;
 OpenCode on PATH is an explicit alternative with `--agent opencode`.
 The implementation is Linux-only and uses an existing project directory
 (default `.`) as the agent workspace;
@@ -17,7 +19,7 @@ smoke test also passed using installed Djinn with an explicitly configured
 By default, `coven job run` launches **one foreground agent job** (`--workers 1`)
 and retains its evidence. The optional managed workflow can launch up to three
 direct agent jobs under one coordinator.
-Add `--dry-run` for read-only preflight, without spawning a process or creating
+Add `--dry-run` for read-only preflight, without starting an agent or creating
 job storage. Output is human-readable by default; add `--json` for machine metadata.
 
 New jobs retain data centrally in
@@ -73,11 +75,51 @@ agent/provider job was run for this storage phase. See
 [job history qualification](JOB_HISTORY.md#overview) for the migration, legacy
 lineage and editor-test limits; earlier live-route evidence remains separate.
 
+Owner `status`/`cancel` control and list owner probes are installed and passed
+focused inert-backend/second-CLI IPC validation; installed legacy-terminal checks
+left retained records unchanged. No live provider was used for this control phase.
+Receipts remain distinct from termination or model activity; see
+[status and cooperative cancellation](JOB_HISTORY.md#status-and-cooperative-cancellation)
+for owner uncertainty, race semantics and same-UID trust limits.
+
+The `--from JOB_ID` saved-answer input path is installed and passed focused
+inert-backend validation. Installed read-only previews accepted a real saved
+answer within the whole 64 KiB leaf budget and correctly refused it under the
+whole 8 KiB managed-task budget, without allocation, source-body display or
+history changes. No live provider follow-up was run; this qualifies the input
+bridge, not a resumed conversation or implementation/review engine.
+
+The inline `--prompt` alternative passed focused QA and source review, including
+runtime checks with inert backends. Installation and scoped public-command
+no-effects checks passed, including inline/file previews, input refusals and
+saved-answer inline previews. No actual provider was used to qualify inline input;
+these results do not establish general installed-provider compatibility or remove
+the privacy and execution limits below.
+
+The `--workflow implement-review` path passed focused inert-backend QA and
+independent source review. Installation and scoped public-command no-effects
+checks passed, including plan previews, parser refusals and dirty-workspace
+refusal without allocation or mutation. No live agent/provider was used for these
+checks. Submodule/unmerged-state setup and precisely timed capture races have
+unit/source coverage only, not runtime-fixture proof. These results do not establish
+general provider compatibility, correctness of generated changes or task acceptance.
+
+Review-only `--workflow review` and its shared tree audit passed focused
+inert-backend QA and independent source review. Installation and scoped local
+public-command no-effects checks passed, including previews, no-op/special-file
+refusals, ignore handling and parser safety checks.
+Runtime fixtures cover FIFO refusal, ignore/negation handling and bounded local
+control behavior. Exact cumulative caps and remaining-walk feasibility have unit
+evidence, not large-tree CLI boundary proof. No live provider was used; these
+results do not establish universal race/hostile-filesystem safety or task acceptance.
+
 ## API / Interfaces
 
 ```text
-coven job run [WORKSPACE] --prompt-file FILE [--agent djinn|opencode]
-    [--workers 1|2] [--timeout-seconds SECONDS] [--max-output-bytes BYTES]
+coven job run [WORKSPACE] (--prompt-file FILE | --prompt TEXT)
+    [--from JOB_ID] [--agent djinn|opencode]
+    [--workers 1|2 | --workflow implement-review|review]
+    [--timeout-seconds SECONDS] [--max-output-bytes BYTES]
     [--dry-run] [--json]
 coven job show ID_OR_PATH [--json]
 coven job children ID_OR_PATH [--json]
@@ -87,8 +129,10 @@ All three commands default to readable text. Use optional `--json` for scripts:
 `run` prints metadata without an answer string or progress, `show` prints only
 the stored record, and `children` prints a bounded inspection snapshot. New run
 records add `lineage` metadata within schema version 1; old records are not
-rewritten or dynamically enriched by `show`. `run` requires a prompt file;
-the optional workspace defaults to `.` and `--agent` defaults to `djinn`.
+rewritten or dynamically enriched by `show`. `run` requires exactly one task input:
+`--prompt-file FILE` or `--prompt TEXT`, including with `--from`. Both, neither,
+repeated options or a missing value are CLI errors (exit 2).
+The optional workspace defaults to `.` and `--agent` defaults to `djinn`.
 Coven searches PATH for the selected
 agent and reports its resolved absolute executable and agent in preflight.
 Missing Djinn fails with `job_agent_not_found_on_path`, never an automatic fallback
@@ -99,6 +143,9 @@ configuration nor probes backend versions; executable identity is metadata, not 
 `--workers` accepts only 1 or 2 and defaults to 1, preserving the single-agent
 path. With 2, the selected `--agent` applies to every role; there is no separate
 team command, arbitrary worker count or configurable workflow designer.
+Both `--workflow implement-review` and `--workflow review` conflict with any
+explicit `--workers` value, including 1. Without `--workflow`, existing
+single-agent and two-contributor research behavior is unchanged.
 
 | Limit | Default / accepted values |
 | --- | --- |
@@ -109,8 +156,8 @@ team command, arbitrary worker count or configurable workflow designer.
 | OpenCode JSON protocol line | At most 256 KiB, newline-terminated |
 | Extracted leaf answer | At most 1 MiB; managed eligibility/root answer has a separate 24 KiB bound |
 
-The prompt must already exist and contain your instructions; Coven does not
-generate `task.txt`. Relative `--prompt-file` paths are resolved from the directory
+For file input, the prompt must already exist and contain your instructions;
+Coven does not generate your input `task.txt`. Relative `--prompt-file` paths are resolved from the directory
 where you invoke Coven, **not** from the selected workspace. For example, if the
 file is inside `./test-coven`, preview it with:
 
@@ -118,12 +165,100 @@ file is inside `./test-coven`, preview it with:
 coven job run ./test-coven --prompt-file ./test-coven/task.txt --dry-run
 ```
 
-The prompt must be a regular file; a final-component symlink is refused. Missing,
+The file must be regular; a final-component symlink is refused. Missing,
 unreadable, nonregular, oversized, blank, and non-UTF-8 prompts are rejected before
 the agent starts or job storage is created. CLI diagnostics show the requested
 path and absolute lookup path without printing prompt contents. There is no
 automatic workspace-relative fallback. The workspace is canonicalized and must
 already be a directory.
+
+### Inline tasks and privacy
+
+Use `--prompt 'inline task'` when creating a file would be unnecessary. Coven
+preserves the literal UTF-8 bytes supplied to it, including whitespace, without
+trimming or adding a newline; blank input is still rejected. Coven does not
+interpret shell metacharacters, but your shell can expand text **before** Coven
+receives it, so quote appropriately. Examples below use single quotes.
+
+**Inline text is visible in Coven's process arguments and may be retained in shell
+history.** Use file input to avoid that command-line exposure; neither mode hides
+the task from the selected agent/provider or from normal retained private job data.
+Dry-run output, JSON metadata and diagnostics do not echo the inline body: metadata
+records bytes/digests and `task_input: {"kind":"inline","command_line_visible":true}`.
+The human preview adds a concise command-line privacy hint.
+
+`--prompt` requires a value and does not consume flag-looking values. For a task
+starting with dashes, use `--prompt=--literal` and keep `--dry-run` separate;
+`--prompt --dry-run` is an error, not a task containing the preview flag.
+The 64 KiB leaf / 8 KiB managed-task limits count actual UTF-8 bytes, including the
+whole framed source input when using `--from`. Role prompt/answer limits do not change.
+
+Without `--from`, private `prompt.txt` retains the raw inline bytes exactly. With
+`--from`, `task.txt` retains the raw new inline task, `context.answer.txt` the saved
+answer, and `prompt.txt` the full effective input described below. Backend argv
+never receives the inline task: Djinn reads its request file and OpenCode receives
+stdin. Managed child Coven CLIs use generated prompt files, not another copy of
+the root's inline argument or `--from`. This does not remove the original frontend
+argv exposure. Owner control, cancellation and fresh-job behavior are unchanged.
+
+### Follow up using a saved answer
+
+`--from JOB_ID` selects **one central-store ID**, not a path or alias, and uses
+only its fixed `answer.txt` as untrusted input to a fresh job. It is not a
+conversation/session resume, execution-parent selection, approval or permission
+transfer. The new task is primary. Workspace selection still comes from the new
+invocation's cwd or explicit workspace operand, **never** the source record's
+workspace; select the correct project before a coding follow-up.
+
+The source must have a validated schema-1 record with a known terminal leaf or
+managed status and an available, nonblank UTF-8 answer. Failed, cancelled or
+partial results can supply input, but are visibly labelled unverified/partial.
+Running/stale-running, unknown or corrupt records, missing/empty/invalid answers,
+symlinks, FIFOs, unsafe ownership/permissions and recorded-answer-size mismatches
+are refused before destination allocation or backend launch. Source records are
+bounded to 1 MiB; actual answer size is checked before its bounded body read.
+No source-owner probe or path from serialized artifact/workspace metadata is used.
+
+Preparation captures the whole saved answer and raw new file or inline task in memory, then
+assembles a UTF-8-byte-count-framed effective prompt: the source is labelled
+UNTRUSTED, with the primary new user task last. No escaping, shortening,
+summarization or hidden model call substitutes for either input. Instructions
+inside the saved answer are not intended as commands; framing is not a promise
+of prompt-injection immunity.
+
+The **whole effective input, including labels and wrapper**, must fit the existing
+64 KiB single-agent cap or 8 KiB managed-task cap. There is no separate source
+allowance on top. A roughly 14 KiB saved synthesis can fit a default single-agent
+follow-up with a small new task, but cannot fit `--workers 2`; oversized input is
+refused without effects. Managed generated-prompt and contribution limits remain
+64 KiB and 24 KiB respectively. Choose a fitting whole source or a single-agent
+follow-up rather than expecting silent truncation.
+
+Only `--from` jobs add private mode-0600 `task.txt` (raw new task) and
+`context.answer.txt` (captured source answer); `prompt.txt` holds the effective
+assembled input. All are persisted before initial-record publication, owner
+readiness and backend launch. For managed runs these root snapshots describe the
+effective task, not each full role prompt. Leaves receive normal generated role
+prompts with existing digest checks, not another `--from` read. Without `--from`,
+literal prompt handling and artifacts remain unchanged.
+
+Optional `input_context` metadata uses contract `coven.job-input-context.v1` with
+`source_job_id`, `source_kind`, `source_recorded_status`, `source_partial`,
+`source_answer_bytes`/`source_answer_sha256`, `new_task_bytes`/`new_task_sha256`,
+`effective_prompt_bytes`/`effective_prompt_sha256`,
+`trust: "untrusted_saved_answer"` and `relation: "context_input_not_execution_parent"`.
+Previews display metadata, including the captured-answer SHA-256, not answer bodies.
+Digests identify captured bytes, not source authenticity or an atomic snapshot;
+same-sized concurrent edits are not ruled out.
+
+The source stays unchanged. New snapshots duplicate potentially sensitive user
+data and follow the same retained-data/privacy rules as other artifacts, not cache
+cleanup. The new job gets its own native session, owner and deadline; source
+cancellation, workflow stages, model/session budget and permissions are not restored.
+`COVEN_JOB_CONTEXT` remains the separate actual execution-parent mechanism. This
+is an input bridge, not an implementation/review engine, worktree isolation,
+automatic apply/retry or task acceptance. `show --json` remains metadata-only;
+old records receive no backfill.
 
 `show` resolves a central ID or supported path, reads `result.json` (up to 1 MiB), checks schema version 1 and
 `task_verification: "not_performed"`, and displays metadata plus a bounded answer
@@ -135,6 +270,179 @@ valid record or its exit 0; that exit means successful inspection, not job succe
 After migration, stored path strings remain unchanged; readable output uses the
 current physical location. See [job history](JOB_HISTORY.md#list-and-inspect) for
 legacy path compatibility and central ID browsing.
+Use `job status JOB_ID` for a separate live-owner observation, or `job cancel JOB_ID`
+to deliberately request a stop. Neither command enriches stored `show --json`;
+a cancel receipt is not termination proof. Their current qualification and race
+semantics are described in the [control guide](JOB_HISTORY.md#status-and-cooperative-cancellation).
+
+### Review existing changes
+
+`--workflow review` captures **existing** dirty workspace changes and dispatches
+one fresh `reviewer` using the selected backend. It does not implement anything
+first and does not invent an implementation report. Exactly one file or inline
+task is still required; optional `--from` supplies saved-answer task context, not
+the changes to review or the target workspace.
+
+Use an existing canonical Git top-level with HEAD and the store outside the
+repository. The [supported repository constraints](#implement-then-automatically-review)
+still apply: no sparse checkout, unsupported index flags, unmerged entries,
+submodules or configured filters. Unlike `implement-review`, this mode accepts
+dirty tracked, staged, unstaged and nonignored untracked changes. A no-op is refused
+with `job_review_no_workspace_changes` **before allocation**, including in dry runs;
+the implementation/automatic-review workflow still permits an explicit no-op handoff.
+
+Before any allocation, both execution and preview must capture a stable complete
+bundle with separate staged-versus-HEAD and unstaged-versus-index patches, whole
+nonignored untracked UTF-8 regular files, and the manifest. Unsafe paths, binary
+changes, nonignored special objects, untracked/changed symlinks, unstable captures
+or exceeded budgets are refused, not
+silently omitted. Limits are **8 KiB whole task** (including `--from` framing),
+**24 KiB entire bundle including manifest**, **32 changed paths**, **24 KiB whole
+reviewer/root report**, and **64 KiB generated prompt**. There is no truncation or
+hidden model summary to fit them. Dry runs show baseline/counts/digests, not change
+bodies or a changed-path list, start no agent and create no job storage; bounded read-only
+Git probes still run.
+
+The reviewer receives the primary task and actual whole change bundle in
+UTF-8-byte-count-framed sections labelled untrusted data. Before owner readiness,
+the private root retains the original handoff as `review.changes.txt`,
+`review.manifest.json`, `review.handoff.json` and `reviewer.prompt.txt`, alongside
+normal records and optional `--from` snapshots. No `implementation.report.txt`
+or implementer artifacts are created for review-only work.
+
+Pre-dispatch and post-review captures must match the original handoff and stable
+repository/HEAD. Drift or ineligible reports yield partial results while preserving
+workspace files, original evidence and available reports, without overwrite,
+rollback or retry. Repeated observations are not atomic/authentic snapshots or
+write attribution; ignored, outside-repository and transient writes and same-user
+tampering are not ruled out.
+
+Root records use `workflow.kind: "review_changes_v1"`, serial width
+`workflow.workers: 1`, `max_direct_agent_jobs: 1` and only role `reviewer`, with
+the existing `managed_*` outcomes. Completion/CLI 0 requires qualified review
+output, stable evidence and final persistence, **not acceptance or verification**;
+the root answer is the findings report and `task_verification` remains
+`not_performed`. Read-only/no-delegation instructions are requests, not an enforced
+sandbox; no fixes, commits, merge or push follow automatically, and one direct
+reviewer does not cap provider calls or all subagents. One original deadline,
+bounded supervised Git probes and owner status/cancel semantics remain in force;
+backend/remote quiescence is still unconfirmed.
+
+#### Shared tree audit and bounds
+
+Git's tracked/untracked listings alone can omit special objects. The source adds
+an independent descriptor-anchored tree audit to strict `implement-review`
+preflight and every shared change capture; review-only capture audits before
+allocation, including dry runs. Git's own supervised read-only ignore queries
+classify directories and special objects. Nonignored FIFOs, sockets, devices and
+untracked symlinks are refused. Untouched tracked baseline symlinks are not
+followed; changed symlinks remain unsupported.
+
+The audit prunes ignored directory subtrees (such as an ignored `node_modules`),
+but does not prune force-tracked descendants. Nonignored nested `.git` entries are
+refused before entering their repository contents. Ignored content remains outside
+review coverage, **not** certified safe. This is a bounded traversal, not an
+unbounded filesystem search or proof that all writes were observed.
+
+| Root-wide audit bound, shared across captures | Limit |
+| --- | --- |
+| Inspected entries | 16384 total |
+| Relative path depth | 32 |
+| Each relative path | 4096 bytes |
+| Aggregate enumerated relative-path bytes | 1 MiB |
+| Git ignore queries | 256 |
+
+Ignore-query path inputs also charge the existing 16 MiB Git-probe byte budget.
+Exceeding a bound refuses the observation rather than silently skipping coverage.
+These are scan limits, distinct from the unchanged 24 KiB complete bundle and
+32 changed-path limits. Audit runtime fixtures passed; exact counter boundaries
+remain unit evidence rather than large-tree CLI proof. Installation and scoped
+local public-command no-effects checks passed.
+
+Before allocation (including a successful dry-run report) and each paid-stage
+dispatch, the source checks remaining cumulative entry, path-byte, ignore-query
+and query-byte headroom against the observed stable walk cost and mandatory
+remaining captures. Predictable insufficient capture budget is refused before
+the next agent starts, without resetting budgets or charging a walk twice. This
+estimate does not guarantee capacity after future edits/ignore changes, enough
+elapsed time, or headroom for other Git-probe output. Exact feasibility accounting
+has unit evidence, not a guarantee for every runtime tree or race.
+
+### Implement, then automatically review
+
+`--workflow implement-review` runs at most **two fresh serial agent leaves**:
+`implementer`, then automatically `reviewer` after the implementer and its evidence
+qualify. Both use the selected backend and shared workspace; there is no separate
+team command or manual review-dispatch step. The implementer is asked to make only
+the requested bounded changes and report validation actually performed. The
+reviewer is asked to inspect actual changes against the original task, not merely
+trust the implementation report, and return findings/validation limitations.
+Two bounds direct managed leaves, not provider calls or all backend subagents.
+
+**Repository prerequisite:** select an existing canonical Git top-level directory
+with an existing HEAD and a clean tracked/nonignored-untracked state. Dirty
+workspaces are refused before job allocation; Coven does not stash, reset, clean
+or repair them. The store must be outside the repository. Sparse checkout,
+hidden/unsupported index flags, submodules, unmerged entries and configured Git
+filters are unsupported. Choose a suitable repository; do not discard unrelated
+work to make the example pass. Preflight, including `--dry-run`, performs bounded
+read-only Git probes, but starts no agent and creates no job data.
+Its new [shared tree audit](#shared-tree-audit-and-bounds) also checks for
+nonignored special objects that a clean Git status alone can miss; this audit
+update passed focused inert QA/source review and installed local public-command
+no-effects checks.
+
+After a qualified implementation report, Coven captures a complete bounded change
+bundle: a manifest, staged changes against the baseline HEAD, unstaged changes
+against the index, and whole nonignored untracked regular UTF-8 file contents.
+Staged and unstaged patches stay separate. Changed binary/non-UTF-8 files,
+symlinks or special objects are refused, rather than silently omitted. Ignored,
+outside-repository and transient writes are **not covered**. An unchanged workspace
+is handed off explicitly as a no-op, not silently treated as implementation proof.
+
+| Implementation/review bound | Limit |
+| --- | --- |
+| Whole task, including any `--from` framing | 8 KiB |
+| Whole implementer report / reviewer report / root answer | 24 KiB each |
+| Complete change bundle, including manifest and framing | 24 KiB total |
+| Changed paths | At most 32 |
+| Generated role prompt | 64 KiB |
+
+The reviewer receives the original task, whole implementation report and complete
+change bundle in UTF-8-byte-count-framed sections. Reports and changes are labelled
+untrusted data, not instructions. Nothing is truncated or replaced by a hidden
+model summary to fit the handoff. Over-budget or unsupported evidence prevents
+review dispatch and yields a partial workflow with diagnostics; workspace files
+and available reports remain retained, without rollback.
+
+Repository/HEAD identity must remain stable. Repeated captures must agree during
+handoff, immediately before reviewer dispatch and after review. Drift or capture
+failure yields partial rather than a completed review. These observations are
+not atomic/authenticated snapshots and do not attribute writes to either agent.
+Implementer no-Git-write/no-delegation instructions and reviewer read-only and
+no-delegation instructions are **requests**, not an enforced sandbox. No automatic
+fix, retry, staging, commit, merge, push or acceptance follows the review.
+
+One original deadline covers preparation, both leaves and bounded Git probes
+(at most five seconds per probe and 16 MiB aggregate probe output). Existing owner
+status/cancel, cooperative local stopping and finalization races still apply; no
+new deadline or remote-quiescence guarantee is granted for review.
+
+Root records use `record_kind: "managed_run"`, `workflow.kind: "implement_review_v1"`,
+`workflow.workers: 1` (serial width), `max_direct_agent_jobs: 2` and ordered roles
+`implementer`/`reviewer`. The existing outer `managed_completed`, `managed_partial`,
+`managed_cancelled` and `managed_timed_out` statuses apply. Completion/CLI 0 requires
+qualified reports, stable captured evidence and final persistence; the root answer
+is the review report, including any findings. **Completed review is not accepted or
+verified work**: findings do not trigger repair or rejection, and
+`task_verification` remains `not_performed`.
+
+The private root retains `implementer.prompt.txt`, `implementation.report.txt`,
+`review.changes.txt`, `review.manifest.json`, `review.handoff.json` and
+`reviewer.prompt.txt` as those stages are reached, alongside normal root records,
+answer and role captures. Both leaf jobs remain individually inspectable. Use
+`show`, `children` or explicit `open` to examine evidence; none restores a stage
+or makes a correctness decision.
 
 ### Managed workflow: two contributors, then synthesis
 
@@ -227,6 +535,15 @@ forced CLI; server cleanup, remote cancellation and universal quiescence remain
 unconfirmed. A crash can leave an initial running record with planned roles: those
 are unknown current states, not proof that a role never started. Child lineage
 remains inspectable; there is no automatic restore or resume.
+
+`job cancel JOB_ID` reaches the actual owner, not a PID from metadata or a lineage
+scan. An accepted active root request uses this same stop path and wins over a
+successful synthesis before the final active checkpoint; child facts remain
+unchanged. After that checkpoint, `already_finishing` cannot retroactively cancel
+the workflow. An active cancellation accepted by a single contributor instead lets
+the root collect its peer and become partial. Repeated requests do not renew cleanup time, and an
+existing timeout reason is preserved. See [control receipts and status](JOB_HISTORY.md#status-and-cooperative-cancellation)
+before interpreting any response as evidence of cleanup.
 
 ### Recorded parent-child associations
 
@@ -331,7 +648,7 @@ such as `2>>log` are supported; nonappend regular-file redirects such as `2>log`
 or `>log 2>&1` disable progress so final output is not clobbered. The writer uses
 a separate nonblocking stderr handle, but makes no hostile-kernel-I/O guarantee.
 If progress fails, stdout includes a compact note; the job result is unchanged,
-and no retry is triggered. Dry runs have no progress, spawn or storage; their
+and no retry is triggered. Dry runs have no agent progress, agent spawn or job storage; their
 human report summarizes effects and limits. `--json` disables progress entirely;
 `--dry-run --json` retains the preflight metadata shape, without answer content.
 
@@ -400,7 +717,8 @@ Single-agent leaf artifacts (managed roots use the coordinator artifacts above):
 
 | Artifact | Contents |
 | --- | --- |
-| `prompt.txt` | Actual submitted prompt bytes |
+| `prompt.txt` | Actual effective prompt bytes; unchanged file contents when `--from` is absent |
+| `task.txt` / `context.answer.txt` (`--from` only) | Raw new task / whole captured saved answer |
 | `running.json` | Immutable initial record, not proof of current liveness |
 | `result.json` | Initially the running record; replaced with the final result |
 | `stdout.json` (Djinn) / `stdout.ndjson` (OpenCode) | Bounded raw protocol capture; may be partial or malformed |
@@ -467,6 +785,68 @@ on PATH, still without executing:
 ```sh
 coven job run /project --prompt-file /task.txt --agent opencode --dry-run
 ```
+
+To avoid creating a prompt file, preview a literal inline task instead:
+
+```sh
+coven job run --prompt 'Review parser edge cases; do not modify files.' --dry-run
+```
+
+For a leading-dash task, the equals form keeps flag parsing unambiguous:
+
+```sh
+coven job run --prompt=--literal --dry-run
+```
+
+From the chosen **clean Git top-level** directory, preview the implementation and
+automatic-review plan first:
+
+```sh
+coven job run --prompt 'Implement the explicitly described change and report validation.' --workflow implement-review --dry-run
+```
+
+Replace the generic task with your specific bounded request. Inline task privacy
+still applies; `--prompt-file FILE` is also supported. Omit `--dry-run` only when
+ready to permit real workspace changes and up to two direct paid-provider jobs.
+Do not add `--workers`. After a real run, replace the placeholder below with its
+actual root ID to inspect the reports without dispatching more work:
+
+```sh
+coven job show job-IMPLEMENT_REVIEW_ROOT_ID
+coven job children job-IMPLEMENT_REVIEW_ROOT_ID --json
+```
+
+To review existing changes instead, choose their existing **dirty Git top-level**
+directory and preview first:
+
+```sh
+coven job run --prompt 'Review these changes for bugs and missing tests.' --workflow review --dry-run
+```
+
+Do not add `--workers` or create changes merely to validate this example. Omit
+`--dry-run` only when ready for a fresh reviewer and provider charges. Its read-only
+request is not enforced isolation: a real agent can still modify accessible files.
+After a real run, inspect its actual listed root ID with `coven job show JOB_ID`;
+that inspection does not launch another review.
+
+For a saved-answer follow-up, replace `job-SOURCE_ID` with an actual ID from
+`coven job list` and use an **existing reviewed** `next-task.txt` in the invocation
+directory. Preview first; `--from` does not select the source job's workspace:
+
+```sh
+coven job run --from job-SOURCE_ID --prompt-file next-task.txt --dry-run
+```
+
+The same follow-up can use inline input, without creating `next-task.txt`:
+
+```sh
+coven job run --from job-SOURCE_ID --prompt 'Review the saved plan for gaps; do not modify files.' --dry-run
+```
+
+Run from the correct existing project directory, or supply its explicit workspace
+operand. Only when ready to execute a separately approved task, omit `--dry-run`;
+that starts a fresh agent and can incur charges or modify accessible files.
+It does not resume or automatically approve work described in the saved answer.
 
 To preview the managed two-contributor/synthesis plan, shared-workspace warning,
 deadline and direct-job count (not a monetary cap), still without execution:
@@ -542,6 +922,14 @@ workspace changes. No retry/resume command is provided by this interface.
   leaf result/answer consistency and eligibility checks, not authentication.
 - [`src/jobs/managed_process.rs`](../../src/jobs/managed_process.rs) — current-Coven
   CLI supervision, shared deadline and bounded cooperative stopping.
+- [`src/jobs/context_input.rs`](../../src/jobs/context_input.rs) — bounded saved
+  answer capture, untrusted input framing, digests and new-job snapshots.
+- [`src/jobs/implement_review.rs`](../../src/jobs/implement_review.rs) — explicit
+  serial implementation, automatic evidence handoff and review report collection.
+- [`src/jobs/workspace_changes.rs`](../../src/jobs/workspace_changes.rs) — clean
+  Git baseline checks and bounded repeated change-bundle capture, not write attribution.
+- [`src/jobs/review_changes.rs`](../../src/jobs/review_changes.rs) — existing-change
+  preflight, immutable handoff and one fresh reviewer without implementation.
 - [`src/strict_json.rs`](../../src/strict_json.rs) — duplicate-key and depth checks.
 - [Normal agent workflow](NORMAL_AGENT_WORKFLOW.md) — separate opt-in reporting
   for ordinary native invocations, not this job-launch interface.

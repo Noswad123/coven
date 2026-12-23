@@ -82,6 +82,21 @@ pub(in crate::jobs) fn collect(
         {
             return Err("coordinator_lineage_mismatch");
         }
+        if coordinator.get("workflow").is_some() || persisted_coordinator.get("workflow").is_some()
+        {
+            let current = managed_workflow_shape(&coordinator["workflow"], true);
+            let persisted = managed_workflow_shape(&persisted_coordinator["workflow"], true);
+            if coordinator["record_kind"] != "managed_run"
+                || persisted_coordinator["record_kind"] != "managed_run"
+                || coordinator["workflow"]["status"] != "running"
+                || persisted_coordinator["workflow"]["status"] != "running"
+                || current.is_none()
+                || current != persisted
+                || !review_capture_matches(&persisted_coordinator, coordinator)
+            {
+                return Err("coordinator_workflow_invalid");
+            }
+        }
         chain(&store, &root, workspace, &parent, &mut budget)?;
         let (directory, first, registration) = initial(&store, &root, workspace, id, &mut budget)?;
         if registration.parent.as_deref() != Some(coordinator_id)
@@ -97,6 +112,8 @@ pub(in crate::jobs) fn collect(
         {
             return Err("child_final_record_mismatch");
         }
+        // A role binds the root's source data through its expected prompt hash;
+        // optional leaf context metadata need only remain immutable, not repeat it.
         for key in [
             "lineage",
             "agent",
@@ -109,6 +126,9 @@ pub(in crate::jobs) fn collect(
             "record_kind",
             "job_directory",
             "task_verification",
+            "control",
+            "input_context",
+            "task_input",
         ] {
             if first.get(key) != final_record.get(key) {
                 return Err("child_initial_final_mismatch");
@@ -342,6 +362,100 @@ mod tests {
         assert!(child.eligible, "{}", child.reason);
         assert_eq!(child.answer.as_deref(), Some("answer"));
         assert_eq!(child.answer_path, Some(f.directory().join("answer.txt")));
+    }
+
+    #[test]
+    fn review_coordinator_shape_is_exact_but_role_children_remain_ordinary_leaves() {
+        let mut f = Fixture::new();
+        f.coordinator["record_kind"] = json!("managed_run");
+        f.coordinator["workflow"] = json!({"version":1,"kind":"implement_review_v1","workers":1,
+            "max_direct_agent_jobs":2,"status":"running","roles":[
+                {"role":"implementer","status":"planned"},{"role":"reviewer","status":"planned"}]});
+        let initial = f.store_root.join("job-root/running.json");
+        std::fs::write(&initial, serde_json::to_vec(&f.coordinator).unwrap()).unwrap();
+        assert!(f.collect().eligible);
+        f.coordinator["workflow"]["roles"]
+            .as_array_mut()
+            .unwrap()
+            .swap(0, 1);
+        assert_eq!(f.collect().reason, "coordinator_workflow_invalid");
+        f.coordinator["workflow"]["kind"] = json!("unknown_v1");
+        assert_eq!(f.collect().reason, "coordinator_workflow_invalid");
+    }
+
+    #[test]
+    fn review_only_coordinator_preserves_initial_handoff_and_baseline_during_collection() {
+        let mut f = Fixture::new();
+        f.coordinator["record_kind"] = json!("managed_run");
+        f.coordinator["workflow"] = json!({"version":1,"kind":"review_changes_v1","workers":1,
+            "max_direct_agent_jobs":1,"status":"running","roles":[{"role":"reviewer","status":"planned"}],
+            "handoff":{"sha256":"captured"}});
+        f.coordinator["baseline"] = json!({"head":"original","observed_initial_clean":false});
+        std::fs::write(
+            f.store_root.join("job-root/running.json"),
+            serde_json::to_vec(&f.coordinator).unwrap(),
+        )
+        .unwrap();
+        assert!(f.collect().eligible);
+        f.coordinator["workflow"]["handoff"]["sha256"] = json!("changed");
+        assert_eq!(f.collect().reason, "coordinator_workflow_invalid");
+        f.coordinator["workflow"]["handoff"]["sha256"] = json!("captured");
+        f.coordinator["baseline"]["head"] = json!("changed");
+        assert_eq!(f.collect().reason, "coordinator_workflow_invalid");
+    }
+
+    #[test]
+    fn static_control_registration_must_match_initial_and_final_records() {
+        let mut f = Fixture::new();
+        let initial_path = f.directory().join("running.json");
+        let mut first = crate::strict_json::decode(&std::fs::read(&initial_path).unwrap()).unwrap();
+        let registration = json!({"contract":"coven.job-control.v1", "job_id":"job-child",
+            "instance_id":"00000000000000000000000000000001", "endpoint":"control.sock"});
+        first["control"] = registration.clone();
+        std::fs::write(&initial_path, serde_json::to_vec(&first).unwrap()).unwrap();
+        f.final_record["control"] = registration;
+        f.publish();
+        assert!(f.collect().eligible);
+        f.final_record["control"]["instance_id"] = json!("00000000000000000000000000000002");
+        f.publish();
+        assert_eq!(f.collect().reason, "child_initial_final_mismatch");
+    }
+
+    #[test]
+    fn optional_input_context_is_immutable_without_requiring_it_on_roles() {
+        let mut f = Fixture::new();
+        assert!(f.final_record.get("input_context").is_none());
+        assert!(f.collect().eligible);
+        let initial_path = f.directory().join("running.json");
+        let mut first = crate::strict_json::decode(&std::fs::read(&initial_path).unwrap()).unwrap();
+        let metadata = json!({"contract":"coven.job-input-context.v1", "source_job_id":"job-source",
+            "source_answer_sha256":"captured-input", "trust":"untrusted_saved_answer"});
+        first["input_context"] = metadata.clone();
+        std::fs::write(&initial_path, serde_json::to_vec(&first).unwrap()).unwrap();
+        f.final_record["input_context"] = metadata;
+        f.publish();
+        assert!(f.collect().eligible);
+        f.final_record["input_context"]["source_answer_sha256"] = json!("replacement-input");
+        f.publish();
+        assert_eq!(f.collect().reason, "child_initial_final_mismatch");
+    }
+
+    #[test]
+    fn optional_task_input_metadata_is_immutable_and_file_roles_need_none() {
+        let mut f = Fixture::new();
+        assert!(f.final_record.get("task_input").is_none());
+        assert!(f.collect().eligible);
+        let initial_path = f.directory().join("running.json");
+        let mut first = crate::strict_json::decode(&std::fs::read(&initial_path).unwrap()).unwrap();
+        let metadata = json!({"kind":"inline", "command_line_visible":true});
+        first["task_input"] = metadata.clone();
+        std::fs::write(&initial_path, serde_json::to_vec(&first).unwrap()).unwrap();
+        f.final_record["task_input"] = metadata;
+        f.publish();
+        assert!(f.collect().eligible);
+        f.final_record["task_input"]["kind"] = json!("file");
+        f.publish();
+        assert_eq!(f.collect().reason, "child_initial_final_mismatch");
     }
 
     #[test]

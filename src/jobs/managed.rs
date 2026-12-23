@@ -3,9 +3,13 @@
 //! executable overrides are unsupported. Single-leaf library overrides are unchanged.
 //! Child Coven CLIs retain the invocation cwd for relative/empty PATH entries;
 //! their leaf agents still run in the explicitly selected workspace.
+//! Progress observers must not block or panic. Unwinding still performs bounded
+//! owned cleanup with the control listener alive, without calling the observer.
 use super::lineage::managed_reader::{self, ANSWER_CAP, CollectedChild};
 use super::managed_process::{Event, Invocation, InvocationResult, Supervisor};
-use super::{ManagedRunOptions, Progress, RunReport, lineage, linux, store};
+use super::{
+    ManagedRunOptions, Progress, RunReport, context_input, control, lineage, linux, store,
+};
 use crate::error::{Error, Result};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -20,6 +24,26 @@ const TASK_CAP: usize = 8192;
 const PROMPT_CAP: usize = 65536;
 const ROLES: [&str; 3] = ["contributor_a", "contributor_b", "synthesis"];
 const REQUEST: &str = "Read-only request: analyze source and report, do not modify files or perform Git writes. Do not delegate or start agents. Shared workspace, not isolated; this request is not an enforced sandbox. Return a nonempty answer within 24 KiB. No automatic merge is performed.";
+
+/// Cleanup runs with a live owner; field order then closes the listener before
+/// dropping the supervisor and releasing its signal lease.
+pub(super) struct ManagedOwnerScope {
+    pub(super) owner: control::Owner,
+    pub(super) supervisor: Supervisor,
+}
+
+impl ManagedOwnerScope {
+    pub(super) fn parts(&mut self) -> (&mut Supervisor, &mut control::Owner) {
+        (&mut self.supervisor, &mut self.owner)
+    }
+}
+
+impl Drop for ManagedOwnerScope {
+    fn drop(&mut self) {
+        let (supervisor, owner) = self.parts();
+        supervisor.shutdown(&mut |stopping| owner.poll(stopping));
+    }
+}
 
 fn bounded_prompt(prompt: String) -> Result<String> {
     if prompt.len() > PROMPT_CAP {
@@ -83,7 +107,7 @@ fn synthesis_seconds(children: &[CollectedChild], remaining: Option<u64>) -> Opt
     remaining.filter(|seconds| *seconds >= 1)
 }
 
-fn coordinator_executable(path: &Path) -> Result<(PathBuf, Value)> {
+pub(super) fn coordinator_executable(path: &Path) -> Result<(PathBuf, Value)> {
     if !path.is_absolute() {
         return Err(Error("job_executable_must_be_absolute"));
     }
@@ -112,7 +136,7 @@ fn coordinator_executable(path: &Path) -> Result<(PathBuf, Value)> {
     ))
 }
 
-fn invocation(
+pub(super) fn invocation(
     options: &ManagedRunOptions,
     executable: &Path,
     workspace: &Path,
@@ -149,20 +173,38 @@ fn phase(
     requests: &[Invocation],
     offset: usize,
     observer: &mut Option<&mut dyn FnMut(Progress)>,
+    owner: &mut control::Owner,
 ) -> Vec<InvocationResult> {
-    supervisor.run_phase(requests, &mut |event| {
-        if let Some(observer) = observer.as_deref_mut() {
-            observer(match event {
-                Event::Started(index) => Progress::ManagedRoleStarted {
-                    role: ROLES[offset + index],
-                },
-                Event::Elapsed(elapsed) => Progress::Elapsed(elapsed),
-            });
-        }
-    })
+    supervisor.run_phase(
+        requests,
+        &mut |event| {
+            if let Some(observer) = observer.as_deref_mut() {
+                observer(match event {
+                    Event::Started(index) => Progress::ManagedRoleStarted {
+                        role: ROLES[offset + index],
+                    },
+                    Event::Elapsed(elapsed) => Progress::Elapsed(elapsed),
+                });
+            }
+        },
+        &mut |stopping| owner.poll(stopping),
+    )
 }
 
-fn role_record(
+fn completion_decision(
+    synthesis_eligible: bool,
+    stop: Option<&'static str>,
+) -> (&'static str, &'static str) {
+    if let Some(stop) = stop {
+        (stop, stop)
+    } else if synthesis_eligible {
+        ("completed", "completed")
+    } else {
+        ("partial", "completed")
+    }
+}
+
+pub(super) fn role_record(
     role: &'static str,
     child: &CollectedChild,
     owned: Option<&InvocationResult>,
@@ -255,6 +297,7 @@ pub(super) fn run(
         prompt,
         mut summary,
         lineage_plan,
+        input_context,
     } = linux::prepare(&options.leaf)?;
     if prompt.len() > TASK_CAP {
         return Err(Error("job_managed_prompt_too_large"));
@@ -327,9 +370,12 @@ pub(super) fn run(
     }
 
     // One lease and one absolute deadline survive both phases and all I/O.
-    let mut supervisor = Supervisor::new(start, deadline)?;
+    let supervisor = Supervisor::new(start, deadline)?;
     let directory = linux::allocate(&store_root)?;
     linux::write_new(&directory.join("prompt.txt"), &prompt)?;
+    if let Some(snapshot) = &input_context {
+        context_input::persist(snapshot, &directory)?;
+    }
     let paths = ROLES.map(|role| directory.join(format!("{role}.prompt.txt")));
     for index in 0..2 {
         linux::write_new(&paths[index], prompts[index].as_bytes())?;
@@ -346,6 +392,10 @@ pub(super) fn run(
         "role_captures":ROLES.map(|role| json!({"role":role,
             "stdout":directory.join(format!("{role}.stdout.json")),
             "stderr":directory.join(format!("{role}.stderr.log"))}))});
+    if input_context.is_some() {
+        summary["artifacts"]["task"] = json!(directory.join("task.txt"));
+        summary["artifacts"]["context_answer"] = json!(directory.join("context.answer.txt"));
+    }
     for index in 0..2 {
         summary["workflow"]["roles"][index]["prompt_sha256"] =
             json!(sha256(prompts[index].as_bytes()));
@@ -353,7 +403,19 @@ pub(super) fn run(
     summary["status"] = json!("running");
     summary["workflow"]["status"] = json!("running");
     summary["started_at_unix_seconds"] = json!(linux::now());
+    // Before binding succeeds no children can have started. All later work,
+    // including publication and callbacks, is covered by the aggregate's Drop.
+    let job_id = directory
+        .file_name()
+        .and_then(|id| id.to_str())
+        .ok_or(Error("job_id_invalid"))?;
+    let resolved = store::JobStore::from_root(&store_root)?.open_job(job_id)?;
+    let owner = control::Owner::bind(resolved.directory, job_id)?;
+    let mut scope = ManagedOwnerScope { owner, supervisor };
+    let (supervisor, owner) = scope.parts();
+    summary["control"] = owner.registration();
     linux::publish_initial(&directory, &summary)?;
+    owner.ready();
     if let Some(observer) = observer.as_deref_mut() {
         observer(Progress::Prepared {
             agent: options.leaf.agent,
@@ -375,6 +437,7 @@ pub(super) fn run(
     } else {
         "lineage_unavailable_or_depth_limit"
     };
+    supervisor.poll_control(&mut |stopping| owner.poll(stopping));
     if trackable {
         if let (Some(context), Some(seconds)) =
             (outgoing_context.as_ref(), supervisor.remaining_seconds())
@@ -390,9 +453,11 @@ pub(super) fn run(
                     seconds,
                 )
             });
-            let results = phase(&mut supervisor, &requests, 0, &mut observer);
+            let results = phase(supervisor, &requests, 0, &mut observer, owner);
             for (index, owned) in results.into_iter().enumerate() {
+                supervisor.poll_control(&mut |stopping| owner.poll(stopping));
                 retain_role(&directory, index, &owned)?;
+                supervisor.poll_control(&mut |stopping| owner.poll(stopping));
                 children[index] = managed_reader::collect(
                     &store_root,
                     &workspace,
@@ -402,6 +467,7 @@ pub(super) fn run(
                     &owned,
                     &used_ids,
                 );
+                supervisor.poll_control(&mut |stopping| owner.poll(stopping));
                 if let Some(id) = &children[index].job_id {
                     used_ids.push(id.clone());
                 }
@@ -417,6 +483,7 @@ pub(super) fn run(
                 }
                 owned_results.push(owned);
             }
+            supervisor.poll_control(&mut |stopping| owner.poll(stopping));
             if children[..2].iter().all(|child| child.eligible) {
                 reason = "insufficient_remaining_budget";
                 if let Some(seconds) =
@@ -429,6 +496,7 @@ pub(super) fn run(
                     )?;
                     linux::write_new(&paths[2], synthesis.as_bytes())?;
                     linux::sync_dir(&directory)?;
+                    supervisor.poll_control(&mut |stopping| owner.poll(stopping));
                     // Recheck after durable input publication. Never renew budget.
                     if let Some(seconds) = supervisor
                         .remaining_seconds()
@@ -443,9 +511,11 @@ pub(super) fn run(
                             context,
                             seconds,
                         );
-                        let results = phase(&mut supervisor, &[request], 2, &mut observer);
+                        let results = phase(supervisor, &[request], 2, &mut observer, owner);
                         for owned in results {
+                            supervisor.poll_control(&mut |stopping| owner.poll(stopping));
                             retain_role(&directory, 2, &owned)?;
+                            supervisor.poll_control(&mut |stopping| owner.poll(stopping));
                             children[2] = managed_reader::collect(
                                 &store_root,
                                 &workspace,
@@ -455,6 +525,7 @@ pub(super) fn run(
                                 &owned,
                                 &used_ids,
                             );
+                            supervisor.poll_control(&mut |stopping| owner.poll(stopping));
                             summary["workflow"]["roles"][2] =
                                 role_record(ROLES[2], &children[2], Some(&owned));
                             summary["workflow"]["roles"][2]["prompt_sha256"] =
@@ -475,18 +546,17 @@ pub(super) fn run(
             reason = "insufficient_remaining_budget";
         }
     }
+    // This is the final active control boundary. Accepted requests and the first
+    // observed stop win even if synthesis produced a valid answer concurrently.
+    supervisor.poll_control(&mut |stopping| owner.poll(stopping));
     let stop = supervisor.stop_reason();
-    // A successfully supervised synthesis stays completed if bounded record
-    // collection crosses the dispatch deadline. Timed-out owned CLIs cannot qualify.
-    let completed = children[2].eligible;
-    let (workflow_status, coordinator_outcome) = if completed {
-        ("completed", "completed")
-    } else if let Some(stop) = stop {
+    let (workflow_status, coordinator_outcome) = completion_decision(children[2].eligible, stop);
+    let completed = workflow_status == "completed";
+    if let Some(stop) = stop {
         reason = stop;
-        (stop, stop)
-    } else {
-        ("partial", "completed")
-    };
+    }
+    owner.begin_finalizing();
+    let _ = owner.poll(false);
     for index in 0..3 {
         if summary["workflow"]["roles"][index]["status"] == "planned" {
             summary["workflow"]["roles"][index] = role_record(ROLES[index], &children[index], None);
@@ -504,7 +574,9 @@ pub(super) fn run(
     if answer.len() > ANSWER_CAP {
         return Err(Error("job_managed_partial_report_over_budget"));
     }
+    let _ = owner.poll(false);
     linux::write_new(&directory.join("answer.txt"), answer.as_bytes())?;
+    let _ = owner.poll(false);
     summary["status"] = json!(match workflow_status {
         "completed" => "managed_completed",
         "cancelled" => "managed_cancelled",
@@ -527,7 +599,9 @@ pub(super) fn run(
     summary["finished_at_unix_seconds"] = json!(linux::now());
     summary["answer"] = json!({"available":!answer.trim().is_empty(),"bytes":answer.len(),"partial":!completed,"truncated":false});
     summary["cli_exit_code"] = json!(if completed { 0 } else { 1 });
+    let _ = owner.poll(false);
     linux::persist_final(&directory, &summary)?;
+    let _ = owner.poll(false);
     Ok(RunReport {
         cli_exit_code: if completed { 0 } else { 1 },
         summary,
@@ -541,12 +615,149 @@ mod tests {
     use super::*;
 
     #[test]
+    fn owner_scope_keeps_control_through_cleanup_on_inert_observer_unwind() {
+        use std::cell::RefCell;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::rc::Rc;
+
+        type Events = Rc<RefCell<Vec<&'static str>>>;
+        struct OwnerProbe(Events);
+        impl OwnerProbe {
+            fn poll(&mut self, stopping: bool) -> bool {
+                assert!(stopping);
+                self.0.borrow_mut().push("owner_poll_stopping");
+                false
+            }
+        }
+        impl Drop for OwnerProbe {
+            fn drop(&mut self) {
+                self.0.borrow_mut().push("owner_drop");
+            }
+        }
+        struct LeaseProbe(Events);
+        impl Drop for LeaseProbe {
+            fn drop(&mut self) {
+                self.0.borrow_mut().push("lease_release");
+            }
+        }
+        struct SupervisorProbe {
+            events: Events,
+            _lease: LeaseProbe,
+            cleaned: bool,
+        }
+        impl SupervisorProbe {
+            fn shutdown(&mut self, runtime: &mut dyn FnMut(bool) -> bool) {
+                if self.cleaned {
+                    return;
+                }
+                self.events.borrow_mut().push("cleanup_start");
+                let _ = runtime(true);
+                self.events.borrow_mut().push("cleanup_done");
+                self.cleaned = true;
+            }
+        }
+        impl Drop for SupervisorProbe {
+            fn drop(&mut self) {
+                self.shutdown(&mut |_| false);
+                self.events.borrow_mut().push("supervisor_drop");
+            }
+        }
+        struct ScopeProbe {
+            owner: OwnerProbe,
+            supervisor: SupervisorProbe,
+        }
+        impl Drop for ScopeProbe {
+            fn drop(&mut self) {
+                let owner = &mut self.owner;
+                self.supervisor
+                    .shutdown(&mut |stopping| owner.poll(stopping));
+            }
+        }
+
+        // No real signal lease/mutex, subprocess, socket, or filesystem fixture:
+        // catching this mock observer panic cannot poison the shared RUN mutex.
+        let events: Events = Rc::new(RefCell::new(Vec::new()));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let _scope = ScopeProbe {
+                owner: OwnerProbe(events.clone()),
+                supervisor: SupervisorProbe {
+                    events: events.clone(),
+                    _lease: LeaseProbe(events.clone()),
+                    cleaned: false,
+                },
+            };
+            let observer = |_: Progress| panic!("inert progress observer");
+            observer(Progress::ManagedRoleStarted { role: "inert" });
+        }));
+        assert!(result.is_err());
+        assert_eq!(
+            events.borrow().as_slice(),
+            [
+                "cleanup_start",
+                "owner_poll_stopping",
+                "cleanup_done",
+                "owner_drop",
+                "supervisor_drop",
+                "lease_release"
+            ]
+        );
+
+        // Tie the mock's ordering to the concrete production guard. This is a
+        // source regression check, not proof of runtime IPC/cleanup behavior.
+        let production = include_str!("managed.rs")
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap();
+        let fields = production
+            .split_once("struct ManagedOwnerScope {")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(
+            fields.find("owner: control::Owner").unwrap()
+                < fields.find("supervisor: Supervisor").unwrap()
+        );
+        let destructor = production
+            .split_once("impl Drop for ManagedOwnerScope {")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(destructor.contains("supervisor.shutdown(&mut |stopping| owner.poll(stopping));"));
+        let run = production.split_once("pub(super) fn run(").unwrap().1;
+        let scope = run
+            .find("let mut scope = ManagedOwnerScope { owner, supervisor };")
+            .unwrap();
+        let published = run.find("linux::publish_initial(").unwrap();
+        let ready = run.find("owner.ready();").unwrap();
+        assert!(run.find("control::Owner::bind(").unwrap() < scope);
+        assert!(scope < published && published < ready);
+        assert!(ready < run.find("phase(supervisor,").unwrap());
+    }
+
+    #[test]
+    fn commit_decision_prioritizes_observed_stop_over_eligible_synthesis() {
+        assert_eq!(completion_decision(true, None), ("completed", "completed"));
+        assert_eq!(completion_decision(false, None), ("partial", "completed"));
+        for stop in ["cancelled", "timed_out"] {
+            assert_eq!(completion_decision(true, Some(stop)), (stop, stop));
+            assert_eq!(completion_decision(false, Some(stop)), (stop, stop));
+        }
+    }
+
+    #[test]
     fn executable_override_is_rejected_before_any_preflight_io() {
         let options = ManagedRunOptions {
             leaf: super::super::RunOptions {
                 workspace: "/nonexistent-coven-managed-override/workspace".into(),
                 store_root: "/nonexistent-coven-managed-override/store".into(),
-                prompt_file: "/nonexistent-coven-managed-override/task".into(),
+                task: super::super::TaskInput::File(
+                    "/nonexistent-coven-managed-override/task".into(),
+                ),
+                from_job: None,
                 agent: super::super::Agent::Djinn,
                 executable: Some("/nonexistent-coven-managed-override/backend".into()),
                 inherited_context: None,
@@ -648,11 +859,12 @@ mod tests {
 
     #[test]
     fn child_invocation_is_closed_argv_workers_one_and_fresh_context() {
-        let options = ManagedRunOptions {
+        let mut options = ManagedRunOptions {
             leaf: super::super::RunOptions {
                 workspace: "/workspace".into(),
                 store_root: "/selected-job-store".into(),
-                prompt_file: "/task".into(),
+                task: super::super::TaskInput::File("/task".into()),
+                from_job: Some("job-source-must-not-be-read-again".into()),
                 agent: super::super::Agent::Djinn,
                 executable: None,
                 inherited_context: Some("must not reuse".into()),
@@ -696,6 +908,18 @@ mod tests {
         );
         assert_eq!(request.cwd, Path::new("/launcher"));
         assert_eq!(request.job_context, Some("fresh".into()));
+        options.leaf.task =
+            super::super::TaskInput::Inline("PRIVATE_ROOT_INLINE_BODY".repeat(1024));
+        let inline_request = invocation(
+            &options,
+            Path::new("/real/coven"),
+            Path::new("/workspace"),
+            Path::new("/launcher"),
+            Path::new("/root/contributor_a.prompt.txt"),
+            &OsString::from("fresh"),
+            17,
+        );
+        assert_eq!(inline_request.arguments, request.arguments);
     }
 
     #[test]
@@ -709,7 +933,8 @@ mod tests {
             leaf: super::super::RunOptions {
                 workspace: temp.path().join("missing-workspace"),
                 store_root: selected.clone(),
-                prompt_file: temp.path().join("missing-prompt"),
+                task: super::super::TaskInput::File(temp.path().join("missing-prompt")),
+                from_job: None,
                 agent: super::super::Agent::Djinn,
                 executable: None,
                 inherited_context: None,

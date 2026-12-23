@@ -442,7 +442,68 @@ fn reason(reasons: &mut Vec<&'static str>, code: &'static str) {
     }
 }
 
-fn projection(id: &str, result: Tracking<Value>) -> (Value, bool) {
+/// Closed workflow headers and role shape; no paths or job contents are read.
+pub(super) fn managed_workflow_shape(
+    workflow: &Value,
+    running: bool,
+) -> Option<(&'static str, u64, usize)> {
+    let (kind, workers, slots) = match workflow["kind"].as_str()? {
+        "two_contributors_synthesis_v1" => ("two_contributors_synthesis_v1", 2, 3),
+        "implement_review_v1" => ("implement_review_v1", 1, 2),
+        "review_changes_v1" => ("review_changes_v1", 1, 1),
+        _ => return None,
+    };
+    if workflow["version"].as_u64() != Some(1)
+        || workflow["workers"].as_u64() != Some(workers)
+        || workflow["max_direct_agent_jobs"].as_u64() != Some(slots as u64)
+    {
+        return None;
+    }
+    let roles = workflow["roles"].as_array()?;
+    if (running && roles.len() > slots) || (!running && roles.len() != slots) {
+        return None;
+    }
+    if kind == "review_changes_v1" && roles.len() != 1 {
+        return None;
+    }
+    if kind == "implement_review_v1" && workflow["status"] == "planned" && roles.len() != 2 {
+        return None;
+    }
+    for (index, role) in roles.iter().enumerate() {
+        if !role.is_object()
+            || !role["status"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty() && s.len() <= 64)
+        {
+            return None;
+        }
+        // Research v1 historically allowed unnamed status rows. The other kinds
+        // have frozen named role plans rather than an extensible role sequence.
+        if kind == "implement_review_v1"
+            && role["role"].as_str() != Some(["implementer", "reviewer"][index])
+        {
+            return None;
+        }
+        if kind == "review_changes_v1" && role["role"].as_str() != Some("reviewer") {
+            return None;
+        }
+    }
+    Some((kind, workers, slots))
+}
+
+/// Only review-only capture data is complete at initial publication. Research
+/// and implementation/review may legitimately produce handoffs during execution.
+pub(super) fn review_capture_matches(initial: &Value, current: &Value) -> bool {
+    if initial["workflow"]["kind"] != "review_changes_v1" {
+        return true;
+    }
+    initial.get("baseline") == current.get("baseline")
+        && ["baseline", "handoff"]
+            .iter()
+            .all(|key| initial["workflow"].get(*key) == current["workflow"].get(*key))
+}
+
+pub(super) fn projection(id: &str, result: Tracking<Value>) -> (Value, bool) {
     let mut row = json!({
         "job_id":id, "status":"unknown", "diagnostic":null,
         "process_outcome":null, "exit_code":null, "process_succeeded":null,
@@ -457,21 +518,14 @@ fn projection(id: &str, result: Tracking<Value>) -> (Value, bool) {
             return (row, true);
         }
     };
+    if !value["record_kind"].is_null() && value["record_kind"] != "managed_run" {
+        row["diagnostic"] = json!("malformed_result");
+        return (row, true);
+    }
     if value["record_kind"].as_str() == Some("managed_run") {
         let workflow = &value["workflow"];
         let running = value["status"].as_str() == Some("running");
-        let roles_valid = workflow["roles"].as_array().is_some_and(|roles| {
-            (if running {
-                roles.len() <= 3
-            } else {
-                roles.len() == 3
-            }) && roles.iter().all(|role| {
-                role.is_object()
-                    && role["status"]
-                        .as_str()
-                        .is_some_and(|s| !s.is_empty() && s.len() <= 64)
-            })
-        });
+        let shape = managed_workflow_shape(workflow, running);
         let expected = match value["status"].as_str() {
             Some("running") => Some(("running", None)),
             Some("managed_completed") => Some(("completed", Some("completed"))),
@@ -491,13 +545,9 @@ fn projection(id: &str, result: Tracking<Value>) -> (Value, bool) {
                         Some(required) => outcome == Some(required),
                         None => matches!(outcome, Some("completed" | "error")),
                     })
-        }) && workflow["version"].as_u64() == Some(1)
-            && workflow["kind"].as_str() == Some("two_contributors_synthesis_v1")
-            && workflow["workers"].as_u64() == Some(2)
-            && workflow["max_direct_agent_jobs"].as_u64() == Some(3)
+        }) && shape.is_some()
             && value["adapter"].as_str() == Some("coven-managed-v1")
             && value["task_verification"].as_str() == Some("not_performed")
-            && roles_valid
             && backend_absent;
         let answer_valid = running
             || (value["answer"]["available"].is_boolean()
@@ -518,9 +568,10 @@ fn projection(id: &str, result: Tracking<Value>) -> (Value, bool) {
             return (row, true);
         }
         row["record_kind"] = json!("managed_run");
+        let (kind, workers, slots) = shape.expect("validated workflow shape");
         row["workflow"] = json!({
-            "version": 1, "kind": "two_contributors_synthesis_v1", "workers": 2,
-            "max_direct_agent_jobs": 3, "status": workflow["status"]
+            "version": 1, "kind": kind, "workers": workers,
+            "max_direct_agent_jobs": slots, "status": workflow["status"]
         });
         row["coordinator"] = json!({"outcome": if running { None } else { outcome }});
         if running {
@@ -700,6 +751,13 @@ pub(super) fn inspect(store_root: &Path, reference: &Path) -> Result<Value> {
                     || value["lineage"] != initial["lineage"]
                     || value.get("job_directory") != initial.get("job_directory")
                     || value.get("record_kind") != initial.get("record_kind")
+                    || !review_capture_matches(&initial, &value)
+                    || (initial["record_kind"] == "managed_run"
+                        && ["version", "kind", "workers", "max_direct_agent_jobs"]
+                            .iter()
+                            .any(|key| {
+                                initial["workflow"].get(*key) != value["workflow"].get(*key)
+                            }))
                 {
                     return Err("conflicting_result");
                 }
@@ -808,6 +866,146 @@ mod tests {
         })
     }
 
+    fn review_result(status: &str) -> Value {
+        let mut value = managed_result(status);
+        value["workflow"]["kind"] = json!("implement_review_v1");
+        value["workflow"]["workers"] = json!(1);
+        value["workflow"]["max_direct_agent_jobs"] = json!(2);
+        value["workflow"]["roles"] = json!([
+            {"role":"implementer", "status":"accepted"},
+            {"role":"reviewer", "status":"accepted"}
+        ]);
+        value
+    }
+
+    fn review_changes_result(status: &str) -> Value {
+        let mut value = review_result(status);
+        value["workflow"]["kind"] = json!("review_changes_v1");
+        value["workflow"]["max_direct_agent_jobs"] = json!(1);
+        value["workflow"]["roles"] = json!([{"role":"reviewer","status":"accepted"}]);
+        value["workflow"]["handoff"] = json!({"sha256":"captured","path_count":1});
+        value["baseline"] = json!({"head":"initial","observed_initial_clean":false});
+        value
+    }
+
+    #[test]
+    fn review_only_shape_requires_exactly_one_named_reviewer_in_every_state() {
+        for status in [
+            "running",
+            "managed_completed",
+            "managed_partial",
+            "managed_cancelled",
+            "managed_timed_out",
+        ] {
+            let value = review_changes_result(status);
+            let (row, unknown) = projection("job-review-only", Ok(value.clone()));
+            assert!(!unknown, "{status}");
+            assert_eq!(row["workflow"]["kind"], "review_changes_v1");
+            assert_eq!(row["workflow"]["max_direct_agent_jobs"], 1);
+            assert!(row["process_succeeded"].is_null());
+            assert!(row.get("baseline").is_none());
+            assert!(row["workflow"].get("handoff").is_none());
+            for roles in [
+                json!([]),
+                json!([{"role":"implementer","status":"planned"}]),
+                json!([{"role":"reviewer","status":"planned"},{"role":"reviewer","status":"planned"}]),
+            ] {
+                let mut bad = value.clone();
+                bad["workflow"]["roles"] = roles;
+                assert!(projection("job-review-only", Ok(bad)).1);
+            }
+        }
+        let mut planned = review_changes_result("running");
+        planned["workflow"]["status"] = json!("planned");
+        assert!(managed_workflow_shape(&planned["workflow"], false).is_some());
+    }
+
+    #[test]
+    fn review_only_capture_metadata_is_immutable_without_restricting_dynamic_other_handoffs() {
+        let initial = review_changes_result("running");
+        let mut current = review_changes_result("managed_completed");
+        assert!(review_capture_matches(&initial, &current));
+        current["workflow"]["handoff"]["sha256"] = json!("changed");
+        assert!(!review_capture_matches(&initial, &current));
+        current = review_changes_result("managed_completed");
+        current["baseline"]["head"] = json!("changed");
+        assert!(!review_capture_matches(&initial, &current));
+        let mut implementation = review_result("running");
+        let mut final_record = implementation.clone();
+        final_record["workflow"]["handoff"] = json!({"produced_after_implementation":true});
+        assert!(review_capture_matches(&implementation, &final_record));
+        implementation["workflow"]["kind"] = json!("two_contributors_synthesis_v1");
+        assert!(review_capture_matches(&implementation, &final_record));
+    }
+
+    #[test]
+    fn review_projection_accepts_exact_two_stage_contract_without_backend_evidence() {
+        for status in [
+            "managed_completed",
+            "managed_partial",
+            "managed_cancelled",
+            "managed_timed_out",
+            "running",
+        ] {
+            let mut value = review_result(status);
+            value["baseline"] = json!({"path":"/never/read", "private_data":"do not project"});
+            value["handoff"] = json!({"bundle_path":"/never/read/either"});
+            let (row, unknown) = projection("job-review", Ok(value));
+            assert!(!unknown, "{status}");
+            assert_eq!(row["workflow"]["kind"], "implement_review_v1");
+            assert_eq!(row["workflow"]["workers"], 1);
+            assert_eq!(row["workflow"]["max_direct_agent_jobs"], 2);
+            for key in [
+                "process_outcome",
+                "process_succeeded",
+                "protocol_valid",
+                "exit_code",
+            ] {
+                assert!(row[key].is_null());
+            }
+            assert!(row.get("baseline").is_none());
+            assert!(row.get("handoff").is_none());
+            assert_eq!(row["task_verification"], "not_performed");
+        }
+    }
+
+    #[test]
+    fn workflow_shape_rejects_unknown_kinds_mixed_counts_and_wrong_review_role_order() {
+        for (key, invalid) in [
+            ("kind", json!("unknown_v1")),
+            ("version", json!(2)),
+            ("workers", json!(2)),
+            ("max_direct_agent_jobs", json!(3)),
+            (
+                "roles",
+                json!([{"role":"reviewer","status":"planned"},{"role":"implementer","status":"planned"}]),
+            ),
+            (
+                "roles",
+                json!([{"role":"implementer","status":"planned"},{"role":"implementer","status":"planned"}]),
+            ),
+            ("roles", json!([{"status":"planned"},{"status":"planned"}])),
+            ("roles", json!([{"role":"implementer","status":"planned"}])),
+        ] {
+            let mut value = review_result("managed_completed");
+            value["workflow"][key] = invalid;
+            assert!(projection("job-review", Ok(value)).1, "{key}");
+        }
+        let mut running = review_result("running");
+        running["workflow"]["roles"] = json!([{"role":"implementer","status":"planned"}]);
+        assert!(!projection("job-review", Ok(running.clone())).1);
+        assert!(managed_workflow_shape(&running["workflow"], false).is_none());
+        running["workflow"]["roles"][0]["role"] = json!("reviewer");
+        assert!(projection("job-review", Ok(running)).1);
+        let mut research = managed_result("managed_completed");
+        for role in research["workflow"]["roles"].as_array_mut().unwrap() {
+            role.as_object_mut().unwrap().remove("role");
+        }
+        assert!(!projection("job-research", Ok(research.clone())).1);
+        research["workflow"]["roles"].as_array_mut().unwrap().pop();
+        assert!(projection("job-research", Ok(research)).1);
+    }
+
     #[test]
     fn managed_projection_preserves_workflow_outcomes_without_backend_evidence() {
         for status in [
@@ -905,6 +1103,18 @@ mod tests {
         assert_eq!(report["inspection"]["suggested_exit_code"], 0);
         assert_eq!(report["children"][0]["status"], "managed_partial");
         assert!(report["children"][0]["process_succeeded"].is_null());
+        let mut changed_kind = review_result("managed_partial");
+        for key in ["schema_version", "workspace", "lineage"] {
+            changed_kind[key] = initial[key].clone();
+        }
+        std::fs::write(
+            directory.join("result.json"),
+            serde_json::to_vec(&changed_kind).unwrap(),
+        )
+        .unwrap();
+        let report = inspect(&temp.store_root, Path::new("job-parent")).unwrap();
+        assert_eq!(report["inspection"]["complete"], false);
+        assert_eq!(report["children"][0]["diagnostic"], "conflicting_result");
     }
 
     struct Fixture {

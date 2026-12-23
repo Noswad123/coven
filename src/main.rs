@@ -1568,22 +1568,40 @@ enum Coordination {
     },
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum JobWorkflow {
+    #[value(name = "implement-review")]
+    ImplementReview,
+    #[value(name = "review")]
+    Review,
+}
+
 #[derive(Subcommand)]
 enum Job {
     /// Run an agent job. May use paid providers and modify files; --dry-run previews.
+    #[command(group(clap::ArgGroup::new("job_task_input").args(["prompt_file", "prompt"]).required(true).multiple(false)))]
     Run {
         /// Existing project directory; Coven initialization is not required.
         #[arg(default_value = ".")]
         workspace: PathBuf,
         /// Existing prompt file; relative paths use the current working directory, not the workspace.
         #[arg(long)]
-        prompt_file: PathBuf,
+        prompt_file: Option<PathBuf>,
+        /// Literal inline task; visible in process arguments/shell history. Use --prompt-file to avoid that exposure.
+        #[arg(long, allow_hyphen_values = false)]
+        prompt: Option<String>,
+        /// Copy a saved answer as untrusted input for a fresh job, not a resume or parent selection.
+        #[arg(long = "from", value_name = "JOB_ID")]
+        from_job: Option<String>,
         /// Agent to run, discovered on PATH. Djinn is the default.
         #[arg(long, value_enum, default_value = "djinn")]
         agent: coven::jobs::Agent,
         /// 1 is a single job; 2 runs two parallel contributors then synthesis, up to 3 direct agent jobs sharing the workspace.
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
         workers: u8,
+        /// Implement then review, or review existing dirty changes only; report completion is not acceptance or verification.
+        #[arg(long, value_enum, conflicts_with = "workers")]
+        workflow: Option<JobWorkflow>,
         /// Validate and preview without launching the agent or creating job data.
         #[arg(long)]
         dry_run: bool,
@@ -1619,6 +1637,18 @@ enum Job {
     },
     /// Open a central job ID in nvim with inherited terminal I/O.
     Open { job_id: String },
+    /// Probe the actual owner and retained status for a central job ID.
+    Status {
+        job_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Request cancellation from the actual owner; a receipt is not termination proof.
+    Cancel {
+        job_id: String,
+        #[arg(long)]
+        json: bool,
+    },
     /// Move historical workspace job directories into the selected central store.
     Migrate {
         workspace: PathBuf,
@@ -1632,23 +1662,47 @@ enum Job {
 fn run(cli: Cli) -> Result<TaskOutput> {
     let report = match cli.command {
         Command::Job { command } => {
+            if let Job::Run {
+                prompt_file,
+                prompt,
+                workers,
+                workflow,
+                ..
+            } = &command
+            {
+                if prompt_file.is_some() == prompt.is_some()
+                    || (workflow.is_some() && *workers != 1)
+                {
+                    return Err(coven::Error::invalid_cli_arguments());
+                }
+            }
             let store_root = coven::jobs::default_store_root()?;
             let (stdout, exit_code) = match command {
                 Job::Run {
                     workspace,
                     prompt_file,
+                    prompt,
+                    from_job,
                     agent,
                     workers,
+                    workflow,
                     dry_run,
                     json,
                     timeout_seconds,
                     max_output_bytes,
                 } => {
-                    let requested_prompt = prompt_file.clone();
+                    let task = match (prompt_file, prompt) {
+                        (Some(path), None) => coven::jobs::TaskInput::File(path),
+                        (None, Some(text)) => coven::jobs::TaskInput::Inline(text),
+                        _ => return Err(coven::Error::invalid_cli_arguments()),
+                    };
+                    let requested_task = task.clone();
+                    let requested_source = from_job.clone();
                     let options = coven::jobs::RunOptions {
                         workspace,
                         store_root,
-                        prompt_file,
+                        task,
+                        from_job,
                         agent,
                         executable: None,
                         inherited_context: std::env::var_os(coven::jobs::JOB_CONTEXT_ENV),
@@ -1657,17 +1711,40 @@ fn run(cli: Cli) -> Result<TaskOutput> {
                         max_output_bytes,
                     };
                     let mut progress = coven::jobs::StderrProgress::new();
-                    let result = if workers == 2 {
+                    let result = if workflow.is_some() || workers == 2 {
                         let managed = coven::jobs::ManagedRunOptions {
                             leaf: options,
                             coven_executable: std::env::current_exe()?,
                         };
-                        if json {
-                            coven::jobs::run_managed(&managed)
-                        } else {
-                            coven::jobs::run_managed_with_progress(&managed, &mut |event| {
-                                progress.observe(event)
-                            })
+                        match workflow {
+                            Some(JobWorkflow::ImplementReview) => {
+                                if json {
+                                    coven::jobs::run_implement_review(&managed)
+                                } else {
+                                    coven::jobs::run_implement_review_with_progress(
+                                        &managed,
+                                        &mut |event| progress.observe(event),
+                                    )
+                                }
+                            }
+                            Some(JobWorkflow::Review) => {
+                                if json {
+                                    coven::jobs::run_review(&managed)
+                                } else {
+                                    coven::jobs::run_review_with_progress(&managed, &mut |event| {
+                                        progress.observe(event)
+                                    })
+                                }
+                            }
+                            None => {
+                                if json {
+                                    coven::jobs::run_managed(&managed)
+                                } else {
+                                    coven::jobs::run_managed_with_progress(&managed, &mut |event| {
+                                        progress.observe(event)
+                                    })
+                                }
+                            }
                         }
                     } else if json {
                         coven::jobs::run(&options)
@@ -1679,7 +1756,13 @@ fn run(cli: Cli) -> Result<TaskOutput> {
                     let report = match result {
                         Ok(report) => report,
                         Err(error) => {
-                            return match job_prompt_failure(&error, &requested_prompt) {
+                            let source_failure = requested_source
+                                .as_deref()
+                                .and_then(|id| job_source_failure(error.code(), id));
+                            return match source_failure
+                                .or_else(|| job_task_failure(&error, &requested_task))
+                                .or_else(|| job_implement_review_failure(error.code(), workflow))
+                            {
                                 Some(output) => Ok(output),
                                 None => Err(error),
                             };
@@ -1745,6 +1828,26 @@ fn run(cli: Cli) -> Result<TaskOutput> {
                 }
                 Job::Open { job_id } => {
                     (String::new(), coven::jobs::open_in(&store_root, &job_id)?)
+                }
+                Job::Status { job_id, json } => {
+                    let summary = coven::jobs::status_in(&store_root, &job_id)?;
+                    let exit_code = job_inspection_exit(&summary);
+                    let stdout = if json {
+                        serde_json::to_string_pretty(&summary)?
+                    } else {
+                        coven::jobs::render_status_human(&summary)
+                    };
+                    (stdout, exit_code)
+                }
+                Job::Cancel { job_id, json } => {
+                    let summary = coven::jobs::cancel_in(&store_root, &job_id)?;
+                    let exit_code = job_inspection_exit(&summary);
+                    let stdout = if json {
+                        serde_json::to_string_pretty(&summary)?
+                    } else {
+                        coven::jobs::render_cancel_human(&summary)
+                    };
+                    (stdout, exit_code)
                 }
                 Job::Migrate {
                     workspace,
@@ -3195,6 +3298,205 @@ fn job_inspection_exit(summary: &serde_json::Value) -> u8 {
     }
 }
 
+fn job_source_failure(code: &str, requested_id: &str) -> Option<TaskOutput> {
+    let explanation = match code {
+        "job_context_source_id_invalid" => {
+            "Use one saved job ID (job-...), not a file or directory path."
+        }
+        "job_context_source_job_missing" => {
+            "The source job was not found in the selected central store. Check job list and the requested ID."
+        }
+        "job_context_source_job_unavailable" => {
+            "The source job directory is unavailable or unsafe. Use an owned private job directory, not a symlink or alias."
+        }
+        "job_context_source_record_invalid" => {
+            "The saved source result is missing, unsafe, too large, malformed, or inconsistent. Inspect that job's record before reusing its answer."
+        }
+        "job_context_source_not_terminal" => {
+            "The source has no supported terminal result. Wait for its recorded result or choose another saved job; running or unknown state is not reusable input."
+        }
+        "job_context_source_inconsistent" => {
+            "The saved answer metadata does not match an available captured answer. Inspect the source record and choose consistent saved data."
+        }
+        "job_context_source_answer_missing" => "The source has no retained answer.txt to copy.",
+        "job_context_source_answer_type" => {
+            "The source answer must be a regular file, not a directory, FIFO, or device."
+        }
+        "job_context_source_answer_read" => {
+            "The source answer could not be safely opened or read. Symlinks are refused; check its file type and permissions."
+        }
+        "job_context_source_answer_not_private" => {
+            "The source answer must be private and owned by the current user."
+        }
+        "job_context_source_answer_not_utf8" => {
+            "The saved source answer must contain valid UTF-8 text."
+        }
+        "job_context_source_answer_empty" => {
+            "The saved source answer is empty or blank. Choose a source with nonblank captured answer text."
+        }
+        "job_context_new_task_not_utf8" => "The new task must contain valid UTF-8 text.",
+        "job_context_new_task_blank" => "The new task must contain nonblank text.",
+        "job_context_prompt_too_large" => {
+            "The complete assembled input (new task, saved answer, and framing) exceeds the 64 KiB leaf prompt budget. Use a smaller source or task; input is never silently truncated or summarized."
+        }
+        "job_managed_prompt_too_large" => {
+            "The complete assembled task, including saved context, exceeds the 8 KiB managed-task limit (--workers 2). Use a single worker (--workers 1) or a smaller source; single-agent jobs accept up to 64 KiB of assembled input."
+        }
+        _ => return None,
+    };
+    // Encode all non-printable/non-ASCII UTF-16 units after JSON quoting, so even
+    // invalid IDs containing terminal controls or bidi remain a safe JSON string.
+    let quoted = serde_json::to_string(requested_id).ok()?;
+    let requested: String = quoted
+        .encode_utf16()
+        .map(|unit| {
+            if (0x20..=0x7e).contains(&unit) {
+                char::from(unit as u8).to_string()
+            } else {
+                format!("\\u{unit:04x}")
+            }
+        })
+        .collect();
+    Some(TaskOutput {
+        stdout: String::new(),
+        warnings: vec![format!(
+            "[ERROR] {code}: {explanation} Requested --from: {requested}. The --from source supplies copied untrusted data for a fresh job; it does not select a resumed session or execution parent. No agent was started and no job directory was created."
+        )],
+        exit_code: 1,
+    })
+}
+
+fn job_implement_review_failure(code: &str, workflow: Option<JobWorkflow>) -> Option<TaskOutput> {
+    if !(code.starts_with("job_review_") || code.starts_with("job_implement_review_"))
+        || !code
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        return None;
+    }
+    // This family can include post-allocation capture/consistency failures.
+    // Do not claim no job/agent was created or repeat error/provider bodies.
+    let review_only = matches!(workflow, Some(JobWorkflow::Review));
+    let cause = match code {
+        "job_review_no_workspace_changes" if review_only => {
+            "There are no supported existing workspace changes to review. Review-only requires captured staged, unstaged, or nonignored untracked changes; use implement-review when implementation is needed first."
+        }
+        "job_review_no_workspace_changes" => {
+            "No supported workspace changes were captured for review. Inspect the implementation outcome and retained artifacts; the coordinator will not invent changes or retry automatically."
+        }
+        "job_review_workspace_not_clean" if review_only => {
+            "The workspace did not satisfy the selected capture state. Review-only expects existing dirty changes; inspect the repository and captured-change diagnostics rather than treating this as a clean-start requirement."
+        }
+        "job_review_workspace_not_clean" => {
+            "The workspace is not clean: staged, unstaged, or nonignored untracked changes are present. Inspect that work before starting another implementation/review run."
+        }
+        "job_review_requires_git_toplevel" => {
+            "The selected workspace must be the Git repository's toplevel, not a subdirectory or a non-Git directory, with an existing HEAD."
+        }
+        "job_review_store_inside_repository" => {
+            "The selected job store is inside the repository. Use a job-store namespace outside the selected workspace."
+        }
+        "job_review_git_not_found" => {
+            "A regular executable Git command could not be found on PATH."
+        }
+        "job_review_head_invalid" => {
+            "An existing valid Git HEAD is required; unborn or invalid HEAD metadata is unsupported."
+        }
+        "job_review_git_filters_unsupported" => {
+            "Configured Git filters are unsupported for this captured-change workflow."
+        }
+        "job_review_sparse_checkout_unsupported" => {
+            "Sparse checkouts are unsupported for this workflow."
+        }
+        "job_review_index_unsupported" => {
+            "The Git index contains unsupported state, such as unmerged entries or submodules."
+        }
+        "job_review_repository_changed" | "job_review_repository_redirected" => {
+            "HEAD or repository identity changed or was redirected. A stable repository baseline could not be established or preserved."
+        }
+        "job_review_changed_paths_limit" => "The captured changes exceed the 32-path limit.",
+        "job_review_changes_over_budget" | "job_review_file_aggregate_limit" => {
+            "The complete captured change bundle, including its manifest, exceeds the 24 KiB budget."
+        }
+        "job_review_prompt_input_over_budget" | "job_review_generated_prompt_too_large" => {
+            "The task/report/change inputs or generated reviewer prompt exceed their workflow byte budgets; input is not silently truncated or summarized."
+        }
+        "job_review_binary_or_non_utf8" => {
+            "Binary or non-UTF-8 changes cannot be included in this text change bundle."
+        }
+        "job_review_nonignored_special_file" => {
+            "The workspace-wide audit found a nonignored special file, such as a FIFO, socket, or device. Git change listings can omit these unsupported entries. Inspect the workspace and choose a supported workspace/capture; do not automatically remove special files or reset user work. Ignored content is not reviewed."
+        }
+        "job_review_tree_scan_limit" | "job_review_tree_scan_budget_insufficient" => {
+            "The bounded workspace-wide audit cannot complete within its entry, depth, path-length, or aggregate-pathname limit: a limit was reached or mandatory remaining captures cannot fit the current audit budget. Use a smaller supported workspace/capture after inspecting its contents; budget refusal is not proof that omitted entries are safe. Ignored content is not reviewed."
+        }
+        "job_review_ignore_query_limit" | "job_review_ignore_query_budget_insufficient" => {
+            "The workspace-wide audit cannot complete within its bounded Git ignore-classification queries (maximum 256): the query limit was reached or mandatory remaining captures cannot fit the current query budget. Reduce the supported workspace/capture complexity after inspecting it; unclassified entries are not accepted by omission. Ignored content is not reviewed."
+        }
+        "job_review_nested_repository_unsupported" => {
+            "The workspace audit found an unsupported nested repository boundary. Inspect that boundary and choose a supported toplevel workspace/capture; do not automatically remove repositories or Git metadata, or reset user work. Ignored content is not reviewed."
+        }
+        "job_review_path_not_utf8" => {
+            "A workspace path cannot be represented as supported UTF-8 metadata. Inspect the unsupported path and choose a supported workspace/capture. Ignored content is not reviewed."
+        }
+        "job_review_capture_unstable"
+        | "job_review_workspace_changed_during_review"
+        | "job_review_pre_dispatch_changes" => {
+            "Workspace contents changed during capture, dispatch preparation, or review. The captured evidence cannot be treated as stable."
+        }
+        "job_review_path_unsafe"
+        | "job_review_path_unavailable_or_unsafe"
+        | "job_review_file_type_or_size" => {
+            "A workspace/captured path is unsafe, unavailable, not a supported regular file, or over the file-size budget. Inspect the unsupported workspace content; ignored content is not reviewed."
+        }
+        "job_review_capture_stopped" => {
+            "Change capture was stopped by cancellation or the workflow deadline."
+        }
+        _ => {
+            "The review workflow could not complete its repository, input, or captured-change checks."
+        }
+    };
+    let requirements = if review_only {
+        "Review-only requires existing dirty changes at the canonical Git toplevel with an existing HEAD, supported nonsparse/non-unmerged index state without submodules or filters, and a job store outside the repository. It does not run an implementer or require a clean starting workspace."
+    } else {
+        "Implementation/review requires a clean Git toplevel with an existing HEAD, no nonignored untracked dirt, no sparse/unmerged/submodule state, and a job store outside the repository."
+    };
+    Some(TaskOutput {
+        stdout: String::new(),
+        warnings: vec![format!(
+            "[ERROR] {code}: {cause} {requirements} The assembled task limit is 8 KiB; reports and the complete change bundle including manifest are limited to 24 KiB, with at most 32 changed paths. No automatic fixes, retries, commits, merge or push are performed by the coordinator. Workspace or job-data writes may already have occurred; inspect the workspace and retain any prepared job artifacts."
+        )],
+        exit_code: 1,
+    })
+}
+
+fn job_task_failure(error: &coven::Error, task: &coven::jobs::TaskInput) -> Option<TaskOutput> {
+    match task {
+        coven::jobs::TaskInput::File(path) => job_prompt_failure(error, path),
+        coven::jobs::TaskInput::Inline(_) => job_inline_failure(error.code()),
+    }
+}
+
+fn job_inline_failure(code: &str) -> Option<TaskOutput> {
+    let explanation = match code {
+        "job_prompt_blank" => "The inline task must contain nonblank text.",
+        "job_inline_prompt_too_large" => {
+            "The inline task exceeds the 64 KiB UTF-8 byte limit. Use a shorter task; input is not truncated or summarized."
+        }
+        "job_managed_prompt_too_large" => {
+            "The complete assembled task, including saved context, exceeds the 8 KiB managed-task limit (--workers 2). Use a single worker (--workers 1) or a smaller task/source; single-agent jobs accept up to 64 KiB of assembled input."
+        }
+        _ => return None,
+    };
+    Some(TaskOutput {
+        stdout: String::new(),
+        warnings: vec![format!(
+            "[ERROR] {code}: {explanation} No agent was started and no job directory was created."
+        )],
+        exit_code: 1,
+    })
+}
+
 fn job_prompt_failure(error: &coven::Error, path: &std::path::Path) -> Option<TaskOutput> {
     let explanation = match error.code() {
         "job_prompt_file_not_found" => "The prompt file or a parent directory was not found.",
@@ -3209,7 +3511,7 @@ fn job_prompt_failure(error: &coven::Error, path: &std::path::Path) -> Option<Ta
         }
         "job_prompt_file_too_large" => "The prompt file exceeds the 64 KiB limit.",
         "job_managed_prompt_too_large" => {
-            "The prompt file exceeds the 8 KiB managed-task limit (--workers 2); single-agent jobs accept up to 64 KiB."
+            "The complete assembled task, including saved context, exceeds the 8 KiB managed-task limit (--workers 2). Use a single worker (--workers 1) or a smaller source; single-agent jobs accept up to 64 KiB of assembled input."
         }
         "job_prompt_file_unavailable" => {
             "The prompt file could not be opened or read; check its path, type, and accessibility."
@@ -3601,6 +3903,595 @@ fn collection_exit(delivery: Delivery) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn review_workflow_is_explicit_single_stage_and_keeps_input_and_worker_conflicts() {
+        let cli = Cli::try_parse_from([
+            "coven",
+            "job",
+            "run",
+            "--prompt",
+            "review changes",
+            "--workflow",
+            "review",
+            "--from",
+            "job-source",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Command::Job { command: Job::Run {
+            workflow: Some(JobWorkflow::Review), workers: 1, from_job: Some(id), dry_run: true, json: true, ..
+        } } if id == "job-source"));
+        for workers in ["1", "2"] {
+            for reversed in [false, true] {
+                let mut args = vec!["coven", "job", "run", "--prompt-file", "task.txt"];
+                if reversed {
+                    args.extend(["--workers", workers, "--workflow", "review"]);
+                } else {
+                    args.extend(["--workflow", "review", "--workers", workers]);
+                }
+                assert_eq!(
+                    Cli::try_parse_from(args)
+                        .err()
+                        .expect("explicit workers conflict")
+                        .exit_code(),
+                    2
+                );
+            }
+        }
+        for args in [
+            vec![
+                "coven",
+                "job",
+                "run",
+                "--workflow",
+                "review",
+                "--prompt",
+                "--dry-run",
+            ],
+            vec![
+                "coven",
+                "job",
+                "run",
+                "--workflow",
+                "review",
+                "--from",
+                "job-source",
+            ],
+            vec![
+                "coven",
+                "job",
+                "run",
+                "--workflow",
+                "review",
+                "--prompt",
+                "task",
+                "--prompt-file",
+                "task.txt",
+            ],
+            vec![
+                "coven",
+                "job",
+                "run",
+                "--workflow",
+                "review",
+                "--workflow",
+                "review",
+                "--prompt",
+                "task",
+            ],
+        ] {
+            assert_eq!(
+                Cli::try_parse_from(args)
+                    .err()
+                    .expect("invalid input/workflow")
+                    .exit_code(),
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn review_only_error_hints_expect_dirty_changes_not_clean_implementation_start() {
+        for code in [
+            "job_review_no_workspace_changes",
+            "job_review_workspace_not_clean",
+            "job_review_capture_unstable",
+            "job_review_changes_over_budget",
+            "job_review_nonignored_special_file",
+            "job_review_tree_scan_limit",
+            "job_review_tree_scan_budget_insufficient",
+            "job_review_ignore_query_limit",
+            "job_review_ignore_query_budget_insufficient",
+            "job_review_nested_repository_unsupported",
+            "job_review_path_not_utf8",
+        ] {
+            let output = job_implement_review_failure(code, Some(JobWorkflow::Review)).unwrap();
+            let warning = &output.warnings[0];
+            assert!(output.stdout.is_empty());
+            assert_eq!(output.exit_code, 1);
+            assert!(warning.contains("Review-only requires existing dirty changes"));
+            assert!(!warning.contains("requires a clean Git"));
+            assert!(!warning.contains("No agent was started"));
+            assert!(!warning.contains("no job directory was created"));
+        }
+        let noop = job_implement_review_failure(
+            "job_review_no_workspace_changes",
+            Some(JobWorkflow::Review),
+        )
+        .unwrap();
+        assert!(noop.warnings[0].contains("no supported existing workspace changes"));
+        let implement = job_implement_review_failure(
+            "job_review_workspace_not_clean",
+            Some(JobWorkflow::ImplementReview),
+        )
+        .unwrap();
+        assert!(implement.warnings[0].contains("requires a clean Git toplevel"));
+    }
+
+    #[test]
+    fn implement_review_workflow_is_explicit_closed_and_conflicts_with_explicit_workers() {
+        let cli = Cli::try_parse_from([
+            "coven",
+            "job",
+            "run",
+            "--prompt",
+            "implement",
+            "--workflow",
+            "implement-review",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Job {
+                command: Job::Run {
+                    workflow: Some(JobWorkflow::ImplementReview),
+                    workers: 1,
+                    dry_run: true,
+                    json: true,
+                    ..
+                }
+            }
+        ));
+        let default =
+            Cli::try_parse_from(["coven", "job", "run", "--prompt-file", "task.txt"]).unwrap();
+        assert!(matches!(
+            default.command,
+            Command::Job {
+                command: Job::Run {
+                    workflow: None,
+                    workers: 1,
+                    ..
+                }
+            }
+        ));
+        let research = Cli::try_parse_from([
+            "coven",
+            "job",
+            "run",
+            "--prompt",
+            "research",
+            "--workers",
+            "2",
+        ])
+        .unwrap();
+        assert!(matches!(
+            research.command,
+            Command::Job {
+                command: Job::Run {
+                    workflow: None,
+                    workers: 2,
+                    ..
+                }
+            }
+        ));
+        for workers in ["1", "2"] {
+            for reversed in [false, true] {
+                let mut args = vec!["coven", "job", "run", "--prompt", "task"];
+                if reversed {
+                    args.extend(["--workers", workers, "--workflow", "implement-review"]);
+                } else {
+                    args.extend(["--workflow", "implement-review", "--workers", workers]);
+                }
+                assert_eq!(
+                    Cli::try_parse_from(args)
+                        .err()
+                        .expect("explicit workers conflict")
+                        .exit_code(),
+                    2
+                );
+            }
+        }
+        for extra in [
+            vec!["--workflow", "unknown"],
+            vec![
+                "--workflow",
+                "implement-review",
+                "--workflow",
+                "implement-review",
+            ],
+            vec!["--workflow", "implement-review", "--prompt", "--dry-run"],
+        ] {
+            let mut args = vec!["coven", "job", "run", "--prompt-file", "task.txt"];
+            args.extend(extra);
+            assert_eq!(
+                Cli::try_parse_from(args)
+                    .err()
+                    .expect("invalid workflow/input")
+                    .exit_code(),
+                2
+            );
+        }
+        assert_eq!(
+            Cli::try_parse_from([
+                "coven",
+                "job",
+                "run",
+                "--workflow",
+                "implement-review",
+                "--prompt",
+                "--dry-run"
+            ])
+            .err()
+            .expect("dry-run must not become inline task text")
+            .exit_code(),
+            2
+        );
+    }
+
+    #[test]
+    fn implement_review_error_family_is_helpful_without_false_preflight_or_body_claims() {
+        for (code, cause) in [
+            (
+                "job_review_workspace_not_clean",
+                "staged, unstaged, or nonignored untracked changes",
+            ),
+            (
+                "job_review_requires_git_toplevel",
+                "not a subdirectory or a non-Git directory",
+            ),
+            (
+                "job_review_store_inside_repository",
+                "job-store namespace outside",
+            ),
+            (
+                "job_review_git_not_found",
+                "Git command could not be found on PATH",
+            ),
+            ("job_review_head_invalid", "unborn or invalid HEAD"),
+            (
+                "job_review_git_filters_unsupported",
+                "Configured Git filters are unsupported",
+            ),
+            (
+                "job_review_index_unsupported",
+                "unmerged entries or submodules",
+            ),
+            ("job_review_changed_paths_limit", "exceed the 32-path limit"),
+            (
+                "job_review_changes_over_budget",
+                "exceeds the 24 KiB budget",
+            ),
+            ("job_review_capture_unstable", "Workspace contents changed"),
+            (
+                "job_review_nonignored_special_file",
+                "nonignored special file, such as a FIFO",
+            ),
+            (
+                "job_review_tree_scan_limit",
+                "entry, depth, path-length, or aggregate-pathname limit",
+            ),
+            (
+                "job_review_tree_scan_budget_insufficient",
+                "mandatory remaining captures cannot fit the current audit budget",
+            ),
+            (
+                "job_review_ignore_query_limit",
+                "bounded Git ignore-classification queries",
+            ),
+            (
+                "job_review_ignore_query_budget_insufficient",
+                "mandatory remaining captures cannot fit the current query budget",
+            ),
+            (
+                "job_review_nested_repository_unsupported",
+                "unsupported nested repository boundary",
+            ),
+            (
+                "job_review_path_not_utf8",
+                "workspace path cannot be represented",
+            ),
+            (
+                "job_review_repository_changed",
+                "HEAD or repository identity changed",
+            ),
+            (
+                "job_review_generated_prompt_too_large",
+                "not silently truncated or summarized",
+            ),
+            (
+                "job_review_future_capture_failure",
+                "could not complete its repository",
+            ),
+            (
+                "job_implement_review_capture_changed",
+                "could not complete its repository",
+            ),
+        ] {
+            let output =
+                job_implement_review_failure(code, Some(JobWorkflow::ImplementReview)).unwrap();
+            assert!(output.stdout.is_empty());
+            assert_eq!(output.exit_code, 1);
+            assert!(output.warnings[0].contains(cause), "{code}");
+            assert!(output.warnings[0].contains("clean Git toplevel with an existing HEAD"));
+            assert!(output.warnings[0].contains("retain any prepared job artifacts"));
+            assert!(output.warnings[0].contains("writes may already have occurred"));
+            assert!(!output.warnings[0].contains("No agent was started"));
+            assert!(!output.warnings[0].contains("no job directory was created"));
+            if matches!(
+                code,
+                "job_review_nonignored_special_file"
+                    | "job_review_tree_scan_limit"
+                    | "job_review_tree_scan_budget_insufficient"
+                    | "job_review_ignore_query_limit"
+                    | "job_review_ignore_query_budget_insufficient"
+                    | "job_review_nested_repository_unsupported"
+                    | "job_review_path_not_utf8"
+            ) {
+                assert!(output.warnings[0].contains("Ignored content is not reviewed"));
+                assert!(!output.warnings[0].contains("delete the FIFO"));
+                assert!(!output.warnings[0].contains("git reset"));
+            }
+        }
+        assert!(job_implement_review_failure("input_or_storage_unavailable", None).is_none());
+        assert!(job_implement_review_failure("job_implement_review_bad\x1b", None).is_none());
+        assert!(
+            job_implement_review_failure("job_review_bad\x1bPRIVATE_TASK_TEXT", None).is_none()
+        );
+    }
+
+    #[test]
+    fn job_task_input_group_requires_exactly_one_file_or_inline_value() {
+        let file =
+            Cli::try_parse_from(["coven", "job", "run", "--prompt-file", "task.txt"]).unwrap();
+        assert!(
+            matches!(file.command, Command::Job { command: Job::Run { prompt_file: Some(path), prompt: None, .. } } if path == PathBuf::from("task.txt"))
+        );
+        let inline = Cli::try_parse_from([
+            "coven",
+            "job",
+            "run",
+            "--prompt",
+            "literal\n$HOME",
+            "--from",
+            "job-source",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(
+            matches!(inline.command, Command::Job { command: Job::Run { prompt_file: None, prompt: Some(text), from_job: Some(id), dry_run: true, .. } } if text == "literal\n$HOME" && id == "job-source")
+        );
+        for extra in [
+            vec![],
+            vec!["--from", "job-source"],
+            vec!["--prompt-file", "task.txt", "--prompt", "literal"],
+            vec!["--prompt", "one", "--prompt", "two"],
+            vec!["--prompt-file", "one", "--prompt-file", "two"],
+            vec!["--prompt", "--dry-run"],
+        ] {
+            let mut args = vec!["coven", "job", "run"];
+            args.extend(extra);
+            let error = Cli::try_parse_from(args)
+                .err()
+                .expect("invalid task input must be rejected");
+            assert_eq!(error.exit_code(), 2);
+        }
+        let explicit = Cli::try_parse_from([
+            "coven",
+            "job",
+            "run",
+            "--prompt=--literal",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        assert!(
+            matches!(explicit.command, Command::Job { command: Job::Run { prompt: Some(text), dry_run: true, json: true, .. } } if text == "--literal")
+        );
+        for both in [false, true] {
+            let mut cli =
+                Cli::try_parse_from(["coven", "job", "run", "--prompt-file", "task.txt"]).unwrap();
+            if let Command::Job {
+                command:
+                    Job::Run {
+                        prompt_file,
+                        prompt,
+                        ..
+                    },
+            } = &mut cli.command
+            {
+                if both {
+                    *prompt = Some("INLINE_PRIVATE_INPUT".into());
+                } else {
+                    *prompt_file = None;
+                }
+            }
+            match run(cli) {
+                Err(error) => assert_eq!(error.code(), "invalid_cli_arguments"),
+                Ok(_) => panic!("manually constructed invalid input pair must be refused"),
+            }
+        }
+    }
+
+    #[test]
+    fn inline_error_hints_never_claim_a_missing_file_or_echo_task_text() {
+        for code in [
+            "job_prompt_blank",
+            "job_inline_prompt_too_large",
+            "job_managed_prompt_too_large",
+        ] {
+            let output = job_inline_failure(code).unwrap();
+            assert!(output.stdout.is_empty());
+            assert_eq!(output.exit_code, 1);
+            assert!(
+                output.warnings[0]
+                    .contains("No agent was started and no job directory was created")
+            );
+            assert!(!output.warnings[0].contains("Requested --prompt-file"));
+            assert!(!output.warnings[0].contains("not found"));
+        }
+        for code in [
+            "input_or_storage_unavailable",
+            "job_prompt_file_not_found",
+            "job_control_unconfirmed",
+        ] {
+            assert!(job_inline_failure(code).is_none());
+        }
+        assert!(
+            job_inline_failure("job_inline_prompt_too_large")
+                .unwrap()
+                .warnings[0]
+                .contains("64 KiB UTF-8 byte limit")
+        );
+    }
+
+    #[test]
+    fn job_from_selects_one_saved_id_for_a_fresh_job_without_changing_workspace() {
+        let cli =
+            Cli::try_parse_from(["coven", "job", "run", "--prompt-file", "next.txt"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Job {
+                command: Job::Run { from_job: None, .. }
+            }
+        ));
+        let cli = Cli::try_parse_from([
+            "coven",
+            "job",
+            "run",
+            "/new/project",
+            "--prompt-file",
+            "next.txt",
+            "--from",
+            "job-research",
+            "--workers",
+            "2",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Command::Job { command: Job::Run {
+            workspace, from_job: Some(id), workers: 2, dry_run: true, json: true, ..
+        } } if workspace == PathBuf::from("/new/project") && id == "job-research"));
+        assert!(
+            Cli::try_parse_from([
+                "coven",
+                "job",
+                "run",
+                "--prompt-file",
+                "next.txt",
+                "--from",
+                "job-a",
+                "--from",
+                "job-b",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["coven", "job", "run", "--prompt-file", "next.txt", "--from"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn source_input_errors_are_safe_explanatory_preflight_only_outputs() {
+        for code in [
+            "job_context_source_id_invalid",
+            "job_context_source_job_missing",
+            "job_context_source_job_unavailable",
+            "job_context_source_record_invalid",
+            "job_context_source_not_terminal",
+            "job_context_source_inconsistent",
+            "job_context_source_answer_missing",
+            "job_context_source_answer_type",
+            "job_context_source_answer_read",
+            "job_context_source_answer_not_private",
+            "job_context_source_answer_not_utf8",
+            "job_context_source_answer_empty",
+            "job_context_new_task_not_utf8",
+            "job_context_new_task_blank",
+            "job_context_prompt_too_large",
+            "job_managed_prompt_too_large",
+        ] {
+            let output = job_source_failure(code, "job-source").unwrap();
+            assert!(output.stdout.is_empty());
+            assert_eq!(output.exit_code, 1);
+            assert_eq!(output.warnings.len(), 1);
+            assert!(output.warnings[0].contains("Requested --from: \"job-source\""));
+            assert!(
+                output.warnings[0]
+                    .contains("No agent was started and no job directory was created")
+            );
+            assert!(!output.warnings[0].contains("control.sock"));
+            assert!(!output.warnings[0].contains("instance_id"));
+        }
+        for code in [
+            "input_or_storage_unavailable",
+            "job_control_unconfirmed",
+            "job_context_snapshot_write_failed",
+        ] {
+            assert!(job_source_failure(code, "job-source").is_none());
+        }
+        let requested = "bad-\"\n\x1b\u{202e}\u{1f980}";
+        let output = job_source_failure("job_context_source_id_invalid", requested).unwrap();
+        let warning = &output.warnings[0];
+        assert!(warning.is_ascii());
+        assert!(!warning.contains('\x1b'));
+        assert!(!warning.contains('\n'));
+        let quoted = warning
+            .split_once("Requested --from: ")
+            .unwrap()
+            .1
+            .split_once(". The --from")
+            .unwrap()
+            .0;
+        assert_eq!(serde_json::from_str::<String>(quoted).unwrap(), requested);
+        let managed = job_source_failure("job_managed_prompt_too_large", "job-source").unwrap();
+        assert!(managed.warnings[0].contains("complete assembled task, including saved context"));
+        assert!(managed.warnings[0].contains("--workers 1"));
+    }
+
+    #[test]
+    fn job_status_and_cancel_are_id_queries_with_explicit_json_output() {
+        for operation in ["status", "cancel"] {
+            for json in [false, true] {
+                let mut args = vec!["coven", "job", operation, "job-example"];
+                if json {
+                    args.push("--json");
+                }
+                let cli = Cli::try_parse_from(args).unwrap();
+                let (job_id, parsed) = match cli.command {
+                    Command::Job {
+                        command: Job::Status { job_id, json } | Job::Cancel { job_id, json },
+                    } => (job_id, json),
+                    _ => panic!("expected owner status or cancellation request"),
+                };
+                assert_eq!(job_id, "job-example");
+                assert_eq!(parsed, json);
+            }
+            assert!(Cli::try_parse_from(["coven", "job", operation]).is_err());
+            assert!(
+                Cli::try_parse_from(["coven", "job", operation, "job-example", "--pid", "123"])
+                    .is_err()
+            );
+            assert!(
+                Cli::try_parse_from(["coven", "job", operation, "job-example", "--force"]).is_err()
+            );
+        }
+    }
+
     #[test]
     fn job_run_defaults_workspace_to_invocation_cwd_and_queries_accept_ids() {
         let cli = Cli::try_parse_from(["coven", "job", "run", "--prompt-file", "task.md"]).unwrap();

@@ -84,7 +84,11 @@ const FINAL_WAIT: Duration = Duration::from_secs(1);
 const JOB_CONTEXT_ENV: &str = "COVEN_JOB_CONTEXT";
 
 extern "C" fn cancel(signal: libc::c_int) {
-    let _ = CANCEL.compare_exchange(0, signal, Ordering::Relaxed, Ordering::Relaxed);
+    latch_cancel(&CANCEL, signal);
+}
+
+fn latch_cancel(latch: &AtomicI32, signal: i32) {
+    let _ = latch.compare_exchange(0, signal, Ordering::Relaxed, Ordering::Relaxed);
 }
 
 struct Signals {
@@ -148,6 +152,11 @@ pub(crate) fn acquire_signal_lease() -> Option<SignalLease> {
 impl SignalLease {
     pub(crate) fn cancelled(&self) -> bool {
         CANCEL.load(Ordering::Relaxed) != 0
+    }
+
+    /// Latch an accepted active cancellation; signaling remains with the owner.
+    pub(crate) fn request_cancel(&self) {
+        latch_cancel(&CANCEL, libc::SIGINT);
     }
 }
 
@@ -285,19 +294,60 @@ fn require_prompt_delivery(outcome: &mut Outcome, written: usize, expected: usiz
     }
 }
 
-/// Inherits provider configuration/credentials. The embedding CLI must not run
-/// another child reaper or change signal dispositions while this call owns them.
-pub(crate) fn run(request: &Request) -> Outcome {
-    run_with_progress(request, &mut |_| {})
+fn stop_cause(current: Status, cancelled: bool, expired: bool) -> Option<Status> {
+    if !matches!(current, Status::Exited) {
+        Some(current)
+    } else if cancelled {
+        Some(Status::Cancelled)
+    } else if expired {
+        Some(Status::Timeout)
+    } else {
+        None
+    }
 }
 
-/// Observer calls are synchronous and must be nonblocking and nonpanicking.
-/// Reentrant runs are rejected by the same exclusive guard as concurrent runs.
+fn runtime_cancel_requested(stopping: bool, runtime: &mut dyn FnMut(bool) -> bool) -> bool {
+    runtime(stopping) && !stopping
+}
+
+fn poll_runtime(
+    lease: &SignalLease,
+    runtime: &mut dyn FnMut(bool) -> bool,
+    current: Status,
+    deadline: Instant,
+) -> Option<Status> {
+    let cause = stop_cause(current, lease.cancelled(), Instant::now() >= deadline);
+    // Poll even during cleanup so the owner can refuse late control requests.
+    if runtime_cancel_requested(cause.is_some(), runtime) {
+        lease.request_cancel();
+    }
+    stop_cause(
+        cause.unwrap_or(Status::Exited),
+        lease.cancelled(),
+        Instant::now() >= deadline,
+    )
+}
+
+/// Inherits provider configuration/credentials. The app holds the actual lease
+/// from before owner readiness through final persistence; this call never resets it.
+pub(crate) fn run(
+    request: &Request,
+    lease: &SignalLease,
+    runtime: &mut dyn FnMut(bool) -> bool,
+) -> Outcome {
+    run_with_progress(request, lease, &mut |_| {}, runtime)
+}
+
+/// Both callbacks are synchronous and must be nonblocking and nonpanicking.
+/// Runtime receives actual stopping state; true requests cancellation only while
+/// active. The lease holder must not start another transport with the same lease.
 /// Elapsed time includes setup and cleanup, not necessarily active provider work.
 /// Observers receive no captured output and cannot report transport failures.
 pub(crate) fn run_with_progress(
     request: &Request,
+    lease: &SignalLease,
     observer: &mut dyn FnMut(TransportProgress),
+    runtime: &mut dyn FnMut(bool) -> bool,
 ) -> Outcome {
     let started = Instant::now();
     let mut progress = RateLimiter::new();
@@ -314,18 +364,11 @@ pub(crate) fn run_with_progress(
         return outcome;
     }
     let deadline = started + request.timeout;
-    let Some(lease) = acquire_signal_lease() else {
-        return outcome;
-    };
     let Ok(bound) = crate::platform::job_descriptor_bound() else {
         return outcome;
     };
-    if lease.cancelled() || Instant::now() >= deadline {
-        outcome.status = if lease.cancelled() {
-            Status::Cancelled
-        } else {
-            Status::Timeout
-        };
+    if let Some(cause) = poll_runtime(lease, runtime, Status::Exited, deadline) {
+        outcome.status = cause;
         return outcome;
     }
     let mut command = Command::new(&request.executable);
@@ -346,6 +389,10 @@ pub(crate) fn run_with_progress(
             }
             crate::platform::job_child_cloexec(bound)
         });
+    }
+    if let Some(cause) = poll_runtime(lease, runtime, Status::Exited, deadline) {
+        outcome.status = cause;
+        return outcome;
     }
     let Ok(child) = command.spawn() else {
         return outcome;
@@ -383,18 +430,12 @@ pub(crate) fn run_with_progress(
     let mut killed_at = None;
     let mut written = 0;
     loop {
+        let reason = poll_runtime(lease, runtime, outcome.status, deadline);
         let now = Instant::now();
-        if stopping.is_none() {
-            let reason = if lease.cancelled() {
-                Some(Status::Cancelled)
-            } else if now >= deadline {
-                Some(Status::Timeout)
-            } else {
-                None
-            };
-            if let Some(reason) = reason {
-                outcome.status = reason;
-                stopping = Some(now);
+        if let Some(reason) = reason.filter(|_| stopping.is_none()) {
+            outcome.status = reason;
+            stopping = Some(now);
+            if killed_at.is_none() {
                 owned.signal(if matches!(reason, Status::Cancelled) {
                     libc::SIGINT
                 } else {
@@ -413,10 +454,12 @@ pub(crate) fn run_with_progress(
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => {
-                    outcome.status = Status::CaptureError;
                     outcome.output_complete = false;
-                    stopping.get_or_insert(now);
-                    owned.signal(libc::SIGTERM);
+                    if stopping.is_none() {
+                        outcome.status = Status::CaptureError;
+                        stopping = Some(now);
+                        owned.signal(libc::SIGTERM);
+                    }
                 }
             }
         }
@@ -431,6 +474,11 @@ pub(crate) fn run_with_progress(
             stdin.take();
         }
         if outcome.child_reaped && stdout.is_none() && stderr.is_none() {
+            // Last active-control boundary: exit zero is a physical fact, not
+            // permission to ignore a cancellation accepted before finalization.
+            if let Some(cause) = poll_runtime(lease, runtime, outcome.status, deadline) {
+                outcome.status = cause;
+            }
             break;
         }
         if killed_at.is_some_and(|at| now.duration_since(at) >= FINAL_WAIT) {
@@ -541,6 +589,70 @@ pub(crate) fn run_with_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_latch_keeps_the_first_request_or_signal() {
+        let latch = AtomicI32::new(0);
+        latch_cancel(&latch, libc::SIGINT);
+        latch_cancel(&latch, libc::SIGTERM);
+        assert_eq!(latch.load(Ordering::Relaxed), libc::SIGINT);
+        let latch = AtomicI32::new(0);
+        latch_cancel(&latch, libc::SIGTERM);
+        latch_cancel(&latch, libc::SIGINT);
+        assert_eq!(latch.load(Ordering::Relaxed), libc::SIGTERM);
+    }
+
+    #[test]
+    fn runtime_sees_stopping_and_cannot_replace_an_existing_cause() {
+        for current in [
+            Status::Timeout,
+            Status::Cancelled,
+            Status::CaptureError,
+            Status::OutputLimit,
+        ] {
+            let cause = stop_cause(current, true, true).unwrap();
+            assert_eq!(
+                std::mem::discriminant(&cause),
+                std::mem::discriminant(&current)
+            );
+        }
+        let expired = stop_cause(Status::Exited, false, true).unwrap();
+        assert!(matches!(expired, Status::Timeout));
+        let mut seen = None;
+        assert!(!runtime_cancel_requested(true, &mut |stopping| {
+            seen = Some(stopping);
+            true
+        }));
+        assert_eq!(seen, Some(true));
+        assert!(runtime_cancel_requested(false, &mut |stopping| {
+            assert!(!stopping);
+            true
+        }));
+        assert!(matches!(
+            stop_cause(expired, true, true),
+            Some(Status::Timeout)
+        ));
+    }
+
+    #[test]
+    fn final_active_cancellation_overrides_success_not_physical_exit_facts() {
+        let mut outcome = Outcome {
+            status: Status::Exited,
+            exit_code: Some(0),
+            stdout: b"answer".to_vec(),
+            stderr: b"diagnostic".to_vec(),
+            output_complete: true,
+            child_reaped: true,
+            local_group_absent: true,
+        };
+        assert!(stop_cause(outcome.status, false, false).is_none());
+        outcome.status = stop_cause(outcome.status, true, false).unwrap();
+        assert!(matches!(outcome.status, Status::Cancelled));
+        assert_eq!(outcome.exit_code, Some(0));
+        assert!(outcome.child_reaped && outcome.local_group_absent && outcome.output_complete);
+        assert_eq!(outcome.stdout, b"answer");
+        assert_eq!(outcome.stderr, b"diagnostic");
+    }
 
     #[test]
     fn progress_waits_for_five_seconds() {

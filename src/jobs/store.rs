@@ -432,6 +432,7 @@ impl JobStore {
             return Err(Error("job_list_limit_invalid"));
         }
         let mut rows = Vec::<Value>::new();
+        let mut registrations = std::collections::BTreeMap::<String, Value>::new();
         let mut diagnostics = Vec::<&str>::new();
         let mut examined = 0usize;
         let mut total = 0usize;
@@ -498,6 +499,12 @@ impl JobStore {
                         );
                         let value = crate::strict_json::decode(&bytes?)?;
                         self.project(id, &value, &mut row)?;
+                        if row["recorded_status"] == "running" {
+                            registrations.insert(
+                                id.to_owned(),
+                                super::control::registration(&value["control"], id),
+                            );
+                        }
                         if fallback {
                             return Err(Error("job_result_missing_running_fallback"));
                         }
@@ -518,11 +525,59 @@ impl JobStore {
                             .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
                     });
                     rows.truncate(limit);
+                    registrations.retain(|id, _| {
+                        rows.iter()
+                            .any(|row| row["id"].as_str() == Some(id.as_str()))
+                    });
                 }
             }
         }
         diagnostics.sort_unstable();
         diagnostics.dedup();
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let mut probed = 0usize;
+        let mut confirmed = 0usize;
+        let mut eligible = 0usize;
+        for row in &mut rows {
+            let id = row["id"].as_str().unwrap().to_owned();
+            let reg = registrations.get(&id);
+            let supported = reg.is_some_and(|reg| reg["contract"] == "coven.job-control.v1");
+            if row["recorded_status"] == "running" && supported {
+                eligible += 1;
+            }
+            let reason = if row["recorded_status"] != "running" {
+                Some("terminal_or_invalid")
+            } else if !supported {
+                Some("legacy_or_invalid_registration")
+            } else if probed == 8 || Instant::now() >= deadline {
+                Some("budget")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                row["owner"] = json!({"owner_state":"not_probed","reason":reason,"live_owner_phase":null,
+                    "remote_cancellation_confirmed":false,"termination_confirmed":false});
+                row["effective_status"] = if row["recorded_status"] == "running"
+                    || row["recorded_status"].is_null()
+                    || row["status"] == "unknown"
+                {
+                    json!("interrupted_or_unknown")
+                } else {
+                    row["recorded_status"].clone()
+                };
+            } else {
+                probed += 1;
+                let per_deadline = deadline.min(Instant::now() + Duration::from_millis(50));
+                let view = super::control::probe_row(self, &id, reg.unwrap(), per_deadline);
+                if view["owner_state"] == "confirmed" {
+                    confirmed += 1;
+                }
+                row["effective_status"] = view["effective_status"].clone();
+                row["owner"] = json!({"owner_state":view["owner_state"],"live_owner_phase":view["live_owner_phase"],
+                    "diagnostic":view["diagnostic"],"source":view["source"],
+                    "remote_cancellation_confirmed":false,"termination_confirmed":false});
+            }
+        }
         let mut output = json!({"contract":"coven.job-list.v1","root":self.root,"jobs":rows,
             "limit":limit,"total":if coverage_complete {Some(total)} else {None},
             "observed_total":total,"has_more":total > rows.len() || !coverage_complete,
@@ -530,7 +585,10 @@ impl JobStore {
                 "ordering":"created_at_desc_id_asc_within_examined_subset"},
             "inspection":{"partial":!diagnostics.is_empty(),"diagnostics":diagnostics,
                 "suggested_exit_code":if diagnostics.is_empty() {0} else {1}},
-            "limits":{"entries":ENTRY_LIMIT,"record_bytes":RECORD_LIMIT,"aggregate_read_bytes":READ_BUDGET,
+            "probe_stats":{"eligible":eligible,"probed":probed,"confirmed":confirmed,"unconfirmed":probed-confirmed,
+                "not_probed":rows.len()-probed,"scope":"selected_rows_before_output_trim"},
+            "limits":{"live_probes":8,"live_probe_milliseconds":50,"aggregate_probe_milliseconds":250,
+                "entries":ENTRY_LIMIT,"record_bytes":RECORD_LIMIT,"aggregate_read_bytes":READ_BUDGET,
                 "rows":ROW_LIMIT,"serialized_bytes":OUTPUT_LIMIT}});
         // CLI framing is pretty JSON followed by one LF. Recheck the whole
         // envelope after each trim, including diagnostic/health metadata changes.
@@ -577,23 +635,7 @@ impl JobStore {
             .as_u64()
             .ok_or(Error("job_record_time_invalid"))?;
         let managed = value["record_kind"].as_str() == Some("managed_run");
-        let status = value["status"]
-            .as_str()
-            .ok_or(Error("job_record_status_invalid"))?;
-        if !(if managed {
-            matches!(
-                status,
-                "running"
-                    | "managed_completed"
-                    | "managed_partial"
-                    | "managed_cancelled"
-                    | "managed_timed_out"
-            )
-        } else {
-            matches!(status, "running" | "process_succeeded" | "not_completed")
-        }) {
-            return Err(Error("job_record_status_invalid"));
-        }
+        let status = known_status(value)?;
         for data in [workspace, locator] {
             if data.len() > 16 * 1024 {
                 return Err(Error("job_record_metadata_limit"));
@@ -634,8 +676,58 @@ impl JobStore {
                     .as_u64()
                     .ok_or(Error("job_record_workers_invalid"))?
             );
+            if matches!(
+                value["workflow"]["kind"].as_str(),
+                Some("implement_review_v1" | "review_changes_v1")
+            ) {
+                row["workflow_kind"] = value["workflow"]["kind"].clone();
+            }
         }
         Ok(())
+    }
+
+    /// The same schema/location/status validation is used for terminal cache fallback.
+    pub(super) fn recorded_status<'a>(&self, id: &str, value: &'a Value) -> Result<&'a str> {
+        self.project(id, value, &mut json!({}))?;
+        known_status(value)
+    }
+}
+
+fn known_status(value: &Value) -> Result<&str> {
+    if !value["record_kind"].is_null() && value["record_kind"] != "managed_run" {
+        return Err(Error("job_record_kind_invalid"));
+    }
+    let status = value["status"]
+        .as_str()
+        .ok_or(Error("job_record_status_invalid"))?;
+    let valid = if value["record_kind"].as_str() == Some("managed_run") {
+        let workflow = &value["workflow"];
+        if workflow.get("kind").is_some() {
+            // Named workflows use the same closed, full managed-record contract
+            // as child inspection. Extra baseline/handoff data is not authority.
+            if super::lineage::projection("job-status", Ok(value.clone())).1 {
+                return Err(Error("job_record_workflow_invalid"));
+            }
+        } else if workflow != &json!({"workers":2}) {
+            // Preserve only the existing minimal research/cache DTO, not an
+            // unnamed extensible workflow or a new workflow disguised as legacy.
+            return Err(Error("job_record_workflow_invalid"));
+        }
+        matches!(
+            status,
+            "running"
+                | "managed_completed"
+                | "managed_partial"
+                | "managed_cancelled"
+                | "managed_timed_out"
+        )
+    } else {
+        matches!(status, "running" | "process_succeeded" | "not_completed")
+    };
+    if valid {
+        Ok(status)
+    } else {
+        Err(Error("job_record_status_invalid"))
     }
 }
 
@@ -1184,6 +1276,101 @@ mod tests {
         assert_eq!(listed["jobs"][0]["model"], Value::Null);
         assert_eq!(listed["jobs"][0]["workers"], 2);
         assert_eq!(listed["inspection"]["suggested_exit_code"], 0);
+    }
+
+    #[test]
+    fn review_kind_lists_and_terminal_cache_validate_full_ordered_workflow() {
+        let temp = fixture();
+        let selected = store(&temp);
+        let directory = selected.allocate().unwrap();
+        let id = directory.file_name().unwrap().to_str().unwrap();
+        let bytes = record(
+            &selected,
+            &directory,
+            Path::new("/logical/absent-workspace"),
+            "managed_completed",
+        );
+        let mut value: Value = serde_json::from_slice(&bytes).unwrap();
+        value["record_kind"] = json!("managed_run");
+        value["adapter"] = json!("coven-managed-v1");
+        value["protocol"] = Value::Null;
+        value["workflow"] = json!({"version":1,"kind":"implement_review_v1","workers":1,
+            "max_direct_agent_jobs":2,"status":"completed","roles":[
+                {"role":"implementer","status":"accepted"},{"role":"reviewer","status":"accepted"}]});
+        value["coordinator"] = json!({"outcome":"completed"});
+        value["answer"] = json!({"available":true,"partial":false,"bytes":17});
+        fs::write(
+            directory.join("result.json"),
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            selected.recorded_status(id, &value).unwrap(),
+            "managed_completed"
+        );
+        let listed = selected.list(50).unwrap();
+        assert_eq!(listed["inspection"]["suggested_exit_code"], 0);
+        assert_eq!(listed["jobs"][0]["workflow_kind"], "implement_review_v1");
+        assert_eq!(listed["jobs"][0]["workers"], 1);
+        assert!(listed["jobs"][0]["model"].is_null());
+        for kind in ["unknown_v1", "two_contributors_synthesis_v1"] {
+            let mut invalid = value.clone();
+            invalid["workflow"]["kind"] = json!(kind);
+            assert!(selected.recorded_status(id, &invalid).is_err());
+        }
+        value["workflow"]["roles"]
+            .as_array_mut()
+            .unwrap()
+            .swap(0, 1);
+        assert!(selected.recorded_status(id, &value).is_err());
+        fs::write(
+            directory.join("result.json"),
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .unwrap();
+        let listed = selected.list(50).unwrap();
+        assert_eq!(listed["jobs"][0]["status"], "unknown");
+        assert_eq!(listed["inspection"]["suggested_exit_code"], 1);
+    }
+
+    #[test]
+    fn review_only_terminal_cache_and_list_require_one_reviewer_not_an_implementation_plan() {
+        let temp = fixture();
+        let selected = store(&temp);
+        let directory = selected.allocate().unwrap();
+        let id = directory.file_name().unwrap().to_str().unwrap();
+        let bytes = record(
+            &selected,
+            &directory,
+            Path::new("/logical/deleted-workspace"),
+            "managed_completed",
+        );
+        let mut value: Value = serde_json::from_slice(&bytes).unwrap();
+        value["record_kind"] = json!("managed_run");
+        value["adapter"] = json!("coven-managed-v1");
+        value["protocol"] = Value::Null;
+        value["workflow"] = json!({"version":1,"kind":"review_changes_v1","workers":1,
+            "max_direct_agent_jobs":1,"status":"completed","roles":[{"role":"reviewer","status":"accepted"}],
+            "handoff":{"sha256":"captured","path_count":1}});
+        value["baseline"] = json!({"head":"baseline","observed_initial_clean":false});
+        value["coordinator"] = json!({"outcome":"completed"});
+        value["answer"] = json!({"available":true,"partial":false,"bytes":17});
+        assert_eq!(
+            selected.recorded_status(id, &value).unwrap(),
+            "managed_completed"
+        );
+        fs::write(
+            directory.join("result.json"),
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .unwrap();
+        let listed = selected.list(50).unwrap();
+        assert_eq!(listed["jobs"][0]["workflow_kind"], "review_changes_v1");
+        assert_eq!(listed["inspection"]["suggested_exit_code"], 0);
+        value["workflow"]["roles"] = json!([]);
+        assert!(selected.recorded_status(id, &value).is_err());
+        value["workflow"]["roles"] = json!([{"role":"implementer","status":"accepted"}]);
+        assert!(selected.recorded_status(id, &value).is_err());
     }
 
     #[test]
