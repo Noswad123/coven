@@ -9,6 +9,70 @@ use std::{
 #[path = "../../../team_controller/tests/reporting_lane.rs"]
 pub(in crate::handoff_reporting::native) mod normal_lane;
 
+fn socket_fcntl(raw: std::os::fd::RawFd, command: libc::c_int, value: libc::c_int) -> libc::c_int {
+    // SAFETY: callers retain ownership of raw; commands use integer arguments.
+    unsafe { libc::fcntl(raw, command, value) }
+}
+
+fn assert_socket_flags(fd: &OwnedFd) {
+    let descriptor_flags = socket_fcntl(fd.as_raw_fd(), libc::F_GETFD, 0);
+    assert!(descriptor_flags >= 0);
+    assert_ne!(descriptor_flags & libc::FD_CLOEXEC, 0);
+    let status_flags = socket_fcntl(fd.as_raw_fd(), libc::F_GETFL, 0);
+    assert!(status_flags >= 0);
+    assert_ne!(status_flags & libc::O_NONBLOCK, 0);
+}
+
+#[test]
+fn socket_setup_is_nonblocking_and_close_on_exec_before_connect() {
+    let fd = nonblocking_socket().unwrap();
+    assert_socket_flags(&fd);
+}
+
+#[test]
+fn socket_setup_fcntl_fallback_sets_flags_and_keeps_io_nonblocking() {
+    let (stream, _peer) = UnixStream::pair().unwrap();
+    let fd = OwnedFd::from(stream);
+    // Rust creates close-on-exec streams; clear it to exercise the fallback.
+    assert_eq!(socket_fcntl(fd.as_raw_fd(), libc::F_SETFD, 0), 0);
+    let original = socket_fcntl(fd.as_raw_fd(), libc::F_GETFL, 0);
+    assert!(original >= 0);
+    let fd = configure_socket(fd, socket_fcntl).unwrap();
+    assert_socket_flags(&fd);
+    assert_eq!(
+        socket_fcntl(fd.as_raw_fd(), libc::F_GETFL, 0),
+        original | libc::O_NONBLOCK
+    );
+    let mut stream = UnixStream::from(fd);
+    assert_eq!(
+        stream.read(&mut [0]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn socket_setup_each_fcntl_failure_closes_descriptor_without_later_calls() {
+    for fail_at in 0..4 {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let mut calls = 0;
+        let result = configure_socket(OwnedFd::from(stream), |raw, command, value| {
+            let current = calls;
+            calls += 1;
+            if current == fail_at {
+                -1
+            } else {
+                socket_fcntl(raw, command, value)
+            }
+        });
+        assert_eq!(result.unwrap_err().code(), "native_reporting_socket");
+        assert_eq!(calls, fail_at + 1);
+        // EOF proves the owned endpoint closed; unlike probing its raw number,
+        // this assertion cannot race descriptor reuse in parallel tests.
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    }
+}
+
 struct ControlledHost {
     source: bool,
     revoked: Arc<AtomicBool>,

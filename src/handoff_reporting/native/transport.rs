@@ -21,6 +21,52 @@ use std::{
 const MAX_WIRE: usize = 512 * 1024;
 const SLICE: Duration = Duration::from_millis(10);
 
+fn nonblocking_socket() -> Result<OwnedFd> {
+    // Keep atomic descriptor setup on Linux. Darwin does not accept these
+    // socket-type flags; its fallback must finish before connect can run.
+    #[cfg(target_os = "linux")]
+    let kind = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let kind = libc::SOCK_STREAM;
+    // SAFETY: socket has no borrowed pointers.
+    let raw = unsafe { libc::socket(libc::AF_UNIX, kind, 0) };
+    require(raw >= 0, "native_reporting_socket")?;
+    // SAFETY: raw is a newly owned, valid descriptor. Adopt it before any
+    // fallible configuration so every failure closes it.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    #[cfg(not(target_os = "linux"))]
+    let fd = configure_socket(fd, |raw, command, value| {
+        // SAFETY: raw remains owned; each command takes an integer argument.
+        unsafe { libc::fcntl(raw, command, value) }
+    })?;
+    Ok(fd)
+}
+
+// The fallback is exercised on Linux too, including each failure exit. Unlike
+// Linux's socket flags, fcntl cannot make close-on-exec atomic with creation on
+// macOS: a concurrent fork/exec can inherit it during setup. Keep it private
+// until configuration succeeds, as with the other Unix socket/pipe fallbacks.
+#[cfg(any(not(target_os = "linux"), test))]
+fn configure_socket(
+    fd: OwnedFd,
+    mut fcntl: impl FnMut(std::os::fd::RawFd, libc::c_int, libc::c_int) -> libc::c_int,
+) -> Result<OwnedFd> {
+    let raw = fd.as_raw_fd();
+    let descriptor_flags = fcntl(raw, libc::F_GETFD, 0);
+    require(descriptor_flags >= 0, "native_reporting_socket")?;
+    require(
+        fcntl(raw, libc::F_SETFD, descriptor_flags | libc::FD_CLOEXEC) >= 0,
+        "native_reporting_socket",
+    )?;
+    let status_flags = fcntl(raw, libc::F_GETFL, 0);
+    require(status_flags >= 0, "native_reporting_socket")?;
+    require(
+        fcntl(raw, libc::F_SETFL, status_flags | libc::O_NONBLOCK) >= 0,
+        "native_reporting_socket",
+    )?;
+    Ok(fd)
+}
+
 use crate::coordination::native::authority_domain::AssociationPin;
 
 /// Direct channel consumers and K-backed reporting are explicit, separate
@@ -464,18 +510,7 @@ impl SelectedChannel {
     fn connect(&self, budget: &CallBudget) -> Result<UnixStream> {
         budget.check()?;
         let path = self.paths()?;
-        // SOCK_NONBLOCK applies to connect itself, not only subsequent reads.
-        // SAFETY: socket has no borrowed pointers. OwnedFd closes every exit.
-        let fd = unsafe {
-            libc::socket(
-                libc::AF_UNIX,
-                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-                0,
-            )
-        };
-        require(fd >= 0, "native_reporting_socket")?;
-        // SAFETY: fd is a newly owned, valid descriptor.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let fd = nonblocking_socket()?;
         // SAFETY: all-zero sockaddr_un is valid before fields are assigned.
         let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
         address.sun_family = libc::AF_UNIX as libc::sa_family_t;
