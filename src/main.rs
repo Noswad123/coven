@@ -24,6 +24,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Plan or explicitly provision an implementation/review attempt with Ygg.
+    Attempt {
+        #[command(subcommand)]
+        command: CheckoutAttemptCommand,
+    },
     /// Preview or execute one foreground agent job; defaults to Djinn on PATH.
     Job {
         #[command(subcommand)]
@@ -779,6 +784,88 @@ impl SessionInteractive {
             timeout: self.output.timeout,
             execute: self.execute,
         }
+    }
+}
+
+#[derive(Subcommand)]
+enum CheckoutAttemptCommand {
+    /// Emit the complete Ygg-backed plan as JSON; no checkout or job is created.
+    Plan {
+        source: PathBuf,
+        #[arg(long = "base", value_name = "FULL_COMMIT", value_parser = attempt_base_commit)]
+        base_commit: String,
+        #[arg(long, value_name = "NEW_BRANCH")]
+        branch: String,
+        #[arg(long = "path", value_name = "ABSENT_ABSOLUTE", value_parser = attempt_absolute_path)]
+        target: PathBuf,
+        #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        timeout_seconds: u64,
+    },
+    /// Explicitly apply a saved plan, then run implementation/review. Normal Ygg attachments apply at apply time.
+    #[command(group(ArgGroup::new("attempt_task_input").args(["prompt_file", "prompt"]).required(true).multiple(false)))]
+    Run {
+        #[arg(long)]
+        plan_file: PathBuf,
+        /// Required even for dry-run; dry-run still performs no allocation/apply/provider dispatch.
+        #[arg(long, required = true)]
+        apply_checkout: bool,
+        /// Existing task file; relative paths use the invocation cwd.
+        #[arg(long)]
+        prompt_file: Option<PathBuf>,
+        /// Literal task, visible in argv/shell history; use --prompt-file to avoid that exposure.
+        #[arg(long, allow_hyphen_values = false)]
+        prompt: Option<String>,
+        #[arg(long = "from", value_name = "JOB_ID")]
+        from_job: Option<String>,
+        #[arg(long, value_enum, default_value = "djinn")]
+        agent: coven::jobs::Agent,
+        #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        timeout_seconds: u64,
+        #[arg(long, default_value_t = 4 * 1024 * 1024, value_parser = clap::value_parser!(u64).range(1024..=16 * 1024 * 1024).map(|value| value as usize))]
+        max_output_bytes: usize,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect retained attempt data only; never provisions or resumes work.
+    Show {
+        attempt_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Probe the actual attempt owner separately from retained state.
+    Status {
+        attempt_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Request owner cancellation; checkout creation/removal is not implied.
+    Cancel {
+        attempt_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open the attempt retention directory in nvim, not the provisioned checkout.
+    Open { attempt_id: String },
+}
+
+fn attempt_base_commit(value: &str) -> std::result::Result<String, &'static str> {
+    if matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(value.to_owned())
+    } else {
+        Err(
+            "--base requires a full 40- or 64-digit hexadecimal commit ID, not a symbolic reference",
+        )
+    }
+}
+
+fn attempt_absolute_path(value: &str) -> std::result::Result<PathBuf, &'static str> {
+    let path = PathBuf::from(value);
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Err("--path requires an absent absolute target path; absence is checked by planning")
     }
 }
 
@@ -1661,6 +1748,15 @@ enum Job {
 
 fn run(cli: Cli) -> Result<TaskOutput> {
     let report = match cli.command {
+        Command::Attempt { command } => {
+            return match run_attempt(command) {
+                Ok(output) => Ok(output),
+                Err(error) => match attempt_failure(error.code()) {
+                    Some(output) => Ok(output),
+                    None => Err(error),
+                },
+            };
+        }
         Command::Job { command } => {
             if let Job::Run {
                 prompt_file,
@@ -3290,6 +3386,191 @@ fn command_output(stdout: String, exit_code: u8) -> TaskOutput {
     }
 }
 
+fn run_attempt(command: CheckoutAttemptCommand) -> Result<TaskOutput> {
+    use coven::jobs::attempts;
+    if let CheckoutAttemptCommand::Run {
+        prompt_file,
+        prompt,
+        apply_checkout,
+        ..
+    } = &command
+    {
+        if !*apply_checkout || prompt_file.is_some() == prompt.is_some() {
+            return Err(coven::Error::invalid_cli_arguments());
+        }
+    }
+    let store_root = attempts::default_store_root()?;
+    match command {
+        CheckoutAttemptCommand::Plan {
+            source,
+            base_commit,
+            branch,
+            target,
+            timeout_seconds,
+        } => {
+            let plan = attempts::plan(&attempts::PlanOptions {
+                store_root,
+                job_store_root: coven::jobs::default_store_root()?,
+                source,
+                base_commit,
+                branch,
+                target,
+                timeout_seconds,
+                ygg_executable: None,
+            })?;
+            Ok(command_output(serde_json::to_string_pretty(&plan)?, 0))
+        }
+        CheckoutAttemptCommand::Run {
+            plan_file,
+            apply_checkout,
+            prompt_file,
+            prompt,
+            from_job,
+            agent,
+            timeout_seconds,
+            max_output_bytes,
+            dry_run,
+            json,
+        } => {
+            let task = match (prompt_file, prompt) {
+                (Some(path), None) => coven::jobs::TaskInput::File(path),
+                (None, Some(text)) => coven::jobs::TaskInput::Inline(text),
+                _ => return Err(coven::Error::invalid_cli_arguments()),
+            };
+            let requested_task = task.clone();
+            let requested_source = from_job.clone();
+            let options = attempts::RunOptions {
+                store_root,
+                job_store_root: coven::jobs::default_store_root()?,
+                plan_file,
+                task,
+                from_job,
+                agent,
+                coven_executable: std::env::current_exe()?,
+                ygg_executable: None,
+                execute: !dry_run,
+                apply_checkout,
+                timeout_seconds,
+                max_output_bytes,
+            };
+            let mut progress = coven::jobs::StderrProgress::new();
+            let result = if json {
+                attempts::run(&options)
+            } else {
+                attempts::run_with_progress(&options, &mut |event| progress.observe(event))
+            };
+            let report = match result {
+                Ok(report) => report,
+                Err(error) => {
+                    let source_hint = requested_source
+                        .as_deref()
+                        .and_then(|id| job_source_failure(error.code(), id));
+                    return match source_hint.or_else(|| job_task_failure(&error, &requested_task)) {
+                        Some(output) => Ok(attempt_input_hint(output)),
+                        None => Err(error),
+                    };
+                }
+            };
+            let mut stdout = if json {
+                serde_json::to_string_pretty(&report.summary)?
+            } else {
+                attempts::render_human(&report)
+            };
+            if !json && progress.failed() {
+                stdout
+                    .push_str("\nNote: progress output unavailable; attempt outcome is unchanged.");
+            }
+            Ok(command_output(stdout, report.cli_exit_code))
+        }
+        CheckoutAttemptCommand::Show { attempt_id, json } => {
+            let stdout = if json {
+                serde_json::to_string_pretty(&attempts::show(&store_root, &attempt_id)?)?
+            } else {
+                attempts::render_human(&attempts::show_with_answer(&store_root, &attempt_id)?)
+            };
+            Ok(command_output(stdout, 0))
+        }
+        CheckoutAttemptCommand::Status { attempt_id, json } => {
+            let view = attempts::status(&store_root, &attempt_id)?;
+            let exit = job_inspection_exit(&view);
+            let stdout = if json {
+                serde_json::to_string_pretty(&view)?
+            } else {
+                attempts::render_status_human(&view)
+            };
+            Ok(command_output(stdout, exit))
+        }
+        CheckoutAttemptCommand::Cancel { attempt_id, json } => {
+            let view = attempts::cancel(&store_root, &attempt_id)?;
+            let exit = job_inspection_exit(&view);
+            let stdout = if json {
+                serde_json::to_string_pretty(&view)?
+            } else {
+                attempts::render_cancel_human(&view)
+            };
+            Ok(command_output(stdout, exit))
+        }
+        CheckoutAttemptCommand::Open { attempt_id } => Ok(command_output(
+            String::new(),
+            attempts::open(&store_root, &attempt_id)?,
+        )),
+    }
+}
+
+fn attempt_input_hint(mut output: TaskOutput) -> TaskOutput {
+    for warning in &mut output.warnings {
+        *warning = warning.replace("No agent was started and no job directory was created.",
+            "This input diagnostic does not establish attempt/checkout effects. Preserve retained evidence and the target; do not automatically retry apply, remove the checkout, or reset files.");
+    }
+    output
+}
+
+fn attempt_failure(code: &str) -> Option<TaskOutput> {
+    if !code.starts_with("attempt_")
+        || !code
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        return None;
+    }
+    let cause = match code {
+        "attempt_plan_invalid" => {
+            "The saved attempt plan is invalid, incompatible, or no longer matches the required inputs. Generate and inspect a complete fresh plan before applying it."
+        }
+        "attempt_ygg_incompatible" => {
+            "The selected Ygg interface is incompatible with this attempt workflow. Use a supported Ygg installation; no executable override is accepted by this CLI."
+        }
+        "attempt_already_exists" => {
+            "This attempt/operation identity is already retained. Inspect it rather than repeating provisioning."
+        }
+        "attempt_task_too_large" => {
+            "The complete assembled task, including saved context, exceeds the 8 KiB attempt/workflow limit. Use a smaller task or source; input is not truncated or summarized."
+        }
+        "attempt_provisioning_refused" => {
+            "Ygg refused provisioning. Inspect the retained receipt and diagnostics; refusal alone is not a cleanup or checkout-absence guarantee."
+        }
+        "attempt_provisioning_unknown" => {
+            "The apply receipt cannot establish the checkout outcome. A checkout may have been created or changed; preserve the target and all retained evidence."
+        }
+        "attempt_checkout_mismatch" => {
+            "The observed checkout does not match the approved plan/base/branch/target. Do not reset or reuse it to force workflow execution."
+        }
+        "attempt_workflow_unqualified" => {
+            "Provisioning may have succeeded, but the implementation/review workflow report did not qualify. Preserve checkout and job evidence for inspection."
+        }
+        _ => {
+            "The attempt could not complete its planning, provisioning, checkout validation, or workflow checks."
+        }
+    };
+    Some(TaskOutput {
+        stdout: String::new(),
+        exit_code: 1,
+        warnings: vec![format!(
+            "[ERROR] {code}: {cause} Normal configured Ygg attachments and applicable consent/hooks/filters are evaluated at apply time, not frozen per file by the plan. Source dirty changes are not copied as a change bundle: this workflow selects the committed base. Checkout or job-data effects may already exist, including after cancellation or a historical/unknown receipt. Do not automatically retry apply, remove the checkout, reset files, or break fences. Retain evidence and inspect attempt show/status before deciding what to do. A completed review is not task acceptance or verification."
+        )],
+    })
+}
+
 fn job_inspection_exit(summary: &serde_json::Value) -> u8 {
     if summary["inspection"]["suggested_exit_code"].as_u64() == Some(0) {
         0
@@ -3903,6 +4184,242 @@ fn collection_exit(delivery: Delivery) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn attempt_plan_requires_full_commit_and_absolute_target_with_no_runtime_overrides() {
+        let base = "a".repeat(40);
+        let args = vec![
+            "coven",
+            "attempt",
+            "plan",
+            "/source",
+            "--base",
+            base.as_str(),
+            "--branch",
+            "new-branch",
+            "--path",
+            "/target",
+        ];
+        let cli = Cli::try_parse_from(args.clone()).unwrap();
+        assert!(
+            matches!(cli.command, Command::Attempt { command: CheckoutAttemptCommand::Plan {
+            source, base_commit, branch, target, timeout_seconds:600
+        } } if source == PathBuf::from("/source") && base_commit == base && branch == "new-branch" && target == PathBuf::from("/target"))
+        );
+        for extra in [
+            vec!["--json"],
+            vec!["--workers", "2"],
+            vec!["--workflow", "review"],
+            vec!["--ygg-executable", "/fake/ygg"],
+            vec!["--base", base.as_str()],
+        ] {
+            let mut invalid = args.clone();
+            invalid.extend(extra);
+            assert_eq!(
+                Cli::try_parse_from(invalid)
+                    .err()
+                    .expect("invalid plan options")
+                    .exit_code(),
+                2
+            );
+        }
+        for commit in ["HEAD", "abcd", "z000000000000000000000000000000000000000"] {
+            assert!(
+                Cli::try_parse_from([
+                    "coven", "attempt", "plan", "/source", "--base", commit, "--branch", "new",
+                    "--path", "/target"
+                ])
+                .is_err()
+            );
+        }
+        assert!(
+            Cli::try_parse_from([
+                "coven",
+                "attempt",
+                "plan",
+                "/source",
+                "--base",
+                base.as_str(),
+                "--branch",
+                "new",
+                "--path",
+                "relative"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn attempt_run_requires_checkout_consent_and_one_task_even_in_dry_run() {
+        let cli = Cli::try_parse_from([
+            "coven",
+            "attempt",
+            "run",
+            "--plan-file",
+            "plan.json",
+            "--apply-checkout",
+            "--prompt=--literal",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        assert!(
+            matches!(cli.command, Command::Attempt { command: CheckoutAttemptCommand::Run {
+            apply_checkout:true,prompt_file:None,prompt:Some(task),agent:coven::jobs::Agent::Djinn,
+            timeout_seconds:600,max_output_bytes:4194304,dry_run:true,json:true,..
+        } } if task == "--literal")
+        );
+        let cli = Cli::try_parse_from([
+            "coven",
+            "attempt",
+            "run",
+            "--plan-file",
+            "plan.json",
+            "--apply-checkout",
+            "--prompt-file",
+            "task.txt",
+            "--from",
+            "job-source",
+            "--agent",
+            "opencode",
+        ])
+        .unwrap();
+        assert!(
+            matches!(cli.command, Command::Attempt { command: CheckoutAttemptCommand::Run {
+            prompt_file:Some(path),prompt:None,from_job:Some(id),agent:coven::jobs::Agent::OpenCode,dry_run:false,..
+        } } if path == PathBuf::from("task.txt") && id == "job-source")
+        );
+        for extra in [
+            vec!["--prompt", "task", "--dry-run"],
+            vec!["--apply-checkout", "--dry-run"],
+            vec!["--apply-checkout", "--prompt", "--dry-run"],
+            vec!["--apply-checkout", "--prompt", "one", "--prompt", "two"],
+            vec![
+                "--apply-checkout",
+                "--prompt-file",
+                "task.txt",
+                "--prompt",
+                "task",
+            ],
+            vec!["--apply-checkout", "--prompt", "task", "--workers", "1"],
+            vec![
+                "--apply-checkout",
+                "--prompt",
+                "task",
+                "--workflow",
+                "implement-review",
+            ],
+            vec!["--apply-checkout", "--prompt", "task", "--source", "/other"],
+            vec!["--apply-checkout", "--prompt", "task", "--base", "HEAD"],
+            vec!["--apply-checkout", "--prompt", "task", "--branch", "other"],
+            vec!["--apply-checkout", "--prompt", "task", "--path", "/other"],
+            vec![
+                "--apply-checkout",
+                "--prompt",
+                "task",
+                "--executable",
+                "/other",
+            ],
+            vec![
+                "--apply-checkout",
+                "--prompt",
+                "task",
+                "--plan-file",
+                "other.json",
+            ],
+            vec![
+                "--apply-checkout",
+                "--prompt",
+                "task",
+                "--from",
+                "job-a",
+                "--from",
+                "job-b",
+            ],
+            vec!["--apply-checkout", "--prompt", "task", "--agent", "unknown"],
+            vec![
+                "--apply-checkout",
+                "--prompt",
+                "task",
+                "--timeout-seconds",
+                "0",
+            ],
+            vec![
+                "--apply-checkout",
+                "--prompt",
+                "task",
+                "--max-output-bytes",
+                "1023",
+            ],
+        ] {
+            let mut args = vec!["coven", "attempt", "run", "--plan-file", "plan.json"];
+            args.extend(extra);
+            assert_eq!(
+                Cli::try_parse_from(args)
+                    .err()
+                    .expect("invalid attempt run must fail before dispatch")
+                    .exit_code(),
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn attempt_inspection_ids_and_open_have_no_apply_or_checkout_override() {
+        let id = "attempt-12345678-1234-4234-8234-123456789abc";
+        for operation in ["show", "status", "cancel"] {
+            let cli = Cli::try_parse_from(["coven", "attempt", operation, id, "--json"]).unwrap();
+            assert!(
+                matches!(cli.command,Command::Attempt{command:CheckoutAttemptCommand::Show{attempt_id,json:true}|CheckoutAttemptCommand::Status{attempt_id,json:true}|CheckoutAttemptCommand::Cancel{attempt_id,json:true}} if attempt_id==id)
+            );
+            assert!(
+                Cli::try_parse_from(["coven", "attempt", operation, id, "--apply-checkout"])
+                    .is_err()
+            );
+        }
+        let cli = Cli::try_parse_from(["coven", "attempt", "open", id]).unwrap();
+        assert!(
+            matches!(cli.command,Command::Attempt{command:CheckoutAttemptCommand::Open{attempt_id}} if attempt_id==id)
+        );
+        assert!(Cli::try_parse_from(["coven", "attempt", "open", id, "--json"]).is_err());
+        assert!(Cli::try_parse_from(["coven", "attempt", "list"]).is_err());
+    }
+
+    #[test]
+    fn attempt_errors_retain_uncertainty_and_never_promise_no_checkout_effects() {
+        for code in [
+            "attempt_plan_invalid",
+            "attempt_ygg_incompatible",
+            "attempt_already_exists",
+            "attempt_task_too_large",
+            "attempt_provisioning_refused",
+            "attempt_provisioning_unknown",
+            "attempt_checkout_mismatch",
+            "attempt_workflow_unqualified",
+            "attempt_future_capture_failure",
+        ] {
+            let output = attempt_failure(code).unwrap();
+            assert!(output.stdout.is_empty());
+            assert_eq!(output.exit_code, 1);
+            let text = &output.warnings[0];
+            assert!(text.contains("effects may already exist"));
+            assert!(text.contains("Do not automatically retry apply"));
+            assert!(text.contains("not frozen per file"));
+            assert!(!text.contains("No agent was started"));
+            assert!(!text.contains("no job directory was created"));
+        }
+        assert!(attempt_failure("job_control_unconfirmed").is_none());
+        assert!(attempt_failure("attempt_bad\x1bPRIVATE_TASK").is_none());
+        let input = attempt_input_hint(job_inline_failure("job_prompt_blank").unwrap());
+        assert!(!input.warnings[0].contains("No agent was started"));
+        assert!(!input.warnings[0].contains("no job directory was created"));
+        assert!(input.warnings[0].contains("does not establish attempt/checkout effects"));
+        let source = attempt_input_hint(
+            job_source_failure("job_context_source_job_missing", "job-source").unwrap(),
+        );
+        assert!(source.warnings[0].contains("Requested --from: \"job-source\""));
+        assert!(!source.warnings[0].contains("No agent was started"));
+    }
+
     #[test]
     fn review_workflow_is_explicit_single_stage_and_keeps_input_and_worker_conflicts() {
         let cli = Cli::try_parse_from([

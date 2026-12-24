@@ -39,6 +39,10 @@ fn main() {
         .unwrap();
     let cwd = std::env::current_dir().unwrap();
     let mode = fs::read_to_string(root.join("mode")).unwrap();
+    if mode.starts_with("linked-") {
+        linked_worktree_fixture(&root, &cwd, &mode);
+        return;
+    }
     if mode.starts_with("rv-") {
         review_only_fixture(&root, &cwd, &mode);
         return;
@@ -1041,6 +1045,248 @@ fn fixture_git(root: &std::path::Path, cwd: &std::path::Path, args: &[&str]) {
         deadline: Instant::now() + Duration::from_secs(5),
     };
     assert_eq!(owned.finish(Instant::now() + Duration::from_secs(5)), 0);
+}
+
+fn linked_fixture_git(root: &std::path::Path, cwd: &std::path::Path, args: &[&str]) {
+    use std::process::{Command, Stdio};
+    assert!(cwd.starts_with(root));
+    let pointer = fs::symlink_metadata(cwd.join(".git")).unwrap();
+    assert!(pointer.is_file() && !pointer.file_type().is_symlink());
+    let stdout = root.join("linked-git.stdout");
+    let stderr = root.join("linked-git.stderr");
+    let child = Command::new(fs::read_to_string(root.join("real-git.path")).unwrap())
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
+        ])
+        .args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .env("HOME", root.join("home"))
+        .env("XDG_DATA_HOME", std::env::var_os("XDG_DATA_HOME").unwrap())
+        .env("TMPDIR", root)
+        .env("PATH", root.join("agent bin ; $literal"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .stdout(fs::File::create(&stdout).unwrap())
+        .stderr(fs::File::create(&stderr).unwrap())
+        .spawn()
+        .unwrap();
+    let mut owned = Nested {
+        child,
+        root: root.into(),
+        stdout,
+        stderr,
+        finished: false,
+        deadline: Instant::now() + Duration::from_secs(5),
+    };
+    assert_eq!(owned.finish(Instant::now() + Duration::from_secs(5)), 0);
+}
+
+fn linked_worktree_fixture(root: &std::path::Path, cwd: &std::path::Path, mode: &str) {
+    unsafe extern "C" {
+        fn getppid() -> i32;
+    }
+    assert_eq!(
+        cwd,
+        fs::canonicalize(root.join("workspace ; $literal \"quoted\" \\tab\t")).unwrap()
+    );
+    let pointer = fs::symlink_metadata(cwd.join(".git")).unwrap();
+    assert!(pointer.is_file() && !pointer.file_type().is_symlink());
+    let expected_git = fs::read_to_string(root.join("linked.git.path")).unwrap();
+    let text = fs::read_to_string(cwd.join(".git")).unwrap();
+    assert_eq!(
+        fs::canonicalize(
+            text.strip_prefix("gitdir: ")
+                .unwrap()
+                .strip_suffix('\n')
+                .unwrap()
+        )
+        .unwrap(),
+        PathBuf::from(expected_git)
+    );
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let native = args.first().is_some_and(|arg| arg == "session");
+    let job = if native {
+        assert_eq!(args.len(), 5);
+        assert_eq!(&args[..2], ["session", "run"]);
+        assert_eq!(&args[3..], ["--fg", "--json"]);
+        PathBuf::from(&args[2]).parent().unwrap().to_path_buf()
+    } else {
+        assert_eq!(args, ["run", "--standalone", "--format", "json"]);
+        store_root().join(string_field(
+            &std::env::var("COVEN_JOB_CONTEXT").unwrap(),
+            "job_id",
+        ))
+    };
+    let first = fs::read(job.join("running.json")).unwrap();
+    assert_eq!(first, fs::read(job.join("result.json")).unwrap());
+    let prompt = fs::read(job.join("prompt.txt")).unwrap();
+    let mut stdin = Vec::new();
+    std::io::stdin().read_to_end(&mut stdin).unwrap();
+    if native {
+        assert!(stdin.is_empty());
+        assert_eq!(fs::read(job.join("session/request.md")).unwrap(), prompt);
+    } else {
+        assert_eq!(stdin, prompt);
+    }
+    fs::write(job.join("fixture.pid"), std::process::id().to_string()).unwrap();
+    fs::write(job.join("owned-cli.pid"), unsafe { getppid() }.to_string()).unwrap();
+    fs::write(
+        job.join("fixture-context.json"),
+        std::env::var("COVEN_JOB_CONTEXT").unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        job.join("fixture-unrelated.txt"),
+        std::env::var("COVEN_JOB_FIXTURE_UNRELATED").unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        job.join("fixture-executable.txt"),
+        std::env::current_exe().unwrap().to_str().unwrap(),
+    )
+    .unwrap();
+    let report = if mode == "linked-leaf" {
+        assert_eq!(
+            prompt,
+            fs::read(root.join("prompt -- literal.txt")).unwrap()
+        );
+        fs::write(root.join("linked-leaf.job"), job.to_str().unwrap()).unwrap();
+        "Fresh linked-workspace leaf; no inherited source association.\n".to_owned()
+    } else {
+        let role = std::str::from_utf8(&prompt)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix("Managed role: ")
+            .unwrap();
+        assert!(["implementer", "reviewer"].contains(&role));
+        let coordinator = store_root().join(string_field(
+            std::str::from_utf8(&first).unwrap(),
+            "parent_job_id",
+        ));
+        let initial = fs::read(coordinator.join("running.json")).unwrap();
+        assert_eq!(initial, fs::read(coordinator.join("result.json")).unwrap());
+        assert_eq!(
+            prompt,
+            fs::read(coordinator.join(format!("{role}.prompt.txt"))).unwrap()
+        );
+        let implementation = mode.starts_with("linked-ir");
+        let prefix = if implementation { "ir" } else { "rv" };
+        fs::write(
+            root.join(format!("{prefix}-{role}.job")),
+            job.to_str().unwrap(),
+        )
+        .unwrap();
+        if role == "implementer" {
+            assert!(implementation);
+            fs::write(cwd.join("tracked.txt"), "ACTUAL_UNSTAGED_CHANGE\n\u{e9}\n").unwrap();
+            fs::write(cwd.join("staged.txt"), b"ACTUAL_STAGED_CHANGE\n").unwrap();
+            linked_fixture_git(root, cwd, &["add", "--", "staged.txt"]);
+            fs::write(cwd.join("staged.txt"), b"ACTUAL_UNSTAGED_AFTER_STAGE\n").unwrap();
+            fs::write(
+                cwd.join("new-note.txt"),
+                b"ACTUAL_UNTRACKED_BODY\nline two\n",
+            )
+            .unwrap();
+        } else {
+            let names = if implementation {
+                vec![
+                    "original_task",
+                    "implementation_report",
+                    "workspace_changes",
+                ]
+            } else {
+                vec!["original_task", "workspace_changes"]
+            };
+            let sections = review_sections(&prompt, &names);
+            assert_eq!(
+                sections[0],
+                fs::read(coordinator.join("prompt.txt")).unwrap()
+            );
+            let changes = *sections.last().unwrap();
+            assert_eq!(
+                changes,
+                fs::read(coordinator.join("review.changes.txt")).unwrap()
+            );
+            let markers = if implementation {
+                [
+                    "ACTUAL_STAGED_CHANGE",
+                    "ACTUAL_UNSTAGED_CHANGE",
+                    "ACTUAL_UNTRACKED_BODY",
+                ]
+            } else {
+                [
+                    "REVIEW_STAGED_ACTUAL",
+                    "REVIEW_UNSTAGED_ACTUAL",
+                    "REVIEW_UNTRACKED_ACTUAL",
+                ]
+            };
+            for marker in markers {
+                assert!(std::str::from_utf8(changes).unwrap().contains(marker));
+            }
+            if implementation {
+                let implementer =
+                    PathBuf::from(fs::read_to_string(root.join("ir-implementer.job")).unwrap());
+                assert!(!implementer.join("control.sock").exists());
+                assert_eq!(
+                    sections[1],
+                    fs::read(coordinator.join("implementation.report.txt")).unwrap()
+                );
+            } else {
+                assert!(!coordinator.join("implementation.report.txt").exists());
+            }
+        }
+        if (mode == "linked-ir-pointer" && role == "implementer")
+            || (mode == "linked-rv-pointer" && role == "reviewer")
+        {
+            let bytes = fs::read(cwd.join(".git")).unwrap();
+            let replacement = cwd.join(".git.fixture-replacement");
+            fs::write(&replacement, &bytes).unwrap();
+            fs::rename(replacement, cwd.join(".git")).unwrap();
+        }
+        if mode == "linked-rv-head-change" && role == "reviewer" {
+            linked_fixture_git(
+                root,
+                cwd,
+                &["commit", "-qm", "private linked branch HEAD drift"],
+            );
+        }
+        fs::write(root.join(format!("linked-{role}.finished")), b"finished").unwrap();
+        if role == "implementer" {
+            "Linked implementation report; staged and worktree edits remain.\n".to_owned()
+        } else {
+            "Linked review findings:\n- HIGH: inert finding; selected checkout changes inspected.\n"
+                .to_owned()
+        }
+    };
+    fs::write(job.join("fixture-answer.raw"), &report).unwrap();
+    if native {
+        fs::write(job.join("session/summary.md"), &report).unwrap();
+        fs::write(job.join("session/request.md"), b"").unwrap();
+        native_result(
+            &job.join("session"),
+            &job.join("session/summary.md"),
+            "fixture-model",
+        );
+    } else {
+        println!(
+            "{{\"type\":\"text\",\"part\":{{\"type\":\"text\",\"text\":{}}}}}",
+            quote(&report)
+        );
+        std::io::stdout().flush().unwrap();
+    }
 }
 
 fn review_sections<'a>(bytes: &'a [u8], names: &[&str]) -> Vec<&'a [u8]> {

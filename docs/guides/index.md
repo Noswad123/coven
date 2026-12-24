@@ -22,6 +22,10 @@ does not approve the work or change task status.
 - [Foreground jobs](FOREGROUND_JOBS.md) — Djinn by default, optional OpenCode,
   saved-answer follow-ups, research synthesis or explicit implementation/automatic
   review and review-only existing changes, with `--dry-run` previews (Linux).
+  Includes a [manual Yggdrasil checkout handoff](FOREGROUND_JOBS.md#use-a-yggdrasil-managed-checkout).
+- [Checkout attempts](CHECKOUT_ATTEMPTS.md) — explicit saved-plan/apply Ygg checkout
+  creation before implementation/review; source-build QA and bounded native-Ygg
+  absence-profile interoperability, not a new Coven installation.
 - [Job history](JOB_HISTORY.md) — central persistent storage, list/show/open by ID,
   owner status/cooperative cancel, and preview-first migration of project-local histories.
 - [Coven Web](COVEN_WEB.md) — browser cards, bound conversations, follow-ups,

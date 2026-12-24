@@ -368,6 +368,70 @@ estimate does not guarantee capacity after future edits/ignore changes, enough
 elapsed time, or headroom for other Git-probe output. Exact feasibility accounting
 has unit evidence, not a guarantee for every runtime tree or race.
 
+### Use a Yggdrasil-managed checkout
+
+This is a **manual path handoff using existing CLIs**, not the new
+[planned checkout-attempt coordinator](CHECKOUT_ATTEMPTS.md), which is separately
+qualified by source-build QA and a bounded native-Ygg absence-profile run, not a
+new Coven installation. This manual
+route remains valid. First select an existing
+checkout through Yggdrasil's reviewed interface.
+For its actual checkout UUID, the read-only command is:
+
+```sh
+ygg -C /absolute/source worktree open --checkout-id CHECKOUT_UUID --json
+```
+
+Replace the source path and UUID with your selected values. This returns the
+recorded directory; it does not change your shell directory, open a TUI or start
+a service. Read and review the result, then **copy its directory explicitly** as
+Coven's workspace. Do not `eval` JSON or automatically bind an unreviewed return
+value into a shell command. This `job run` route has no Coven checkout-UUID flag,
+Ygg subprocess or checkout provisioning; explicit `attempt` commands are separate.
+
+With an existing reviewed task file, preview using the copied checkout path:
+
+```sh
+coven job run /absolute/checkout --workflow implement-review --prompt-file /absolute/task.txt --dry-run
+```
+
+The absolute task path avoids ambiguity: relative prompt-file paths still resolve
+from the invocation directory, not the checkout. Preview starts no agent and
+creates no job data, though bounded read-only Git probes run. Omit `--dry-run`
+only for explicitly approved execution: the implementer can write accessible
+files and provider charges can occur. For changes already present in that
+checkout, select `--workflow review` instead; its [dirty-change and no-op rules](#review-existing-changes)
+apply. `implement-review` still requires a clean start. The central job store must
+remain outside the checkout; all existing caps, control and drift checks apply.
+
+An existing checkout is not necessarily fresh or exclusive, and Coven takes no
+checkout-attempt lease. Linked worktrees share Git metadata; this is not a security
+sandbox. Coven records the canonical workspace path, not Ygg UUID authentication
+or execution authority. A different canonical checkout does not inherit source-job
+execution ancestry; `--from` can supply untrusted saved-answer data only.
+
+Creating a checkout is a separate mutating preview/full-plan/apply workflow that
+requires explicit consent; no creation command is included here. A new checkout's
+base is committed history, not a copy of uncommitted source changes. Ygg creation
+may attach configured private links, and native hooks/filters may have effects;
+it is not credential isolation. Coven does not automatically attach such data.
+
+Keep checkouts, branches and retained reports after every outcome. This manual
+job route does not automatically merge, commit, delete, clean up or call Ygg. Any later Ygg cleanup
+needs separate review; a Coven terminal status is not proof of backend/remote
+quiescence or permission to remove a checkout still in use.
+
+**Qualification:** bounded Linux source-build linked-Git fixtures passed with
+inert backends, covering selected-worktree implementation/review, per-worktree
+index handling, source-checkout preservation, drift refusal and cross-workspace
+context separation. This uses Coven's existing workspace operand: no production
+runtime change or new installation was needed. Those manual fixtures alone do not qualify installed
+binary/HEAD parity, Ygg CLI/registry UUID resolution, provisioning or lifecycle,
+native macOS, live providers or end-to-end Ygg checkout creation.
+The separate [attempt qualification](CHECKOUT_ATTEMPTS.md#overview) now covers one
+byte-pinned native-Ygg create/open route with inert agents and no configured
+attachments; it does not expand the manual fixtures' scope or qualify private attachments.
+
 ### Implement, then automatically review
 
 `--workflow implement-review` runs at most **two fresh serial agent leaves**:

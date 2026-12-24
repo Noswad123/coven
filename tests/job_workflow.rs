@@ -33,7 +33,10 @@ impl SuiteTempDir {
         let filesystem = unsafe { filesystem.assume_init() };
         assert_ne!(filesystem.f_type, 0x0102_1994, "TMPDIR is tmpfs");
         assert_ne!(filesystem.f_type, 0x8584_58f6, "TMPDIR is ramfs");
-        assert!(filesystem.f_bavail as u64 * filesystem.f_bsize as u64 > 64 * 1024 * 1024);
+        assert!(
+            u128::from(filesystem.f_bavail) * u128::try_from(filesystem.f_bsize).unwrap()
+                > 64 * 1024 * 1024
+        );
         Self(Some(
             tempfile::Builder::new()
                 .prefix("coven-job-")
@@ -6907,4 +6910,552 @@ fn review_ignore_queries_are_supervised_and_new_specials_after_review_preserve_o
         assert!(!case.root().join("rv-reviewer.ready").exists());
         assert_eq!(owned_snapshot(&case.workspace()), before);
     }
+}
+
+// Linked-worktree setup is test-only qualification. No Ygg registry, UUID lookup,
+// worktree provisioning service, or automatic user-checkout cleanup is exercised.
+fn repo_git_at(case: &Case, git: &Path, checkout: &Path, args: &[&str]) -> Vec<u8> {
+    assert!(checkout.starts_with(case.root()) && checkout.is_dir());
+    let mut command = Command::new(git);
+    command
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
+        ])
+        .args(args)
+        .current_dir(checkout)
+        .env_clear()
+        .env("HOME", case.root().join("home"))
+        .env("XDG_DATA_HOME", case.data_home())
+        .env("TMPDIR", case.root())
+        .env("PATH", case.executable.parent().unwrap())
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    let (status, stdout, stderr) = Operator::spawn(case, &mut command).finish();
+    assert!(
+        status.success(),
+        "owned linked Git {args:?}: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    assert!(stderr.is_empty());
+    assert!(stdout.len() <= 1024 * 1024);
+    stdout
+}
+
+fn git_path_line(bytes: Vec<u8>) -> PathBuf {
+    let text = String::from_utf8(bytes).unwrap();
+    PathBuf::from(text.strip_suffix('\n').unwrap())
+}
+
+fn regular_identity(path: &Path) -> DiskEntry {
+    let meta = fs::symlink_metadata(path).unwrap();
+    assert!(meta.is_file() && !meta.file_type().is_symlink());
+    (
+        PathBuf::new(),
+        meta.mode(),
+        meta.ino(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.len(),
+        Some(fs::read(path).unwrap()),
+    )
+}
+
+fn checkout_content_snapshot(checkout: &Path) -> Vec<DiskEntry> {
+    // Do not traverse or compare the shared Git admin store. Worktree creation,
+    // selected-index staging, and selected-branch reflogs legitimately change it.
+    let mut pending = fs::read_dir(checkout)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.file_name().unwrap() != ".git")
+        .collect::<Vec<_>>();
+    let mut result = Vec::new();
+    while let Some(path) = pending.pop() {
+        let meta = fs::symlink_metadata(&path).unwrap();
+        if meta.is_dir() {
+            pending.extend(
+                fs::read_dir(&path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+        }
+        let bytes = if meta.is_file() {
+            Some(fs::read(&path).unwrap())
+        } else {
+            None
+        };
+        result.push((
+            path.strip_prefix(checkout).unwrap().to_path_buf(),
+            meta.mode(),
+            meta.ino(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.len(),
+            bytes,
+        ));
+    }
+    result.sort();
+    result
+}
+
+struct LinkedCheckout {
+    case: Case,
+    git: PathBuf,
+    source: PathBuf,
+    selected_git: PathBuf,
+    common: PathBuf,
+    source_files: Vec<DiskEntry>,
+    source_index: DiskEntry,
+    source_head_file: DiskEntry,
+    head: Vec<u8>,
+    branch: Vec<u8>,
+}
+
+impl LinkedCheckout {
+    fn new(mode: &str) -> Self {
+        let (case, git) = ir_case(mode, true);
+        let source = case.root().join("source-checkout");
+        fs::rename(case.workspace(), &source).unwrap();
+        assert!(source.join(".git").is_dir());
+        fs::write(source.join("tracked.txt"), b"MAIN_UNSTAGED_DO_NOT_COPY\n").unwrap();
+        fs::write(source.join("staged.txt"), b"MAIN_STAGED_DO_NOT_COPY\n").unwrap();
+        repo_git_at(&case, &git, &source, &["add", "--", "staged.txt"]);
+        fs::write(
+            source.join("staged.txt"),
+            b"MAIN_UNSTAGED_AFTER_STAGE_DO_NOT_COPY\n",
+        )
+        .unwrap();
+        fs::write(
+            source.join("source-only.txt"),
+            b"MAIN_UNTRACKED_DO_NOT_COPY\n",
+        )
+        .unwrap();
+        fs::write(
+            source.join("ignored.fixture"),
+            b"MAIN_IGNORED_DO_NOT_COPY\n",
+        )
+        .unwrap();
+        let common = git_path_line(repo_git_at(
+            &case,
+            &git,
+            &source,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        ));
+        let head = repo_git_at(&case, &git, &source, &["rev-parse", "HEAD"]);
+        let branch = repo_git_at(&case, &git, &source, &["symbolic-ref", "HEAD"]);
+        let source_files = checkout_content_snapshot(&source);
+        let source_index_before_setup = regular_identity(&common.join("index"));
+        repo_git_at(
+            &case,
+            &git,
+            &source,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "fixture-linked-attempt",
+                case.workspace().to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        let selected_git = git_path_line(repo_git_at(
+            &case,
+            &git,
+            &case.workspace(),
+            &["rev-parse", "--path-format=absolute", "--git-dir"],
+        ));
+        // Qualification snapshots begin after linked-worktree setup. Even the
+        // setup operation must preserve the source's staged bytes and mode.
+        let source_index = regular_identity(&common.join("index"));
+        assert_eq!(source_index.1, source_index_before_setup.1);
+        assert_eq!(source_index.6, source_index_before_setup.6);
+        let source_head_file = regular_identity(&common.join("HEAD"));
+        assert_ne!(selected_git, common);
+        assert_eq!(
+            git_path_line(repo_git_at(
+                &case,
+                &git,
+                &case.workspace(),
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"]
+            )),
+            common
+        );
+        assert_eq!(
+            git_path_line(repo_git_at(
+                &case,
+                &git,
+                &case.workspace(),
+                &["rev-parse", "--path-format=absolute", "--git-path", "index"]
+            )),
+            selected_git.join("index")
+        );
+        assert_ne!(
+            regular_identity(&selected_git.join("index")).2,
+            source_index.2
+        );
+        let pointer = fs::symlink_metadata(case.workspace().join(".git")).unwrap();
+        assert!(pointer.is_file() && !pointer.file_type().is_symlink());
+        assert_eq!(
+            repo_git_at(&case, &git, &case.workspace(), &["rev-parse", "HEAD"]),
+            head
+        );
+        assert!(
+            repo_git_at(
+                &case,
+                &git,
+                &case.workspace(),
+                &["status", "--porcelain=v1", "--untracked-files=all"]
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            fs::read(case.workspace().join("tracked.txt")).unwrap(),
+            b"baseline tracked\n"
+        );
+        assert_eq!(
+            fs::read(case.workspace().join("staged.txt")).unwrap(),
+            b"baseline staged\n"
+        );
+        assert!(
+            !case.workspace().join("source-only.txt").exists()
+                && !case.workspace().join("ignored.fixture").exists()
+        );
+        assert!(!case.store().starts_with(&source) && !case.store().starts_with(case.workspace()));
+        fs::write(
+            case.root().join("linked.git.path"),
+            selected_git.to_str().unwrap(),
+        )
+        .unwrap();
+        let fixture = Self {
+            case,
+            git,
+            source,
+            selected_git,
+            common,
+            source_files,
+            source_index,
+            source_head_file,
+            head,
+            branch,
+        };
+        fixture.assert_source_unchanged();
+        fixture
+    }
+
+    fn assert_source_unchanged(&self) {
+        assert_eq!(checkout_content_snapshot(&self.source), self.source_files);
+        assert_eq!(
+            regular_identity(&self.common.join("index")),
+            self.source_index
+        );
+        assert_eq!(
+            regular_identity(&self.common.join("HEAD")),
+            self.source_head_file
+        );
+        assert_eq!(
+            repo_git_at(&self.case, &self.git, &self.source, &["rev-parse", "HEAD"]),
+            self.head
+        );
+        assert_eq!(
+            repo_git_at(
+                &self.case,
+                &self.git,
+                &self.source,
+                &["symbolic-ref", "HEAD"]
+            ),
+            self.branch
+        );
+        assert_ne!(
+            repo_git_at(
+                &self.case,
+                &self.git,
+                &self.case.workspace(),
+                &["symbolic-ref", "HEAD"]
+            ),
+            self.branch
+        );
+    }
+
+    fn dirty_selected_for_review(&self) {
+        let checkout = self.case.workspace();
+        assert!(
+            fs::symlink_metadata(checkout.join(".git"))
+                .unwrap()
+                .is_file()
+        );
+        fs::write(
+            checkout.join("tracked.txt"),
+            "REVIEW_UNSTAGED_ACTUAL\n\u{e9}\n",
+        )
+        .unwrap();
+        fs::write(checkout.join("staged.txt"), b"REVIEW_STAGED_ACTUAL\n").unwrap();
+        repo_git_at(
+            &self.case,
+            &self.git,
+            &checkout,
+            &["add", "--", "staged.txt"],
+        );
+        fs::write(checkout.join("staged.txt"), b"baseline staged\n").unwrap();
+        fs::write(
+            checkout.join("review-new.txt"),
+            b"REVIEW_UNTRACKED_ACTUAL\nline two\n",
+        )
+        .unwrap();
+    }
+
+    fn assert_baseline(&self, record: &Value, clean: bool) {
+        let baseline = &record["workflow"]["baseline"];
+        assert_eq!(
+            baseline["repository"],
+            self.case.workspace().to_str().unwrap()
+        );
+        assert_eq!(
+            baseline["git_directory"],
+            self.selected_git.to_str().unwrap()
+        );
+        assert_eq!(baseline["common_directory"], self.common.to_str().unwrap());
+        let common_meta = fs::metadata(&self.common).unwrap();
+        let git_meta = fs::metadata(&self.selected_git).unwrap();
+        assert_eq!(baseline["common_device"], common_meta.dev());
+        assert_eq!(baseline["common_inode"], common_meta.ino());
+        assert_eq!(baseline["git_device"], git_meta.dev());
+        assert_eq!(baseline["git_inode"], git_meta.ino());
+        assert_eq!(
+            baseline["head"],
+            std::str::from_utf8(&self.head)
+                .unwrap()
+                .strip_suffix('\n')
+                .unwrap()
+        );
+        assert_eq!(
+            baseline["initial_tracked_and_nonignored_untracked_clean"],
+            clean
+        );
+        assert_eq!(record["workspace"], self.case.workspace().to_str().unwrap());
+        assert_eq!(
+            record["backend_preflight"]["agent_cwd"],
+            self.case.workspace().to_str().unwrap()
+        );
+        assert_eq!(
+            record["coordinator"]["invocation_cwd"],
+            self.case.root().to_str().unwrap()
+        );
+        assert_eq!(record["cwd"], self.case.root().to_str().unwrap());
+    }
+}
+
+#[test]
+fn linked_worktree_implementation_review_uses_selected_index_and_preserves_dirty_main_checkout() {
+    for agent in ["djinn", "opencode"] {
+        let linked = LinkedCheckout::new("linked-ir");
+        let case = &linked.case;
+        let selected_pointer = regular_identity(&case.workspace().join(".git"));
+        let record = ir_json(case, &mut ir_command(case, agent, None, false, 20), 0);
+        ir_facts(case, &record, 2, 0);
+        linked.assert_baseline(&record, true);
+        assert_eq!(record["status"], "managed_completed");
+        assert_eq!(record["task_verification"], "not_performed");
+        let root = Path::new(record["job_directory"].as_str().unwrap());
+        assert_eq!(
+            fs::read(root.join("answer.txt")).unwrap(),
+            fs::read(ir_leaf(case, "reviewer").join("answer.txt")).unwrap()
+        );
+        assert!(
+            fs::read_to_string(ir_leaf(case, "reviewer").join("answer.txt"))
+                .unwrap()
+                .contains("HIGH: inert finding")
+        );
+        assert_eq!(
+            regular_identity(&case.workspace().join(".git")),
+            selected_pointer
+        );
+        assert!(
+            fs::read_to_string(case.workspace().join("tracked.txt"))
+                .unwrap()
+                .contains("ACTUAL_UNSTAGED_CHANGE")
+        );
+        assert!(case.workspace().join("new-note.txt").is_file());
+        assert!(
+            !case.workspace().join("source-only.txt").exists()
+                && !case.workspace().join("ignored.fixture").exists()
+        );
+        assert_eq!(
+            repo_git_at(case, &linked.git, &case.workspace(), &["rev-parse", "HEAD"]),
+            linked.head
+        );
+        for name in ["implementer", "reviewer"] {
+            let leaf = record_at(&ir_leaf(case, name));
+            assert_eq!(leaf["cwd"], case.workspace().to_str().unwrap());
+            assert_ne!(leaf["workspace"], linked.source.to_str().unwrap());
+        }
+        linked.assert_source_unchanged();
+    }
+}
+
+#[test]
+fn linked_worktree_review_captures_dirty_selected_changes_without_touching_main_history() {
+    let linked = LinkedCheckout::new("linked-rv");
+    let case = &linked.case;
+    linked.dirty_selected_for_review();
+    let before = checkout_content_snapshot(&case.workspace());
+    let selected_index = regular_identity(&linked.selected_git.join("index"));
+    let (status, stdout, stderr) = ir_run(case, &mut ir_command(case, "djinn", None, true, 20));
+    assert_eq!(status.code(), Some(1));
+    assert!(stdout.is_empty() && !stderr.is_empty());
+    case.no_job_data();
+    let record = ir_json(
+        case,
+        &mut review_command(case, "opencode", None, false, 20),
+        0,
+    );
+    review_root_facts(case, &record, 1, 0);
+    linked.assert_baseline(&record, false);
+    assert_eq!(record["status"], "managed_completed");
+    let root = Path::new(record["job_directory"].as_str().unwrap());
+    review_handoff(&record, root);
+    assert_eq!(
+        fs::read(root.join("answer.txt")).unwrap(),
+        fs::read(review_leaf(case).join("answer.txt")).unwrap()
+    );
+    assert_eq!(checkout_content_snapshot(&case.workspace()), before);
+    assert_eq!(
+        regular_identity(&linked.selected_git.join("index")),
+        selected_index
+    );
+    let id = root.file_name().unwrap().to_str().unwrap();
+    assert_eq!(
+        operator_json(case, &case.data_home(), &["show", id, "--json"], 0),
+        record
+    );
+    assert_eq!(
+        operator_json(case, &case.data_home(), &["children", id, "--json"], 0)["counts"]["children"],
+        1
+    );
+    assert_eq!(
+        operator_json(case, &case.data_home(), &["status", id, "--json"], 0)["recorded_status"],
+        "managed_completed"
+    );
+    let catalog = operator_json(case, &case.data_home(), &["list", "--json"], 0);
+    assert!(
+        catalog["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["workspace_data"] == case.workspace().to_str().unwrap())
+    );
+    linked.assert_source_unchanged();
+}
+
+#[test]
+fn linked_worktree_pointer_replacement_or_selected_head_drift_is_partial_without_restoration() {
+    for mode in [
+        "linked-ir-pointer",
+        "linked-rv-pointer",
+        "linked-rv-head-change",
+    ] {
+        let linked = LinkedCheckout::new(mode);
+        let case = &linked.case;
+        let pointer = regular_identity(&case.workspace().join(".git"));
+        let implementation = mode.starts_with("linked-ir");
+        if !implementation {
+            linked.dirty_selected_for_review();
+        }
+        let mut command = if implementation {
+            ir_command(case, "djinn", None, false, 20)
+        } else {
+            review_command(case, "djinn", None, false, 20)
+        };
+        let record = ir_json(case, &mut command, 1);
+        if implementation {
+            ir_facts(case, &record, 1, 0);
+            assert!(!case.root().join("ir-reviewer.job").exists());
+        } else {
+            review_root_facts(case, &record, 1, 0);
+            review_handoff(
+                &record,
+                Path::new(record["job_directory"].as_str().unwrap()),
+            );
+        }
+        assert_eq!(record["status"], "managed_partial");
+        assert_eq!(
+            record["workflow"]["reason"],
+            "job_review_repository_changed"
+        );
+        if mode.ends_with("pointer") {
+            let replacement = regular_identity(&case.workspace().join(".git"));
+            assert_ne!(replacement.2, pointer.2);
+            assert_eq!(replacement.6, pointer.6);
+        } else {
+            assert_ne!(
+                repo_git_at(case, &linked.git, &case.workspace(), &["rev-parse", "HEAD"]),
+                linked.head
+            );
+        }
+        if implementation {
+            assert!(
+                fs::read_to_string(case.workspace().join("tracked.txt"))
+                    .unwrap()
+                    .contains("ACTUAL_UNSTAGED_CHANGE")
+            );
+        } else {
+            assert!(
+                fs::read_to_string(review_leaf(case).join("answer.txt"))
+                    .unwrap()
+                    .contains("HIGH: inert finding")
+            );
+        }
+        linked.assert_source_unchanged();
+    }
+}
+
+#[test]
+fn shared_git_common_directory_does_not_transfer_execution_ancestry_between_checkouts() {
+    let linked = LinkedCheckout::new("linked-leaf");
+    let case = &linked.case;
+    let parent = case.store().join("job-linked-parent");
+    let parent_record = agent_history(&parent, &linked.source, None, false);
+    let before = owned_snapshot(&parent);
+    let context = serde_json::json!({"version":1,"workspace":linked.source,"job_id":"job-linked-parent","root_job_id":"job-linked-parent","depth":0});
+    let mut command = case.default_command(true);
+    command
+        .env(
+            "COVEN_JOB_CONTEXT",
+            serde_json::to_string(&context).unwrap(),
+        )
+        .env("COVEN_JOB_FIXTURE_UNRELATED", "retained unrelated value");
+    let record = context_json(case, &mut command);
+    let job = PathBuf::from(fs::read_to_string(case.root().join("linked-leaf.job")).unwrap());
+    assert_eq!(record["workspace"], case.workspace().to_str().unwrap());
+    assert_eq!(record["cwd"], case.workspace().to_str().unwrap());
+    assert_eq!(record["lineage"]["association"], "detached");
+    assert_eq!(record["lineage"]["diagnostic"], "cross_workspace");
+    assert_eq!(record["lineage"]["parent_job_id"], Value::Null);
+    assert_eq!(record["lineage"]["depth"], 0);
+    assert_eq!(
+        record["lineage"]["root_job_id"],
+        record["lineage"]["job_id"]
+    );
+    assert_ne!(record["lineage"]["job_id"], "job-linked-parent");
+    check_association(case, &job, "detached", None, &job, 0);
+    assert_eq!(
+        operator_json(
+            case,
+            &case.data_home(),
+            &["children", "job-linked-parent", "--json"],
+            0
+        )["counts"]["children"],
+        0
+    );
+    assert_eq!(record_at(&parent), parent_record);
+    assert_eq!(owned_snapshot(&parent), before);
+    linked.assert_source_unchanged();
 }

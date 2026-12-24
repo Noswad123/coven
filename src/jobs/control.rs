@@ -8,10 +8,55 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
 const CONTRACT: &str = "coven.job-control.v1";
+const ATTEMPT_CONTRACT: &str = "coven.attempt-control.v1";
 const CAP: usize = 4096;
 const CLIENTS: usize = 8;
 const EXPIRY: Duration = Duration::from_millis(250);
 const RECORD_CAP: usize = 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Identity {
+    Job,
+    Attempt,
+}
+impl Identity {
+    fn contract(self) -> &'static str {
+        match self {
+            Self::Job => CONTRACT,
+            Self::Attempt => ATTEMPT_CONTRACT,
+        }
+    }
+    fn key(self) -> &'static str {
+        match self {
+            Self::Job => "job_id",
+            Self::Attempt => "attempt_id",
+        }
+    }
+    fn valid(self, id: &str) -> bool {
+        match self {
+            Self::Job => store::valid_id(id),
+            Self::Attempt => super::attempts::valid_id(id),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum AttemptPhase {
+    Preparing,
+    Provisioning,
+    ValidatingCheckout,
+    RunningWorkflow,
+}
+impl AttemptPhase {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Preparing => "preparing",
+            Self::Provisioning => "provisioning",
+            Self::ValidatingCheckout => "validating_checkout",
+            Self::RunningWorkflow => "running_workflow",
+        }
+    }
+}
 
 fn failure() -> Error {
     Error("job_control_unconfirmed")
@@ -29,19 +74,31 @@ fn keys(value: &Value, expected: &[&str]) -> bool {
 
 /// Small normalized sidecar only: never clone an arbitrary record control object.
 pub(super) fn registration(value: &Value, id: &str) -> Value {
+    registration_for(value, id, Identity::Job)
+}
+
+pub(super) fn attempt_registration(value: &Value, id: &str) -> Value {
+    registration_for(value, id, Identity::Attempt)
+}
+
+fn registration_for(value: &Value, id: &str, identity: Identity) -> Value {
     if value.is_null() {
         return Value::Null;
     }
-    if !keys(value, &["contract", "job_id", "instance_id", "endpoint"])
-        || value["contract"] != CONTRACT
-        || value["job_id"] != id
-        || !store::valid_id(id)
+    if !keys(
+        value,
+        &["contract", identity.key(), "instance_id", "endpoint"],
+    ) || value["contract"] != identity.contract()
+        || value[identity.key()] != id
+        || !identity.valid(id)
         || !nonce(&value["instance_id"])
         || value["endpoint"] != "control.sock"
     {
         return json!({"invalid":true});
     }
-    json!({"contract":CONTRACT,"job_id":id,"instance_id":value["instance_id"].as_str().unwrap(),"endpoint":"control.sock"})
+    let mut reg = json!({"contract":identity.contract(),"instance_id":value["instance_id"].as_str().unwrap(),"endpoint":"control.sock"});
+    reg[identity.key()] = json!(id);
+    reg
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -234,6 +291,8 @@ impl Connection {
 }
 
 pub(super) struct Owner {
+    identity: Identity,
+    detail: AttemptPhase,
     directory: File,
     listener: Option<OwnedFd>,
     node: Node,
@@ -245,8 +304,29 @@ pub(super) struct Owner {
 }
 impl Owner {
     pub(super) fn bind(directory: File, job_id: &str) -> Result<Self> {
-        if !store::valid_id(job_id) {
-            return Err(Error("job_id_invalid"));
+        Self::bind_identity(directory, job_id, Identity::Job)
+    }
+    pub(super) fn bind_attempt(directory: File, id: &str) -> Result<Self> {
+        Self::bind_identity(directory, id, Identity::Attempt).map_err(|error| {
+            if error.code() == "job_control_unconfirmed" {
+                Error("attempt_control_unconfirmed")
+            } else {
+                error
+            }
+        })
+    }
+    pub(super) fn attempt_phase(&mut self, phase: AttemptPhase) {
+        if self.identity == Identity::Attempt && self.phase == Phase::Running {
+            self.detail = phase;
+        }
+    }
+    fn bind_identity(directory: File, id: &str, identity: Identity) -> Result<Self> {
+        if !identity.valid(id) {
+            return Err(Error(if identity == Identity::Job {
+                "job_id_invalid"
+            } else {
+                "attempt_id_invalid"
+            }));
         }
         let instance = crate::platform::random_uuid_hex().map_err(|_| failure())?;
         let listener = socket()?;
@@ -263,10 +343,16 @@ impl Owner {
             return Err(failure());
         }
         let mut owner = Self {
+            identity,
+            detail: AttemptPhase::Preparing,
             node: node(&directory)?,
             directory,
             listener: Some(listener),
-            registration: json!({"contract":CONTRACT,"job_id":job_id,"instance_id":instance,"endpoint":"control.sock"}),
+            registration: {
+                let mut value = json!({"contract":identity.contract(),"instance_id":instance,"endpoint":"control.sock"});
+                value[identity.key()] = json!(id);
+                value
+            },
             phase: Phase::Starting,
             was_ready: false,
             accepted: false,
@@ -295,9 +381,15 @@ impl Owner {
     fn reply(&mut self, request: &Value) -> Result<Value> {
         if !keys(
             request,
-            &["contract", "job_id", "instance_id", "op", "challenge"],
-        ) || request["contract"] != CONTRACT
-            || request["job_id"] != self.registration["job_id"]
+            &[
+                "contract",
+                self.identity.key(),
+                "instance_id",
+                "op",
+                "challenge",
+            ],
+        ) || request["contract"] != self.identity.contract()
+            || request[self.identity.key()] != self.registration[self.identity.key()]
             || request["instance_id"] != self.registration["instance_id"]
             || !nonce(&request["challenge"])
             || !matches!(request["op"].as_str(), Some("status" | "cancel"))
@@ -322,6 +414,9 @@ impl Owner {
         response["phase"] = json!(self.phase.name());
         response["outcome"] = json!(outcome);
         response["cancel_requested"] = json!(self.accepted);
+        if self.identity == Identity::Attempt {
+            response["detail_phase"] = json!(self.detail.name());
+        }
         Ok(response)
     }
     /// Bounded, nonblocking. The caller applies the sticky receipt via its owned lease.
@@ -420,6 +515,26 @@ fn wait(fd: RawFd, events: i16, deadline: Instant) -> Result<()> {
 }
 
 fn exchange(directory: &File, registration: &Value, op: &str, deadline: Instant) -> Result<Value> {
+    exchange_identity(directory, registration, op, deadline, Identity::Job)
+}
+
+pub(super) fn attempt_exchange(
+    directory: &File,
+    registration: &Value,
+    op: &str,
+    deadline: Instant,
+) -> Result<Value> {
+    exchange_identity(directory, registration, op, deadline, Identity::Attempt)
+        .map_err(|_| Error("attempt_control_unconfirmed"))
+}
+
+fn exchange_identity(
+    directory: &File,
+    registration: &Value,
+    op: &str,
+    deadline: Instant,
+    identity: Identity,
+) -> Result<Value> {
     if Instant::now() >= deadline {
         return Err(failure());
     }
@@ -460,7 +575,8 @@ fn exchange(directory: &File, registration: &Value, op: &str, deadline: Instant)
     if node(directory)? != before {
         return Err(failure());
     }
-    let request = json!({"contract":CONTRACT,"job_id":registration["job_id"],"instance_id":registration["instance_id"],"op":op,"challenge":crate::platform::random_uuid_hex().map_err(|_| failure())?});
+    let mut request = json!({"contract":identity.contract(),"instance_id":registration["instance_id"],"op":op,"challenge":crate::platform::random_uuid_hex().map_err(|_| failure())?});
+    request[identity.key()] = registration[identity.key()].clone();
     let mut client = Connection::new(fd);
     client.output = frame(&request)?;
     loop {
@@ -481,22 +597,29 @@ fn exchange(directory: &File, registration: &Value, op: &str, deadline: Instant)
         }
         wait(client.fd.as_raw_fd(), libc::POLLIN, deadline)?;
     };
-    if !keys(
-        &response,
-        &[
-            "contract",
-            "job_id",
-            "instance_id",
-            "op",
-            "challenge",
-            "phase",
-            "outcome",
-            "cancel_requested",
-        ],
-    ) || ["contract", "job_id", "instance_id", "op", "challenge"]
-        .iter()
-        .any(|key| response[*key] != request[*key])
+    let mut response_keys = vec![
+        "contract",
+        identity.key(),
+        "instance_id",
+        "op",
+        "challenge",
+        "phase",
+        "outcome",
+        "cancel_requested",
+    ];
+    if identity == Identity::Attempt {
+        response_keys.push("detail_phase");
+    }
+    if !keys(&response, &response_keys)
+        || ["contract", identity.key(), "instance_id", "op", "challenge"]
+            .iter()
+            .any(|key| response[*key] != request[*key])
         || !valid_response(&response, op)
+        || identity == Identity::Attempt
+            && !matches!(
+                response["detail_phase"].as_str(),
+                Some("preparing" | "provisioning" | "validating_checkout" | "running_workflow")
+            )
     {
         return Err(failure());
     }
@@ -649,6 +772,21 @@ pub(super) fn probe_row(store: &JobStore, id: &str, reg: &Value, deadline: Insta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attempt_and_job_control_identities_are_not_interchangeable() {
+        let id = "attempt-12345678-1234-4234-8234-123456789abc";
+        let reg = json!({"contract":ATTEMPT_CONTRACT,"attempt_id":id,
+            "instance_id":"0".repeat(32),"endpoint":"control.sock"});
+        assert_eq!(attempt_registration(&reg, id), reg);
+        assert_eq!(registration(&reg, "job-test"), json!({"invalid":true}));
+        let job = json!({"contract":CONTRACT,"job_id":"job-test","instance_id":"0".repeat(32),"endpoint":"control.sock"});
+        assert_eq!(attempt_registration(&job, id), json!({"invalid":true}));
+        let mut forged = reg.clone();
+        forged["job_id"] = json!("job-test");
+        assert_eq!(attempt_registration(&forged, id), json!({"invalid":true}));
+        assert_eq!(registration(&job, "job-test"), job);
+    }
     use std::fs;
     use std::io::Write;
     use std::os::unix::{fs::symlink, net::UnixStream};

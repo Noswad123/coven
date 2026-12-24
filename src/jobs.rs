@@ -5,6 +5,8 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub mod attempts;
+
 #[cfg(target_os = "linux")]
 mod context_input;
 #[cfg(target_os = "linux")]

@@ -67,6 +67,28 @@ dirty-workspace capture, no-op refusal and the retained review handoff. History
 commands inspect its `review_changes_v1` managed record and findings without
 accepting the work or dispatching an implementer.
 
+For an existing Yggdrasil-managed worktree, use the
+[manual checkout-path handoff](FOREGROUND_JOBS.md#use-a-yggdrasil-managed-checkout).
+History stays in Coven's central store and records the canonical workspace, not
+checkout ownership or a Ygg UUID permission grant. Retained job status does not
+authorize checkout cleanup. Bounded Linux source-build linked-Git fixtures passed
+with inert backends using the existing workspace operand, without a production
+runtime change or installation. Those manual fixtures alone do not establish installed-binary parity or Ygg
+CLI/UUID, provisioning/lifecycle, macOS, live-provider or end-to-end qualification.
+
+New [planned checkout attempts](CHECKOUT_ATTEMPTS.md) have a separate persistent
+`coven/attempts` store and `attempt-OPERATION_UUID` lifecycle before any ordinary
+job. Those commands passed source-build inert QA/source review, without installation
+or installed-source parity qualification; installation is a separate approved action.
+Separately, [bounded native-Ygg attempt interoperability](CHECKOUT_ATTEMPTS.md#overview)
+was observed with source-built Coven and inert agents in an unconfigured-attachment
+profile. It does not qualify native configured private attachments, providers or
+general installed compatibility; supported configured attachments retain synthetic
+receipt coverage rather than native private-file qualification.
+`attempt show/status/cancel/open`
+address attempts, while `job` commands remain unchanged. The workflow job link is
+association data, not cross-workspace execution ancestry or cleanup authority.
+
 ## API / Interfaces
 
 ```text

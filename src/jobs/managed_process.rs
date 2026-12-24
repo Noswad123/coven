@@ -32,6 +32,97 @@ pub(super) struct Invocation {
     pub job_context: Option<OsString>,
 }
 
+/// Closed public Ygg CLI only. No stdin/API protocol or intent overrides on apply.
+pub(super) enum YggCall<'a> {
+    Capabilities,
+    Preview {
+        source: &'a std::path::Path,
+        base: &'a str,
+        branch: &'a str,
+        target: &'a std::path::Path,
+        operation: &'a str,
+    },
+    Apply {
+        source: &'a std::path::Path,
+        plan: &'a std::path::Path,
+        operation: &'a str,
+    },
+    Open {
+        source: &'a std::path::Path,
+        checkout: &'a str,
+    },
+}
+impl YggCall<'_> {
+    fn arguments(&self) -> Vec<OsString> {
+        match self {
+            Self::Capabilities => vec!["capabilities".into(), "--json".into()],
+            Self::Preview {
+                source,
+                base,
+                branch,
+                target,
+                operation,
+            } => vec![
+                "-C".into(),
+                source.as_os_str().into(),
+                "worktree".into(),
+                "create".into(),
+                "--branch-mode=new".into(),
+                format!("--base={base}").into(),
+                format!("--branch={branch}").into(),
+                "--path".into(),
+                target.as_os_str().into(),
+                "--operation-id".into(),
+                (*operation).into(),
+                "--json".into(),
+            ],
+            Self::Apply {
+                source,
+                plan,
+                operation,
+            } => vec![
+                "-C".into(),
+                source.as_os_str().into(),
+                "worktree".into(),
+                "create".into(),
+                "--plan-file".into(),
+                plan.as_os_str().into(),
+                "--operation-id".into(),
+                (*operation).into(),
+                "--apply".into(),
+                "--json".into(),
+            ],
+            Self::Open { source, checkout } => vec![
+                "-C".into(),
+                source.as_os_str().into(),
+                "worktree".into(),
+                "open".into(),
+                "--checkout-id".into(),
+                (*checkout).into(),
+                "--json".into(),
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallPolicy {
+    Cli,
+    Git,
+    YggRead,
+    YggApply,
+}
+impl CallPolicy {
+    fn timeout(self) -> Option<Duration> {
+        match self {
+            Self::Cli => None,
+            Self::Git => Some(Duration::from_secs(5)),
+            Self::YggRead => Some(Duration::from_secs(10)),
+            Self::YggApply => Some(Duration::from_secs(120)),
+        }
+    }
+}
+
 /// Closed, read-only Git vocabulary. No caller-provided revision or pathspec.
 #[derive(Clone, Copy)]
 pub(super) enum GitProbe {
@@ -48,6 +139,7 @@ pub(super) enum GitProbe {
     StagedRaw,
     UnstagedRaw,
     Untracked,
+    Branch,
 }
 
 impl GitProbe {
@@ -112,6 +204,7 @@ impl GitProbe {
                 "--",
             ],
             Self::Untracked => &["ls-files", "--others", "--exclude-standard", "-z"],
+            Self::Branch => &["symbolic-ref", "--quiet", "HEAD"],
         };
         git_arguments(command)
     }
@@ -566,6 +659,8 @@ pub(super) struct Supervisor {
     slots: Vec<Slot>,
     probe_bytes: usize,
     ignore_budget: IgnoreBudget,
+    ygg_bytes: usize,
+    ygg_calls: usize,
 }
 
 impl Supervisor {
@@ -591,6 +686,8 @@ impl Supervisor {
             slots: Vec::new(),
             probe_bytes: 0,
             ignore_budget: IgnoreBudget::default(),
+            ygg_bytes: 0,
+            ygg_calls: 0,
         })
     }
 
@@ -642,7 +739,64 @@ impl Supervisor {
         observer: &mut dyn FnMut(Event),
         runtime: &mut dyn FnMut(bool) -> bool,
     ) -> Vec<InvocationResult> {
-        self.run_phase_inner(requests, observer, runtime, false)
+        self.run_phase_inner(requests, observer, runtime, CallPolicy::Cli)
+    }
+
+    pub(super) fn ygg_call(
+        &mut self,
+        executable: &std::path::Path,
+        cwd: &std::path::Path,
+        call: YggCall<'_>,
+        runtime: &mut dyn FnMut(bool) -> bool,
+    ) -> crate::Result<InvocationResult> {
+        if self.ygg_calls >= 10 || self.ygg_bytes >= 8 * 1024 * 1024 {
+            return Err(crate::Error("attempt_ygg_budget_exhausted"));
+        }
+        self.ygg_calls += 1;
+        let policy = if matches!(call, YggCall::Apply { .. }) {
+            CallPolicy::YggApply
+        } else {
+            CallPolicy::YggRead
+        };
+        let request = Invocation {
+            executable: executable.into(),
+            cwd: cwd.into(),
+            arguments: call.arguments(),
+            job_context: None,
+        };
+        let result = self
+            .run_phase_inner(&[request], &mut |_| {}, runtime, policy)
+            .pop()
+            .expect("one Ygg slot");
+        self.ygg_bytes = self
+            .ygg_bytes
+            .saturating_add(result.stdout.len() + result.stderr.len());
+        if self.ygg_bytes > 8 * 1024 * 1024 {
+            return Err(crate::Error("attempt_ygg_budget_exhausted"));
+        }
+        Ok(result)
+    }
+
+    pub(super) fn git_commit_type(
+        &mut self,
+        executable: &std::path::Path,
+        cwd: &std::path::Path,
+        commit: &str,
+        runtime: &mut dyn FnMut(bool) -> bool,
+    ) -> crate::Result<Vec<u8>> {
+        if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(crate::Error("attempt_plan_invalid"));
+        }
+        let result = self.run_git_probe(
+            executable,
+            cwd,
+            git_arguments(&["cat-file", "-t", commit]),
+            runtime,
+        )?;
+        if result.exit_code != Some(0) {
+            return Err(crate::Error("attempt_plan_invalid"));
+        }
+        Ok(result.stdout)
     }
 
     pub(super) fn git_probe(
@@ -702,7 +856,7 @@ impl Supervisor {
             job_context: None,
         };
         let result = self
-            .run_phase_inner(&[request], &mut |_| {}, runtime, true)
+            .run_phase_inner(&[request], &mut |_| {}, runtime, CallPolicy::Git)
             .pop()
             .expect("one probe slot");
         self.probe_bytes = self
@@ -727,9 +881,9 @@ impl Supervisor {
         requests: &[Invocation],
         observer: &mut dyn FnMut(Event),
         runtime: &mut dyn FnMut(bool) -> bool,
-        git_probe: bool,
+        policy: CallPolicy,
     ) -> Vec<InvocationResult> {
-        let probe_deadline = Instant::now() + Duration::from_secs(5);
+        let call_deadline = policy.timeout().map(|timeout| Instant::now() + timeout);
         self.poll_control(runtime);
         if self.slots.iter().any(|slot| !slot.done || slot.anchored) {
             // An unreaped child after bounded cleanup is not permission to
@@ -777,12 +931,14 @@ impl Supervisor {
             if let Some(context) = &request.job_context {
                 command.env(CONTEXT_ENV, context);
             }
-            if git_probe {
+            if policy != CallPolicy::Cli {
                 for (key, _) in std::env::vars_os() {
                     if key.as_encoded_bytes().starts_with(b"GIT_") {
                         command.env_remove(key);
                     }
                 }
+            }
+            if policy == CallPolicy::Git {
                 command
                     .env("GIT_TERMINAL_PROMPT", "0")
                     .env("GIT_NO_REPLACE_OBJECTS", "1")
@@ -829,12 +985,16 @@ impl Supervisor {
         loop {
             self.poll_control(runtime);
             let now = Instant::now();
-            if git_probe {
+            if let Some(deadline) = call_deadline {
                 for slot in &mut self.slots {
-                    if now >= probe_deadline {
+                    if now >= deadline {
                         slot.begin_stop("timed_out", now);
                     }
-                    if slot.stopped_at.is_some() && !slot.kill_sent && !slot.done {
+                    if policy == CallPolicy::Git
+                        && slot.stopped_at.is_some()
+                        && !slot.kill_sent
+                        && !slot.done
+                    {
                         // Git has no cooperating leaf supervisor to protect.
                         // Apply root stops and stream overflow without a leaf grace.
                         slot.signal(libc::SIGKILL, true);
@@ -944,6 +1104,36 @@ impl Drop for Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ygg_policies_do_not_change_git_or_cli_deadlines() {
+        assert_eq!(CallPolicy::Cli.timeout(), None);
+        assert_eq!(CallPolicy::Git.timeout(), Some(Duration::from_secs(5)));
+        assert_eq!(CallPolicy::YggRead.timeout(), Some(Duration::from_secs(10)));
+        assert_eq!(
+            CallPolicy::YggApply.timeout(),
+            Some(Duration::from_secs(120))
+        );
+        let args = YggCall::Apply {
+            source: std::path::Path::new("/source"),
+            plan: std::path::Path::new("/retained/ygg.plan.json"),
+            operation: "12345678-1234-4234-8234-123456789abc",
+        }
+        .arguments();
+        assert!(args.iter().any(|arg| arg == "--apply"));
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg == "--base" || arg == "--branch" || arg == "--path" || arg == "api")
+        );
+        let request = Invocation {
+            executable: "/fixture/ygg".into(),
+            cwd: "/invocation".into(),
+            arguments: args,
+            job_context: None,
+        };
+        assert!(valid(&request));
+    }
 
     #[test]
     fn ignore_paths_are_single_normal_relative_arguments_with_bounded_bytes() {
