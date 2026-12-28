@@ -1,4 +1,5 @@
 //! Selected physical namespace. Recorded workspace/artifact paths are data, not authority.
+use super::history_admission::{self, HistoryLease, Mode};
 use crate::error::{Error, Result};
 use serde_json::{Value, json};
 use std::ffi::{CStr, CString, OsStr};
@@ -12,6 +13,62 @@ use std::time::{Duration, Instant};
 
 #[path = "migration.rs"]
 mod migration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct JobIdentity {
+    pub device: u64,
+    pub inode: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MigrationAliasSpec {
+    pub scope_digest: String,
+    pub workspace: PathBuf,
+    pub legacy_root: PathBuf,
+    pub alias_name: String,
+    pub expected_target: PathBuf,
+    pub original_device: u64,
+    pub original_inode: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct RemovalMigration {
+    pub journal_count: usize,
+    pub aliases: Vec<MigrationAliasSpec>,
+}
+
+pub(super) struct LegacyRemovalLocks {
+    _guards: Vec<migration::LegacyRemovalLock>,
+}
+
+pub(super) fn lock_removal_aliases(
+    specs: &[MigrationAliasSpec],
+    deadline: Instant,
+    interrupted: &dyn Fn() -> bool,
+) -> std::result::Result<LegacyRemovalLocks, &'static str> {
+    migration::lock_removal_aliases(specs, deadline, interrupted)
+        .map(|guards| LegacyRemovalLocks { _guards: guards })
+}
+
+pub(super) fn removal_migration_plan(
+    root: &File,
+    selected_root: &Path,
+    id: &str,
+    original: JobIdentity,
+    deadline: Instant,
+    interrupted: &dyn Fn() -> bool,
+    remaining_bytes: &mut usize,
+) -> std::result::Result<RemovalMigration, &'static str> {
+    migration::removal_plan(
+        root,
+        selected_root,
+        id,
+        original,
+        deadline,
+        interrupted,
+        remaining_bytes,
+    )
+}
 
 const RECORD_LIMIT: usize = 1024 * 1024;
 const READ_BUDGET: usize = 32 * 1024 * 1024;
@@ -31,11 +88,14 @@ pub(super) struct ResolvedJob {
 }
 
 /// Holding this descriptor holds LOCK_EX; the persistent lock file is never removed.
-struct StoreLock(File);
+pub(super) struct StoreLock {
+    file: File,
+    _history: HistoryLease,
+}
 
 impl Drop for StoreLock {
     fn drop(&mut self) {
-        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+        unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
@@ -281,12 +341,26 @@ impl JobStore {
         Ok(root)
     }
 
+    pub(super) fn history_shared(
+        &self,
+        deadline: Instant,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<Option<HistoryLease>> {
+        match self.open_root() {
+            Ok(root) => {
+                history_admission::acquire(&root, Mode::Shared, deadline, interrupted).map(Some)
+            }
+            Err(error) if error.code() == "job_entry_missing" => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Migration child apply-only API: initialize missing trusted base components
     /// and final app/store directories (0700), then return root and exclusive guard.
     /// Existing base components may be 0755, but must be user-owned and not writable
     /// by group/other once user-owned storage is entered. Never chmod existing dirs.
     /// All writers hold this guard through their final directory sync.
-    fn ensure_root_locked(&self) -> Result<(File, StoreLock)> {
+    fn ensure_root(&self) -> Result<File> {
         let app_path = self.root.parent().ok_or(Error("job_data_root_invalid"))?;
         let base = ensure_base(app_path.parent().ok_or(Error("job_data_root_invalid"))?)?;
         let app = ensure_directory(
@@ -299,7 +373,18 @@ impl JobStore {
                 .file_name()
                 .ok_or(Error("job_data_root_invalid"))?,
         )?;
+        Ok(root)
+    }
+
+    fn ensure_root_locked(&self) -> Result<(File, StoreLock)> {
+        let root = self.ensure_root()?;
         let lock = lock_root(&root)?;
+        Ok((root, lock))
+    }
+
+    pub(super) fn ensure_root_locked_exclusive(&self) -> Result<(File, StoreLock)> {
+        let root = self.ensure_root()?;
+        let lock = lock_root_exclusive(&root, Instant::now() + Duration::from_secs(5), &|| false)?;
         Ok((root, lock))
     }
 
@@ -316,6 +401,27 @@ impl JobStore {
             .file_name()
             .ok_or(Error("job_allocation_failed"))?
             .to_owned();
+        match open_at(&root, OsStr::new(".removals"), true) {
+            Ok(retired) => {
+                private(&retired)?;
+                let name = basename(&name)?;
+                let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
+                if unsafe {
+                    libc::fstatat(
+                        retired.as_raw_fd(),
+                        name.as_ptr(),
+                        &mut stat,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                } == 0
+                    || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT)
+                {
+                    return Err(Error("job_allocation_retired_id_reserved"));
+                }
+            }
+            Err(error) if error.code() == "job_entry_missing" => {}
+            Err(_) => return Err(Error("job_allocation_retired_namespace_unavailable")),
+        }
         let directory = open_at(&root, &name, true)?;
         // Set only the freshly allocated directory, never an existing parent.
         if unsafe { libc::fchmod(directory.as_raw_fd(), 0o700) } != 0 {
@@ -752,7 +858,31 @@ fn ensure_directory(parent: &File, name: &OsStr) -> Result<File> {
 
 /// Migration can also lock an existing readonly-opened root without creating it.
 fn lock_root(root: &File) -> Result<StoreLock> {
+    lock_root_mode(
+        root,
+        Mode::Shared,
+        Instant::now() + Duration::from_secs(5),
+        &|| false,
+    )
+}
+
+pub(super) fn lock_root_exclusive(
+    root: &File,
+    deadline: Instant,
+    interrupted: &dyn Fn() -> bool,
+) -> Result<StoreLock> {
+    lock_root_mode(root, Mode::Exclusive, deadline, interrupted)
+}
+
+fn lock_root_mode(
+    root: &File,
+    mode: Mode,
+    deadline: Instant,
+    interrupted: &dyn Fn() -> bool,
+) -> Result<StoreLock> {
     private(root)?;
+    let history = history_admission::acquire(root, mode, deadline, interrupted)?;
+    let until = deadline.min(Instant::now() + Duration::from_secs(5));
     let name = c".store.lock";
     let flags = libc::O_RDWR | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
     let mut fd = unsafe {
@@ -790,17 +920,22 @@ fn lock_root(root: &File) -> Result<StoreLock> {
     {
         return Err(Error("job_store_lock_invalid"));
     }
-    let start = Instant::now();
     loop {
+        if interrupted() {
+            return Err(Error("job_remove_interrupted"));
+        }
+        if Instant::now() >= until {
+            return Err(Error("job_remove_store_busy"));
+        }
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(StoreLock(file));
+            return Ok(StoreLock {
+                file,
+                _history: history,
+            });
         }
         let error = std::io::Error::last_os_error().raw_os_error();
         if error != Some(libc::EWOULDBLOCK) && error != Some(libc::EINTR) {
             return Err(Error("job_store_lock_unavailable"));
-        }
-        if start.elapsed() >= Duration::from_secs(5) {
-            return Err(Error("job_store_lock_timeout"));
         }
         std::thread::sleep(Duration::from_millis(20));
     }

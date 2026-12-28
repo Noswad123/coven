@@ -45,6 +45,48 @@ impl Drop for ManagedOwnerScope {
     }
 }
 
+/// Short post-publication fence, never held during backend/native execution.
+/// A terminal cache cannot authorize fresh work, even if running.json survives.
+pub(super) fn admit_dispatch(
+    store: &store::JobStore,
+    workspace: &Path,
+    summary: &Value,
+    deadline: Instant,
+    interrupted: &dyn Fn() -> bool,
+) -> Result<()> {
+    let _history = store
+        .history_shared(deadline, interrupted)?
+        .ok_or(Error("job_managed_parent_unavailable"))?;
+    let id = summary["lineage"]["job_id"]
+        .as_str()
+        .filter(|id| store::valid_id(id))
+        .ok_or(Error("job_managed_parent_unavailable"))?;
+    let job = store.open_job(id)?;
+    let first = crate::strict_json::decode(&store::read_file(
+        &job.directory,
+        "running.json",
+        1024 * 1024,
+    )?)?;
+    let current = crate::strict_json::decode(&store::read_file(
+        &job.directory,
+        "result.json",
+        1024 * 1024,
+    )?)?;
+    if first != current
+        || store.recorded_status(id, &current)? != "running"
+        || current["workspace"].as_str() != workspace.to_str()
+        || current["job_directory"].as_str() != store.root().join(id).to_str()
+        || current["lineage"] != summary["lineage"]
+        || current["control"] != summary["control"]
+        || current["record_kind"] != "managed_run"
+        || current["workflow"]["status"] != "running"
+        || current["workflow"]["kind"] != summary["workflow"]["kind"]
+    {
+        return Err(Error("job_managed_parent_not_running"));
+    }
+    Ok(())
+}
+
 fn bounded_prompt(prompt: String) -> Result<String> {
     if prompt.len() > PROMPT_CAP {
         Err(Error("job_managed_generated_prompt_too_large"))
@@ -415,6 +457,9 @@ pub(super) fn run(
     let (supervisor, owner) = scope.parts();
     summary["control"] = owner.registration();
     linux::publish_initial(&directory, &summary)?;
+    admit_dispatch(&selected_store, &workspace, &summary, deadline, &|| {
+        supervisor.stop_reason().is_some()
+    })?;
     owner.ready();
     if let Some(observer) = observer.as_deref_mut() {
         observer(Progress::Prepared {
@@ -732,10 +777,24 @@ mod tests {
             .find("let mut scope = ManagedOwnerScope { owner, supervisor };")
             .unwrap();
         let published = run.find("linux::publish_initial(").unwrap();
+        let admitted = run.find("admit_dispatch(").unwrap();
         let ready = run.find("owner.ready();").unwrap();
         assert!(run.find("control::Owner::bind(").unwrap() < scope);
-        assert!(scope < published && published < ready);
+        assert!(scope < published && published < admitted && admitted < ready);
         assert!(ready < run.find("phase(supervisor,").unwrap());
+        // Publication owns its own admission. The separate bounded reader
+        // returns () and releases its lease before readiness/callbacks/dispatch.
+        for source in [
+            include_str!("implement_review.rs"),
+            include_str!("review_changes.rs"),
+        ] {
+            let run = source.split_once("pub(super) fn run(").unwrap().1;
+            let published = run.find("linux::publish_initial(").unwrap();
+            let admitted = run.find("admit_dispatch(").unwrap();
+            let ready = run.find("owner.ready();").unwrap();
+            assert!(published < admitted && admitted < ready);
+            assert!(ready < run.find("supervisor.run_phase(").unwrap());
+        }
     }
 
     #[test]

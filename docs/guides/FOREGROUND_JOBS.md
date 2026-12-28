@@ -795,6 +795,17 @@ contain actual prompts and provider output and may include sensitive information
 Coven does not automatically clean them. Review access, backups, sharing and
 manual retention/deletion deliberately. Failures before final persistence can
 leave only some artifacts; do not assume every file exists.
+For the new one-ID removal interface and its strict refusals, see
+[explicit job removal](JOB_REMOVAL.md): it **deletes by default**; preview first with
+`--dry-run`. Earlier private-history Linux QA covered the core; the changed CLI
+separately passed focused interface validation. This slice did not install or
+qualify selected-binary removal.
+The new migration-aware extension admits only completed consistent known scopes
+and qualified legacy alias entries; a fresh focused Linux source-build private-fixture
+gate and source review passed, separately from the earlier core/interface checkpoints.
+This is not selected-binary availability or proof that a particular real job is eligible.
+Prior execution/interop evidence is separate. Removal is separate
+from cancellation and never cascades to children, attempts or checkouts.
 
 ### OpenCode public protocol reference
 

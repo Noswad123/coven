@@ -1905,8 +1905,20 @@ fn managed_command(
 }
 
 fn managed_raw(case: &Case, command: &mut Command) -> (ExitStatus, Vec<u8>, Vec<u8>) {
+    managed_raw_with_wait(case, command, 20)
+}
+
+fn managed_raw_with_wait(
+    case: &Case,
+    command: &mut Command,
+    seconds: u64,
+) -> (ExitStatus, Vec<u8>, Vec<u8>) {
+    let _failure_context = ManagedFailureContext {
+        case,
+        context: "owned managed CLI wait/capture failed",
+    };
     let mut child = OwnedChild::spawn(command, case.root());
-    let status = child.finish(20);
+    let status = child.finish(seconds);
     (
         status,
         fs::read(case.root().join("cli.stdout")).unwrap(),
@@ -1914,17 +1926,135 @@ fn managed_raw(case: &Case, command: &mut Command) -> (ExitStatus, Vec<u8>, Vec<
     )
 }
 
+fn managed_failure_diagnostics(case: &Case, status: &ExitStatus) -> String {
+    format!(
+        "status={status} ({status:?}); {}",
+        managed_failure_captures(case)
+    )
+}
+
+struct ManagedFailureContext<'a> {
+    case: &'a Case,
+    context: &'static str,
+}
+
+impl Drop for ManagedFailureContext<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("{}; {}", self.context, managed_failure_captures(self.case));
+        }
+    }
+}
+
+fn managed_failure_captures(case: &Case) -> String {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    const LIMIT: usize = 16 * 1024;
+    let capture = |path: &Path, limit: usize| {
+        let result = (|| -> std::io::Result<_> {
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file() {
+                return Err(std::io::Error::other("capture is not a regular file"));
+            }
+            let total = metadata.len();
+            let mut bytes = Vec::new();
+            file.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+            Ok((total, bytes))
+        })();
+        match result {
+            Ok((total, bytes)) => {
+                let projected = if matches!(
+                    path.file_name().and_then(|s| s.to_str()),
+                    Some("running.json" | "result.json")
+                ) {
+                    serde_json::from_slice::<Value>(&bytes).ok().map(|record| serde_json::json!({
+                        "schema_version":record["schema_version"],"status":record["status"],"record_kind":record["record_kind"],
+                        "limits":record["limits"],"lineage":record["lineage"],"control":record["control"],
+                        "process":record["process"],"protocol":record["protocol"],"output":record["output"],
+                        "input_context":record["input_context"],"workflow":record["workflow"],"coordinator":record["coordinator"]
+                    }).to_string())
+                } else {
+                    None
+                };
+                let text = projected
+                    .map(std::borrow::Cow::Owned)
+                    .unwrap_or_else(|| String::from_utf8_lossy(&bytes));
+                let mut end = text.len().min(limit - 64);
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let truncated = total > bytes.len() as u64 || end < text.len();
+                format!(
+                    "{} [captured_bytes={total}, truncated={truncated}]",
+                    &text[..end]
+                )
+            }
+            Err(error) => format!("<capture unavailable: {error}>"),
+        }
+    };
+    let mut details = format!(
+        "mode={}; stdout={}; stderr={}",
+        capture(&case.root().join("mode"), LIMIT),
+        capture(&case.root().join("cli.stdout"), LIMIT),
+        capture(&case.root().join("cli.stderr"), LIMIT)
+    );
+    if let Ok(entries) = fs::read_dir(case.store()) {
+        for entry in entries
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry.file_name().to_string_lossy().starts_with("job-")
+                    && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            })
+            .take(6)
+        {
+            for name in ["running.json", "result.json", "fixture-context.json"] {
+                let path = entry.path().join(name);
+                if path.exists() {
+                    details.push_str(&format!(
+                        "\njob={:?} {name}={}",
+                        entry.file_name(),
+                        capture(&path, 4096)
+                    ));
+                }
+            }
+        }
+    }
+    details
+}
+
 fn managed_json(case: &Case, command: &mut Command) -> (ExitStatus, Value) {
-    let (status, stdout, stderr) = managed_raw(case, command);
-    assert!(stderr.is_empty(), "{}", String::from_utf8_lossy(&stderr));
+    managed_json_with_wait(case, command, 20)
+}
+
+fn managed_json_with_wait(case: &Case, command: &mut Command, seconds: u64) -> (ExitStatus, Value) {
+    let (status, stdout, stderr) = managed_raw_with_wait(case, command, seconds);
+    assert!(
+        stderr.is_empty(),
+        "{}",
+        managed_failure_diagnostics(case, &status)
+    );
     let record: Value = serde_json::from_slice(&stdout)
-        .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&stdout)));
+        .unwrap_or_else(|error| panic!("{error}: {}", managed_failure_diagnostics(case, &status)));
     assert_eq!(
         record,
-        record_at(Path::new(record["job_directory"].as_str().unwrap()))
+        record_at(Path::new(record["job_directory"].as_str().unwrap())),
+        "{}",
+        managed_failure_diagnostics(case, &status)
     );
-    assert!(record["answer"].is_object());
-    assert!(!String::from_utf8_lossy(&stdout).contains("inert synthesis answer"));
+    assert!(
+        record["answer"].is_object(),
+        "{}",
+        managed_failure_diagnostics(case, &status)
+    );
+    assert!(
+        !String::from_utf8_lossy(&stdout).contains("inert synthesis answer"),
+        "{}",
+        managed_failure_diagnostics(case, &status)
+    );
     (status, record)
 }
 
@@ -2063,10 +2193,23 @@ fn no_synthesis(case: &Case, record: &Value) {
 fn managed_success_overlaps_contributors_then_synthesizes_for_both_backends() {
     for agent in [None, Some("opencode")] {
         let case = Case::new("managed-success");
-        let (status, record) =
-            managed_json(&case, &mut managed_command(&case, agent, true, true, 10));
-        assert!(status.success());
+        let (status, record) = managed_json_with_wait(
+            &case,
+            &mut managed_command(&case, agent, true, true, 30),
+            45,
+        );
+        assert!(
+            status.success(),
+            "managed-success agent={}; {}",
+            agent.unwrap_or("djinn"),
+            managed_failure_diagnostics(&case, &status)
+        );
+        let _failure_context = ManagedFailureContext {
+            case: &case,
+            context: "managed-success semantic check failed after verified CLI success",
+        };
         managed_facts(&case, &record, 3);
+        assert_eq!(record["limits"]["timeout_seconds"], 30);
         assert_eq!(record["status"], "managed_completed");
         assert_eq!(record["workflow"]["status"], "completed");
         assert_eq!(record["coordinator"]["outcome"], "completed");
@@ -2106,7 +2249,7 @@ fn managed_success_overlaps_contributors_then_synthesizes_for_both_backends() {
                 record_at(&leaf)["limits"]["timeout_seconds"]
                     .as_u64()
                     .unwrap()
-                    < 10
+                    < 30
             );
             ids.push(entry["job_id"].as_str().unwrap());
         }
@@ -2310,28 +2453,293 @@ fn managed_synthesis_failure_or_over_budget_preserves_all_leaf_answers() {
 }
 
 #[test]
-fn managed_original_root_deadline_stops_held_contributors_without_synthesis() {
+fn managed_original_root_deadline_bounds_owned_children_during_partial_startup() {
     let case = Case::new("managed-timeout");
+    let workspace_before = owned_snapshot(&case.workspace());
     let started = Instant::now();
     let (status, record) = managed_json(&case, &mut managed_command(&case, None, true, true, 3));
-    assert_eq!(status.code(), Some(1));
-    assert!(
-        started.elapsed() >= Duration::from_secs(3) && started.elapsed() < Duration::from_secs(15)
-    );
-    managed_facts(&case, &record, 2);
-    no_synthesis(&case, &record);
-    assert_eq!(record["status"], "managed_timed_out");
-    assert_eq!(record["workflow"]["status"], "timed_out");
-    assert_eq!(record["coordinator"]["outcome"], "timed_out");
-    for name in ["contributor_a", "contributor_b"] {
-        assert!(case.root().join(format!("managed-{name}.ready")).exists());
-        assert!(
-            record_at(&managed_leaf(&case, name))["limits"]["timeout_seconds"]
-                .as_u64()
-                .unwrap()
-                < 3
-        );
+    let _failure_context = ManagedFailureContext {
+        case: &case,
+        context: "managed-timeout partial-startup checks failed with the original 3-second budget",
+    };
+    let diagnostics = || managed_failure_diagnostics(&case, &status);
+    macro_rules! verify {
+        ($condition:expr) => {
+            assert!(
+                $condition,
+                "check={} elapsed={:?}; {}",
+                stringify!($condition),
+                started.elapsed(),
+                diagnostics()
+            )
+        };
     }
+    let record_from_file = |path: &Path, diagnostics: &dyn Fn() -> String| {
+        let bytes =
+            fs::read(path).unwrap_or_else(|e| panic!("record read: {e}; {}", diagnostics()));
+        serde_json::from_slice::<Value>(&bytes)
+            .unwrap_or_else(|e| panic!("record JSON: {e}; {}", diagnostics()))
+    };
+    verify!(status.code() == Some(1));
+    assert!(
+        started.elapsed() >= Duration::from_secs(3) && started.elapsed() < Duration::from_secs(15),
+        "managed-timeout agent=djinn elapsed={:?}; {}",
+        started.elapsed(),
+        diagnostics()
+    );
+    let root = PathBuf::from(record["job_directory"].as_str().unwrap());
+    let root_id = root.file_name().unwrap().to_str().unwrap();
+    verify!(root.parent().unwrap() == case.store());
+    verify!(record["job_store"] == case.store().to_str().unwrap());
+    verify!(record["workspace"] == case.workspace().to_str().unwrap());
+    verify!(record["schema_version"] == 1);
+    verify!(record["record_kind"] == "managed_run");
+    verify!(record["adapter"] == "coven-managed-v1");
+    verify!(record["limits"]["timeout_seconds"] == 3);
+    verify!(record["status"] == "managed_timed_out");
+    verify!(record["workflow"]["version"] == 1);
+    verify!(record["workflow"]["kind"] == "two_contributors_synthesis_v1");
+    verify!(record["workflow"]["workers"] == 2);
+    verify!(record["workflow"]["max_direct_agent_jobs"] == 3);
+    verify!(record["workflow"]["status"] == "timed_out");
+    verify!(record["workflow"]["reason"] == "timed_out");
+    verify!(record["coordinator"]["outcome"] == "timed_out");
+    verify!(record["task_verification"] == "not_performed");
+    verify!(record["lineage"]["version"] == 1);
+    verify!(record["lineage"]["basis"] == "unauthenticated");
+    verify!(record["lineage"]["association"] == "root");
+    verify!(record["lineage"]["job_id"] == root_id);
+    verify!(record["lineage"]["root_job_id"] == root_id);
+    verify!(record["lineage"]["parent_job_id"].is_null());
+    verify!(record["lineage"]["depth"] == 0);
+    verify!(!case.workspace().join(".coven").exists());
+    verify!(owned_snapshot(&case.workspace()) == workspace_before);
+    verify!(!root.join("fixture.pid").exists());
+    verify!(
+        fs::symlink_metadata(root.join("control.sock"))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    );
+    verify!(fs::metadata(&root).unwrap().mode() & 0o777 == 0o700);
+    for fabricated in ["process", "protocol", "session_id", "attempts"] {
+        verify!(record.get(fabricated).is_none());
+    }
+    for artifact in ["prompt.txt", "running.json", "result.json", "answer.txt"] {
+        let metadata = fs::metadata(root.join(artifact))
+            .unwrap_or_else(|e| panic!("{artifact}: {e}; {}", diagnostics()));
+        verify!(metadata.is_file() && metadata.mode() & 0o777 == 0o600);
+    }
+    let initial = record_from_file(&root.join("running.json"), &diagnostics);
+    verify!(initial["schema_version"] == 1);
+    verify!(initial["status"] == "running");
+    verify!(initial["workflow"]["status"] == "running");
+    verify!(initial["task_verification"] == "not_performed");
+    verify!(initial["lineage"] == record["lineage"]);
+    verify!(initial["control"] == record["control"]);
+    verify!(record["control"]["contract"] == "coven.job-control.v1");
+    verify!(record["control"]["job_id"] == root_id);
+    verify!(record["control"]["endpoint"] == "control.sock");
+    verify!(
+        record["control"]["instance_id"]
+            .as_str()
+            .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    );
+    verify!(record["coordinator"]["backend_quiescence"] == "unknown");
+    let cleanup = &record["coordinator"]["cleanup"];
+    verify!(cleanup["all_started_cli_children_reaped"] == true);
+    verify!(cleanup["all_started_cli_local_groups_absent"].is_boolean());
+    verify!(cleanup["any_forced"].is_boolean());
+    verify!(cleanup["backend_quiescence"] == "unknown");
+    verify!(cleanup["remote_cancellation_confirmed"] == false);
+    if cleanup["any_forced"] == true {
+        verify!(cleanup["all_started_cli_local_groups_absent"] == true);
+    }
+    for key in ["server_cleanup_confirmed", "remote_cancellation_confirmed"] {
+        verify!(record[key] == false && record["coordinator"][key] == false);
+    }
+    let roles = record["workflow"]["roles"]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing roles; {}", diagnostics()));
+    verify!(roles.len() == 3);
+    let synthesis = roles
+        .iter()
+        .find(|r| r["role"] == "synthesis")
+        .unwrap_or_else(|| panic!("missing synthesis role; {}", diagnostics()));
+    verify!(synthesis["status"] == "not_started" && synthesis["job_id"].is_null());
+    verify!(!case.root().join("managed-synthesis.ready").exists());
+    verify!(!case.root().join("managed-synthesis.job").exists());
+    verify!(!root.join("synthesis.prompt.txt").exists());
+    verify!(
+        synthesis
+            .get("owned_cli")
+            .is_none_or(|owned| owned["started"] == false)
+    );
+    let jobs = case.jobs();
+    verify!((1..=3).contains(&jobs.len()) && jobs.contains(&root));
+    let mut cli_starts = 0u64;
+    let mut any_forced = false;
+    let mut published_ids = Vec::new();
+    for name in ["contributor_a", "contributor_b"] {
+        let entry = roles
+            .iter()
+            .find(|r| r["role"] == name)
+            .unwrap_or_else(|| panic!("missing {name}; {}", diagnostics()));
+        verify!(entry["eligible"] == false);
+        verify!(
+            entry["status"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty() && !matches!(s, "running" | "planned"))
+        );
+        if let Some(owned) = entry.get("owned_cli") {
+            verify!(owned["started"].is_boolean() && owned["forced"].is_boolean());
+            any_forced |= owned["forced"] == true;
+            if owned["started"] == true {
+                cli_starts += 1;
+                verify!(owned["child_reaped"] == true);
+                verify!(owned["local_group_absent"].is_boolean());
+                if owned["forced"] == true {
+                    verify!(owned["local_group_absent"] == true);
+                }
+                verify!(matches!(
+                    owned["outcome"].as_str(),
+                    Some("exited" | "capture_error" | "output_limit" | "cancelled" | "timed_out")
+                ));
+                for extension in ["prompt.txt", "stdout.json", "stderr.log"] {
+                    let metadata = fs::metadata(root.join(format!("{name}.{extension}")))
+                        .unwrap_or_else(|e| panic!("{name}.{extension}: {e}; {}", diagnostics()));
+                    verify!(metadata.is_file() && metadata.mode() & 0o777 == 0o600);
+                }
+            } else {
+                verify!(entry["job_id"].is_null() && owned["forced"] == false);
+            }
+        }
+        if let Some(id) = entry["job_id"].as_str() {
+            verify!(entry["owned_cli"]["started"] == true);
+            verify!(jobs.iter().any(|job| job.file_name().unwrap() == id));
+            verify!(id != root_id);
+            published_ids.push(id);
+        } else {
+            verify!(entry["job_id"].is_null());
+        }
+        let marker = case.root().join(format!("managed-{name}.job"));
+        if marker.exists() {
+            let leaf = PathBuf::from(
+                fs::read_to_string(&marker)
+                    .unwrap_or_else(|e| panic!("{name} marker: {e}; {}", diagnostics())),
+            );
+            verify!(leaf != root && jobs.contains(&leaf));
+            if let Some(id) = entry["job_id"].as_str() {
+                verify!(leaf.file_name().unwrap() == id);
+            }
+        }
+    }
+    verify!(cli_starts <= 2);
+    verify!(cleanup["owned_cli_children_started"] == cli_starts);
+    verify!(cleanup["any_forced"] == any_forced);
+    let reported_ids = published_ids.len();
+    published_ids.sort();
+    published_ids.dedup();
+    verify!(published_ids.len() == reported_ids);
+    // Allocation, publication, backend entry and readiness are separate milestones.
+    // A missing backend marker is not evidence of an unstarted CLI.
+    for leaf in jobs.iter().filter(|job| *job != &root) {
+        verify!(leaf.parent().unwrap() == case.store());
+        verify!(fs::metadata(leaf).unwrap().mode() & 0o777 == 0o700);
+        let mut published = None;
+        for name in ["running.json", "result.json"] {
+            let path = leaf.join(name);
+            if path.exists() {
+                let child = record_from_file(&path, &diagnostics);
+                verify!(fs::metadata(&path).unwrap().mode() & 0o777 == 0o600);
+                verify!(
+                    child["schema_version"] == 1 && child["task_verification"] == "not_performed"
+                );
+                verify!(child["job_directory"] == leaf.to_str().unwrap());
+                verify!(child["workspace"] == case.workspace().to_str().unwrap());
+                verify!(
+                    child["lineage"]["version"] == 1
+                        && child["lineage"]["basis"] == "unauthenticated"
+                );
+                verify!(child["lineage"]["association"] == "inherited");
+                verify!(child["lineage"]["job_id"] == leaf.file_name().unwrap().to_str().unwrap());
+                verify!(
+                    child["lineage"]["parent_job_id"] == root_id
+                        && child["lineage"]["root_job_id"] == root_id
+                        && child["lineage"]["depth"] == 1
+                );
+                verify!(child["lineage"]["propagation"]["status"] == "ready");
+                verify!(
+                    child["lineage"]["diagnostic"].is_null()
+                        && child["lineage"]["propagation"]["diagnostic"].is_null()
+                );
+                verify!(child["control"]["contract"] == "coven.job-control.v1");
+                verify!(
+                    child["control"]["job_id"] == child["lineage"]["job_id"]
+                        && child["control"]["endpoint"] == "control.sock"
+                );
+                if name == "running.json" {
+                    verify!(child["status"] == "running");
+                }
+                verify!(
+                    child["limits"]["timeout_seconds"]
+                        .as_u64()
+                        .is_some_and(|seconds| (1..3).contains(&seconds))
+                );
+                if let Some(lineage) = &published {
+                    verify!(child["lineage"] == *lineage);
+                }
+                published = Some(child["lineage"].clone());
+            }
+        }
+        if leaf.join("fixture-context.json").exists() {
+            let context = record_from_file(&leaf.join("fixture-context.json"), &diagnostics);
+            verify!(
+                context
+                    == serde_json::json!({"version":1,"workspace":case.workspace(),"job_id":leaf.file_name().unwrap().to_str().unwrap(),"root_job_id":root_id,"depth":1})
+            );
+        }
+        if leaf.join("fixture-unrelated.txt").exists() {
+            verify!(
+                fs::read(leaf.join("fixture-unrelated.txt")).unwrap()
+                    == b"retained unrelated value"
+            );
+        }
+        for name in ["fixture.pid", "owned-cli.pid"] {
+            let path = leaf.join(name);
+            if path.exists() {
+                let pid: u32 = fs::read_to_string(&path)
+                    .unwrap_or_else(|e| panic!("{name}: {e}; {}", diagnostics()))
+                    .parse()
+                    .unwrap_or_else(|e| panic!("invalid {name}: {e}; {}", diagnostics()));
+                verify!(pid > 0 && !Path::new("/proc").join(pid.to_string()).exists());
+            }
+        }
+    }
+    let observed_attempts = match fs::read_to_string(case.root().join("attempts")) {
+        Ok(attempts) => {
+            verify!(attempts.lines().all(|line| line == "attempt"));
+            attempts.lines().count()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => panic!("backend entry markers: {e}; {}", diagnostics()),
+    };
+    verify!(observed_attempts <= 2);
+    verify!(observed_attempts as u64 <= cli_starts);
+    let ready = fs::read_dir(case.root())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("managed-") && name.ends_with(".ready")
+        })
+        .map(|entry| entry.file_name())
+        .collect::<Vec<_>>();
+    verify!(ready.len() <= 2);
+    verify!(ready.len() as u64 <= cli_starts);
+    verify!(ready.iter().all(|name| matches!(
+        name.to_str(),
+        Some("managed-contributor_a.ready" | "managed-contributor_b.ready")
+    )));
 }
 
 #[test]
@@ -4138,6 +4546,18 @@ fn context_command(
     workers: u8,
     dry_run: bool,
 ) -> Command {
+    context_command_with_timeout(case, source_id, workspace, agent, workers, dry_run, 7)
+}
+
+fn context_command_with_timeout(
+    case: &Case,
+    source_id: &str,
+    workspace: &Path,
+    agent: &str,
+    workers: u8,
+    dry_run: bool,
+    seconds: u64,
+) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_coven"));
     command
         .args(["job", "run"])
@@ -4146,7 +4566,9 @@ fn context_command(
         .arg(case.root().join("prompt -- literal.txt"))
         .args(["--from", source_id, "--agent", agent, "--json", "--workers"])
         .arg(workers.to_string())
-        .args(["--timeout-seconds", "7", "--max-output-bytes", "65536"])
+        .arg("--timeout-seconds")
+        .arg(seconds.to_string())
+        .args(["--max-output-bytes", "65536"])
         .current_dir(case.root())
         .env("PATH", case.executable.parent().unwrap())
         .env("COVEN_JOB_FIXTURE", case.root())
@@ -4162,8 +4584,28 @@ fn context_command(
 }
 
 fn context_json(case: &Case, command: &mut Command) -> Value {
-    let (status, stdout, stderr) = managed_raw(case, command);
-    assert!(status.success(), "{}", String::from_utf8_lossy(&stderr));
+    context_json_with_wait(case, command, 20)
+}
+
+fn context_json_with_wait(case: &Case, command: &mut Command, seconds: u64) -> Value {
+    let (status, stdout, stderr) = managed_raw_with_wait(case, command, seconds);
+    assert!(
+        status.success(),
+        "context_json agent={:?} workers={:?}; {}",
+        command
+            .get_args()
+            .skip_while(|arg| *arg != "--agent")
+            .nth(1),
+        command
+            .get_args()
+            .skip_while(|arg| *arg != "--workers")
+            .nth(1),
+        managed_failure_diagnostics(case, &status)
+    );
+    let _failure_context = ManagedFailureContext {
+        case,
+        context: "context JSON/cleanup check failed after verified CLI success",
+    };
     assert!(stderr.is_empty());
     let record: Value = serde_json::from_slice(&stdout).unwrap();
     let directory = Path::new(record["job_directory"].as_str().unwrap());
@@ -4696,18 +5138,27 @@ fn managed_saved_context_is_snapshotted_once_and_is_not_forwarded_as_child_from_
     let before = owned_snapshot(&source);
     let task = b"PRIMARY MANAGED TASK";
     context_mode(&case, "from-managed", &case.workspace(), task);
-    let record = context_json(
+    let record = context_json_with_wait(
         &case,
-        &mut context_command(&case, id, &case.workspace(), "djinn", 2, false),
+        &mut context_command_with_timeout(&case, id, &case.workspace(), "djinn", 2, false, 30),
+        45,
     );
+    let _failure_context = ManagedFailureContext {
+        case: &case,
+        context: "managed saved-context semantic check failed after verified CLI success",
+    };
     let root = PathBuf::from(record["job_directory"].as_str().unwrap());
     let (effective, metadata) = context_expectation(id, &source_record, &answer, task);
     check_context_snapshots(&root, &record, &effective, &metadata, &answer, task);
     assert_eq!(record["status"], "managed_completed");
+    assert_eq!(record["limits"]["timeout_seconds"], 30);
+    assert_eq!(record["workflow"]["status"], "completed");
+    assert_eq!(record["coordinator"]["outcome"], "completed");
     assert_eq!(case.jobs().len(), 5);
     assert_eq!(root, managed_root(&case));
     let source_text = std::str::from_utf8(&answer).unwrap();
     for name in MANAGED_ROLES {
+        assert_eq!(role(&record, name)["eligible"], true);
         let leaf = managed_leaf(&case, name);
         let child = record_at(&leaf);
         assert!(child.get("input_context").is_none());

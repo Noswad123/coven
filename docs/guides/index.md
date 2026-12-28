@@ -28,6 +28,9 @@ does not approve the work or change task status.
   absence-profile interoperability, not a new Coven installation.
 - [Job history](JOB_HISTORY.md) — central persistent storage, list/show/open by ID,
   owner status/cooperative cancel, and preview-first migration of project-local histories.
+- [Job removal](JOB_REMOVAL.md) — one-ID deletion by default; `--dry-run` previews
+  central artifacts and qualified migration aliases. Scoped Linux source-build QA
+  passed; historical checkpoints are separate, with no installation by this slice.
 - [Coven Web](COVEN_WEB.md) — browser cards, bound conversations, follow-ups,
   requests, alerts and stale/uncertain states.
 - [Normal agent workflow](NORMAL_AGENT_WORKFLOW.md) — opt-in native-agent invocation

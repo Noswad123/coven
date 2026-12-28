@@ -15,6 +15,16 @@ New jobs do not write project `.coven` storage. Existing workspace histories mov
 only through explicit `job migrate`; until then they are not automatically listed
 centrally. Data contains actual prompts, answers and native session files: review
 access, backups and manual retention deliberately. Coven does not prune it.
+The new [explicit job removal](JOB_REMOVAL.md) first cut **deletes by default** after
+admission; use `--dry-run` to preview one central ID and any qualified migrated
+alias scope without mutation.
+The core passed earlier private-history Linux QA; the changed CLI separately passed
+focused interface validation. It is not installed/selected-binary-qualified by this slice.
+Earlier history/attempt evidence is separate. The completed-migration extension
+passed its own focused Linux source-build private-fixture gate and source review;
+this is not installation or eligibility proof for any particular real history.
+Partial/conflicting/unsafe migration scopes remain refused. No age pruning,
+child cascade or attempt removal is provided.
 
 **Qualification:** central storage and history commands are installed; focused
 validation and installed read-only/preview checks passed. One explicitly authorized
@@ -99,11 +109,13 @@ coven job status JOB_ID [--json]
 coven job cancel JOB_ID [--json]
 coven job open JOB_ID
 coven job migrate WORKSPACE [--dry-run] [--json]
+coven job remove JOB_ID [--dry-run] [--json]
 ```
 
 Reports default to readable text; use `--json` for automation. `status` probes the
 current owner; **`cancel` requests a stop**, not just inspection. `open` starts an
-editor, not a metadata-only query.
+editor, not a metadata-only query. **`remove` deletes by default**; its read-only
+preview requires `--dry-run`.
 Job execution uses `job run [WORKSPACE]` with exactly one of `--prompt-file FILE`
 or `--prompt TEXT`, including with `--from JOB_ID`; workspace defaults to `.`.
 See the [execution guide](FOREGROUND_JOBS.md) for dry runs,
@@ -304,9 +316,14 @@ If rename, alias creation or journal publication fails, retain destination data,
 source state and journals. Stop writers, inspect the diagnostic, then rerun the
 **same migration command for the same workspace and selected store** when safe.
 Validated known missing aliases can be repaired at the recorded destination inode;
-conflicts require manual review, never overwrite or forced rollback.
+conflicts require manual review, never overwrite or forced rollback. The new
+[migration-aware job removal](JOB_REMOVAL.md#migrated-aliases-and-retirement-evidence)
+path instead recognizes scope/node-matched `intentionally_retired` and
+`intentionally_removed` outcomes and does not repair their deliberately absent
+aliases or resurrect data. This retirement extension passed scoped Linux
+source-build private-fixture QA, without qualifying every recovery/race scenario.
 
-A missing legacy root with a matching journal returns nonzero manual-review
+An unexplained missing legacy root with a matching journal returns nonzero manual-review
 diagnostics, not an empty successful migration. Do not recreate that root or
 delete journals automatically. Recovery reuses its owning journal even at the
 128-journal cap; already-migrated aliases are a no-op without a new journal.

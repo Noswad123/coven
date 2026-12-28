@@ -44,6 +44,14 @@ pub(super) fn collect(
             return Err(Error("attempt_workflow_unqualified"));
         }
         result.record["job_id"] = json!(id);
+        // Capture finishes inside inspect; never retain admission across a CLI
+        // wait, native probe, callback, or subsequent attempt publication.
+        let _history = store
+            .history_shared(
+                std::time::Instant::now() + std::time::Duration::from_millis(250),
+                &|| false,
+            )?
+            .ok_or(Error("attempt_workflow_unqualified"))?;
         let directory = store.open_job(id)?;
         let first = crate::strict_json::decode(&store::read_file(
             &directory.directory,

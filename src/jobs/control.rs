@@ -81,6 +81,40 @@ pub(super) fn attempt_registration(value: &Value, id: &str) -> Value {
     registration_for(value, id, Identity::Attempt)
 }
 
+/// Removal already owns history/store admission. Descriptor-only, nonlocking,
+/// and never connects: any endpoint entry means removal is not admitted.
+/// The caller separately validates the selected record's terminal state.
+pub(super) fn removal_admission(
+    directory: &File,
+    record: &Value,
+    id: &str,
+) -> std::result::Result<(), &'static str> {
+    let mut stat: libc::stat = unsafe { zeroed() };
+    if unsafe {
+        libc::fstatat(
+            directory.as_raw_fd(),
+            c"control.sock".as_ptr(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+    {
+        return Err("job_remove_control_endpoint_present");
+    }
+    if std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT) {
+        return Err("job_remove_control_unavailable");
+    }
+    if !store::valid_id(id)
+        || !record.is_object()
+        || (!record["control"].is_null()
+            && (record["control"]["contract"] != CONTRACT
+                || registration(&record["control"], id) != record["control"]))
+    {
+        return Err("job_remove_control_registration_invalid");
+    }
+    Ok(())
+}
+
 fn registration_for(value: &Value, id: &str, identity: Identity) -> Value {
     if value.is_null() {
         return Value::Null;
@@ -689,6 +723,12 @@ pub(super) fn cancel(store: &JobStore, id: &str, budget: Duration) -> Result<Val
 }
 fn inspect(store: &JobStore, id: &str, budget: Duration, cancel: bool) -> Result<Value> {
     let deadline = Instant::now().checked_add(budget).ok_or_else(failure)?;
+    if !store::valid_id(id) {
+        return Err(Error("job_id_invalid"));
+    }
+    let history = store
+        .history_shared(deadline, &|| false)?
+        .ok_or(Error("job_entry_missing"))?;
     let job = store.open_job(id)?;
     let initial = store::read_file(&job.directory, "running.json", RECORD_CAP).and_then(|bytes| {
         crate::strict_json::decode(&bytes).map_err(|_| Error("job_record_invalid"))
@@ -726,6 +766,8 @@ fn inspect(store: &JobStore, id: &str, budget: Duration, cancel: bool) -> Result
     if recorded.is_none() && reg.is_null() {
         return Err(Error("job_record_unavailable"));
     }
+    // All record bytes are captured. Do not hold history admission over IPC.
+    drop(history);
     let supported = reg["contract"] == CONTRACT;
     let response = if supported {
         exchange(
@@ -753,7 +795,11 @@ fn inspect(store: &JobStore, id: &str, budget: Duration, cancel: bool) -> Result
 /// Cached registration only; this read-only view never rereads record files.
 pub(super) fn probe_row(store: &JobStore, id: &str, reg: &Value, deadline: Instant) -> Value {
     let response = store
-        .open_job(id)
+        .history_shared(deadline, &|| false)
+        .and_then(|history| {
+            let _history = history.ok_or(Error("job_entry_missing"))?;
+            store.open_job(id)
+        })
         .and_then(|job| exchange(&job.directory, reg, "status", deadline))
         .ok();
     envelope(
@@ -846,6 +892,93 @@ mod tests {
             stream.set_nonblocking(true).unwrap();
             Connection::new(stream.into())
         }
+    }
+
+    #[test]
+    fn removal_requires_absent_endpoint_and_closed_supported_registration() {
+        let f = Fixture::new(false);
+        let directory = f.store.open_job(&f.id).unwrap().directory;
+        let supported = json!({"contract":CONTRACT,"job_id":f.id,
+            "instance_id":"a".repeat(32),"endpoint":"control.sock"});
+        for record in [
+            json!({}),
+            json!({"control":null}),
+            json!({"control":supported}),
+        ] {
+            assert_eq!(removal_admission(&directory, &record, &f.id), Ok(()));
+        }
+        for control in [
+            json!(false),
+            json!({}),
+            json!({"invalid":true}),
+            json!({"contract":CONTRACT,"job_id":f.id,"instance_id":"a".repeat(32),"endpoint":"other"}),
+        ] {
+            assert_eq!(
+                removal_admission(&directory, &json!({"control":control}), &f.id),
+                Err("job_remove_control_registration_invalid")
+            );
+        }
+        assert!(!f.path.join("control.sock").exists());
+    }
+
+    #[test]
+    fn removal_refuses_every_endpoint_entry_without_connecting() {
+        for kind in ["file", "directory", "symlink", "fifo", "socket"] {
+            let f = Fixture::new(false);
+            let directory = f.store.open_job(&f.id).unwrap().directory;
+            let path = f.path.join("control.sock");
+            let _listener = match kind {
+                "file" => {
+                    fs::write(&path, b"stale").unwrap();
+                    None
+                }
+                "directory" => {
+                    fs::create_dir(&path).unwrap();
+                    None
+                }
+                "symlink" => {
+                    symlink("missing", &path).unwrap();
+                    None
+                }
+                "fifo" => {
+                    assert_eq!(
+                        unsafe {
+                            libc::mkfifoat(directory.as_raw_fd(), c"control.sock".as_ptr(), 0o600)
+                        },
+                        0
+                    );
+                    None
+                }
+                _ => Some(
+                    std::os::unix::net::UnixListener::bind(format!(
+                        "/proc/self/fd/{}/control.sock",
+                        directory.as_raw_fd()
+                    ))
+                    .unwrap(),
+                ),
+            };
+            assert_eq!(
+                removal_admission(&directory, &json!({}), &f.id),
+                Err("job_remove_control_endpoint_present"),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn removal_refuses_finalizing_owner_until_its_endpoint_is_unlinked() {
+        let f = Fixture::new(false);
+        let mut owner = f.owner();
+        let record = json!({"control":owner.registration()});
+        let directory = f.store.open_job(&f.id).unwrap().directory;
+        owner.ready();
+        owner.begin_finalizing();
+        assert_eq!(
+            removal_admission(&directory, &record, &f.id),
+            Err("job_remove_control_endpoint_present")
+        );
+        drop(owner);
+        assert_eq!(removal_admission(&directory, &record, &f.id), Ok(()));
     }
     struct Server {
         stop: Arc<AtomicBool>,
@@ -1326,8 +1459,13 @@ mod tests {
                 .code(),
             "job_id_invalid"
         );
+        // Expired admission cannot read history unfenced; static record
+        // validation still reports missing records with a live read budget.
+        assert!(status(&f.store, &f.id, Duration::ZERO).is_err());
         assert_eq!(
-            status(&f.store, &f.id, Duration::ZERO).unwrap_err().code(),
+            status(&f.store, &f.id, Duration::from_secs(1))
+                .unwrap_err()
+                .code(),
             "job_record_unavailable"
         );
     }

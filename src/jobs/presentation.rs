@@ -686,6 +686,143 @@ pub fn render_migration_human(record: &Value) -> String {
     text
 }
 
+/// Removal metadata only: paths, relations and terminal status are never authority
+/// to follow a serialized path, signal a process, or remove associated data.
+pub fn render_removal_human(report: &Value) -> String {
+    let preview = report["outcome"] == "preview" && report["apply"].as_bool() == Some(false);
+    let eligible = report["eligible"].as_bool() == Some(true);
+    let needs_review = report["outcome"] == "needs_review" || report["phase"] == "needs_review";
+    let heading = match report["outcome"].as_str() {
+        _ if needs_review => "Removal needs review; no automatic alias unlink",
+        Some("preview") if preview && eligible => "Would remove (preview only; nonbinding)",
+        Some("preview") => "Removal preview (not eligible or unconfirmed)",
+        Some("refused") => "Removal refused",
+        Some("removed") => "Removed selected job artifacts",
+        Some("already_removed") => "Already removed (completed removal journal)",
+        Some("partial") => "Removal pending/partial",
+        _ => "Removal outcome unknown; inspect retained evidence",
+    };
+    let number = |value: &Value| {
+        value
+            .as_u64()
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "unknown".into())
+    };
+    let mut text = format!(
+        "{heading}\nJob ID: {}\nSelected location (data): {}\nRecorded job status (data): {}\nRemoval phase: {}\nSelected counts: {} objects; {} files; {} logical bytes.\nCoverage: {}; examined jobs: {}; attempts: {}; migration journals: {}.\nProgress: {} objects unlinked.",
+        label(&report["job_id"]),
+        label(&report["selected"]["location"]),
+        label(&report["selected"]["recorded_status"]),
+        label(&report["phase"]),
+        number(&report["selected"]["objects"]),
+        number(&report["selected"]["files"]),
+        number(&report["selected"]["logical_bytes"]),
+        match report["coverage"]["complete"].as_bool() {
+            Some(true) => "complete bounded scan",
+            Some(false) => "incomplete",
+            None => "unknown",
+        },
+        number(&report["coverage"]["examined_jobs"]),
+        number(&report["coverage"]["examined_attempts"]),
+        number(&report["coverage"]["examined_journals"]),
+        number(&report["progress"]["unlinked_objects"]),
+    );
+    let migration = &report["migration"];
+    if migration["referenced"].as_bool() == Some(true) {
+        text.push_str("\n\nMigration association reported: only verified known legacy alias entry unlinks may be included. Aliases are not followed to remove target files or source-workspace contents.");
+    } else {
+        text.push_str("\n\nMigration association: no reference reported.");
+    }
+    text.push_str(&format!(
+        "\nMigration alias entries unlinked (separate from selected job-data counts): {}",
+        migration["aliases_unlinked"]
+            .as_u64()
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| if report.get("migration").is_none() {
+                "0".into()
+            } else {
+                "unknown".into()
+            })
+    ));
+    if let Some(aliases) = migration["aliases"]
+        .as_array()
+        .filter(|aliases| !aliases.is_empty())
+    {
+        text.push_str("\nLegacy alias entry location (data) | Reported status");
+        for alias in aliases {
+            text.push_str(&format!(
+                "\n{} | {}",
+                label(&alias["location"]),
+                label(&alias["status"])
+            ));
+        }
+    }
+    if let Some(reason) = report["reason"].as_str() {
+        text.push_str(&format!("\nReason: {}", inline(reason, INLINE_LIMIT)));
+    }
+    for (field, title) in [
+        ("refusal_reasons", "Refusal reasons"),
+        ("warnings", "Warnings"),
+    ] {
+        if let Some(values) = report[field].as_array().filter(|v| !v.is_empty()) {
+            text.push_str(&format!("\n\n{title}:"));
+            for value in values {
+                text.push_str(&format!(
+                    "\n- {}",
+                    inline(
+                        value.as_str().unwrap_or("unavailable metadata"),
+                        INLINE_LIMIT
+                    )
+                ));
+            }
+        }
+    }
+    text.push_str("\n\nRelated records retained (no cascade):");
+    for (field, title) in [
+        ("parent_ids", "Parents"),
+        ("child_ids", "Children"),
+        ("context_consumer_ids", "Saved-context consumers"),
+        ("attempt_ids", "Attempts"),
+    ] {
+        if let Some(ids) = report["relations"][field].as_array() {
+            text.push_str(&format!("\n{title}: {}", ids.len()));
+            for id in ids {
+                text.push_str(&format!(
+                    "\n- {}",
+                    inline(id.as_str().unwrap_or("unavailable ID"), 256)
+                ));
+            }
+        } else {
+            text.push_str(&format!("\n{title}: unknown"));
+        }
+    }
+    if preview {
+        text.push_str("\n\nPreview is read-only and nonbinding; apply must revalidate safety and identity. No removal has been applied by this preview.");
+        if eligible && !needs_review {
+            text.push_str("\nAction: rerun this same central-ID-only command WITHOUT --dry-run to remove the selected job after reviewing this nonbinding preview.");
+        }
+    }
+    if report["outcome"] == "partial" && !needs_review {
+        text.push_str("\n\nThe job may already be retired from normal lookup while data remains retained until validated purge/resume. Preserve the transaction and remaining data; do not replace the directory or automatically roll back. Only an explicit rerun of this same central ID WITHOUT --dry-run can resume the same known safe operation after identity/safety revalidation; there is no automatic retry.");
+    }
+    if needs_review {
+        text.push_str("\n\nA reappearing or changed alias after completed removal requires review, not automatic unlink or a force/bypass rerun. Preserve the entry and audit evidence for inspection.");
+    }
+    let footer = "\n\nScope: selected central job data plus only verified known associated legacy alias entries. The central job is retired first; validated alias entries are unlinked before job-data purge. No alias is followed to delete its target; only the separately retired selected job data is purged. Source-workspace files, legacy directories, unrelated aliases/jobs, attempts, independent context snapshots and shared migration journals are retained. Journal locators and recorded paths are data, not arbitrary deletion authority; terminal references are not permission to signal stored PIDs or delete worktrees.\nActive/unconfirmed owners or socket entries (even stale), unsettled/conflicting migration evidence and incomplete/malformed scans are refused. Completed consistent migration evidence may qualify with verified associated alias entries; not all migrations are supported. There is no force, cascade or automatic cancellation.\nSelected counts and progress cover job data only; alias-entry unlinks are separate. Logical byte counts do not guarantee reclaimed disk space or secure erasure. Permanent removal/migration audit metadata may retain IDs, inodes, counts and historical paths.";
+    let notice = "\n[Human display truncated; use --json for the bounded removal metadata report.]";
+    let budget = DISPLAY_LIMIT.saturating_sub(footer.len() + notice.len());
+    if text.len() > budget {
+        let mut end = budget;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.push_str(notice);
+    }
+    text.push_str(footer);
+    text
+}
+
 fn progress_line(progress: Progress) -> String {
     match progress {
         Progress::Prepared {
@@ -835,6 +972,203 @@ mod tests {
     use std::os::fd::AsRawFd;
     use std::path::PathBuf;
     use std::time::Duration;
+
+    fn removal_report(outcome: &str, apply: bool, eligible: bool) -> Value {
+        json!({"contract":"coven.job-removal.v1","job_id":"job-target","outcome":outcome,
+            "apply":apply,"eligible":eligible,"reason":null,"refusal_reasons":[],"phase":"inspected",
+            "selected":{"location":"/data/coven/jobs/job-target","recorded_status":"process_succeeded",
+                "objects":7,"files":5,"logical_bytes":8192},
+            "relations":{"parent_ids":["job-parent"],"child_ids":["job-child"],
+                "context_consumer_ids":["job-context-copy"],"attempt_ids":["attempt-related"]},
+            "coverage":{"complete":true,"examined_jobs":4,"examined_attempts":1,"examined_journals":0},
+            "progress":{"unlinked_objects":0},"warnings":[],
+            "cli_exit_code":if matches!(outcome,"removed"|"already_removed") || (outcome=="preview"&&eligible) {0}else{1}})
+    }
+
+    #[test]
+    fn removal_preview_is_nonbinding_and_drop_dry_run_action_requires_eligible_preview() {
+        let preview = removal_report("preview", false, true);
+        let original = preview.clone();
+        let text = render_removal_human(&preview);
+        assert!(text.contains("Would remove (preview only; nonbinding)"));
+        assert!(text.contains("Preview is read-only and nonbinding"));
+        assert!(text.contains("Action: rerun this same central-ID-only command WITHOUT --dry-run"));
+        assert!(!text.contains("--apply"));
+        assert!(text.contains("7 objects; 5 files; 8192 logical bytes"));
+        assert!(text.contains("Related records retained (no cascade)"));
+        assert!(text.contains("job-child"));
+        assert!(text.contains("job-context-copy"));
+        assert!(text.contains("attempt-related"));
+        assert!(text.contains("not permission to signal stored PIDs or delete worktrees"));
+        assert_eq!(preview, original);
+        for outcome in ["refused", "removed", "already_removed", "partial"] {
+            assert!(
+                !render_removal_human(&removal_report(outcome, true, true)).contains("Action:")
+            );
+        }
+        assert!(
+            !render_removal_human(&removal_report("preview", false, false))
+                .contains("WITHOUT --dry-run")
+        );
+    }
+
+    #[test]
+    fn migrated_removal_preview_and_completion_show_entry_scope_and_separate_alias_counts() {
+        let mut preview = removal_report("preview", false, true);
+        preview["migration"] = json!({"referenced":true,"aliases_unlinked":0,"aliases":[
+            {"location":"/old/workspace/.coven/jobs/job-target","status":"pending"},
+            {"location":"/other/workspace/.coven/jobs/job-target","status":"absent"}]});
+        let original = preview.clone();
+        let text = render_removal_human(&preview);
+        assert!(text.contains("/old/workspace/.coven/jobs/job-target | pending"));
+        assert!(text.contains("/other/workspace/.coven/jobs/job-target | absent"));
+        assert!(text.contains(
+            "Migration alias entries unlinked (separate from selected job-data counts): 0"
+        ));
+        assert!(text.contains("7 objects; 5 files; 8192 logical bytes"));
+        assert!(text.contains("Progress: 0 objects unlinked"));
+        assert!(text.contains("WITHOUT --dry-run"));
+        assert!(text.contains("No alias is followed to delete its target"));
+        assert!(!text.contains("migrated-history associations"));
+        assert_eq!(preview, original);
+        preview["outcome"] = json!("removed");
+        preview["apply"] = json!(true);
+        preview["migration"]["aliases"][0]["status"] = json!("unlinked");
+        preview["migration"]["aliases_unlinked"] = json!(1);
+        preview["progress"]["unlinked_objects"] = json!(7);
+        let text = render_removal_human(&preview);
+        assert!(text.contains("Progress: 7 objects unlinked"));
+        assert!(!text.contains("Progress: 8 objects unlinked"));
+        assert!(text.contains("separate from selected job-data counts): 1"));
+        assert!(text.contains("| unlinked"));
+        assert!(text.contains("shared migration journals are retained"));
+        assert!(text.contains("historical paths"));
+        assert!(!text.contains("Action:"));
+    }
+
+    #[test]
+    fn migrated_partial_and_conflicting_aliases_are_escaped_without_deletion_authority() {
+        let mut report = removal_report("partial", true, false);
+        report["phase"] = json!("aliases_pending");
+        report["migration"] = json!({"referenced":true,"aliases_unlinked":0,"aliases":[
+            {"location":"/old\n\x1b\u{202e}/job-target","status":"conflict\r\u{85}",
+                "target":"PRIVATE_TARGET_NOT_DISPLAYED","body":"PRIVATE_SOURCE_BODY"}]});
+        let original = report.clone();
+        let text = render_removal_human(&report);
+        assert!(text.contains("/old\\n\\u{1b}\\u{202e}/job-target | conflict\\r\\u{85}"));
+        assert!(text.contains("data remains retained until validated purge/resume"));
+        assert!(text.contains("same central ID WITHOUT --dry-run"));
+        assert!(!text.contains("PRIVATE_TARGET_NOT_DISPLAYED"));
+        assert!(!text.contains("PRIVATE_SOURCE_BODY"));
+        for bad in ['\x1b', '\r', '\u{202e}', '\u{85}'] {
+            assert!(!text.contains(bad));
+        }
+        assert_eq!(report, original);
+        report["outcome"] = json!("refused");
+        let text = render_removal_human(&report);
+        assert!(!text.contains("Action:"));
+        assert!(!text.contains("WITHOUT --dry-run"));
+    }
+
+    #[test]
+    fn reappearing_completed_alias_needs_review_not_automatic_unlink_or_resume() {
+        for outcome in ["needs_review", "already_removed", "partial"] {
+            let mut report = removal_report(outcome, true, false);
+            report["phase"] = json!("needs_review");
+            report["migration"] = json!({"referenced":true,"aliases_unlinked":1,"aliases":[
+                {"location":"/old/.coven/jobs/job-target","status":"reappeared_after_completion"}]});
+            let text = render_removal_human(&report);
+            assert!(text.starts_with("Removal needs review; no automatic alias unlink"));
+            assert!(text.contains("requires review, not automatic unlink"));
+            assert!(!text.contains("Action:"));
+            assert!(!text.contains("WITHOUT --dry-run"));
+        }
+    }
+
+    #[test]
+    fn ordinary_legacy_removal_report_defaults_to_no_migration_reference_without_recounting_data() {
+        let mut report = removal_report("removed", true, true);
+        report["progress"]["unlinked_objects"] = json!(7);
+        let text = render_removal_human(&report);
+        assert!(text.contains("Migration association: no reference reported"));
+        assert!(text.contains("separate from selected job-data counts): 0"));
+        assert!(text.contains("7 objects; 5 files; 8192 logical bytes"));
+        assert!(text.contains("Progress: 7 objects unlinked"));
+        assert!(!text.contains("Legacy alias entry location"));
+    }
+
+    #[test]
+    fn removal_refusals_and_completed_journals_are_not_process_success_or_cleanup_permission() {
+        let mut refused = removal_report("refused", false, false);
+        refused["coverage"]["complete"] = json!(false);
+        refused["refusal_reasons"] = json!([
+            "owner_unconfirmed",
+            "socket_entry_present",
+            "migration_associated",
+            "scan_incomplete"
+        ]);
+        let text = render_removal_human(&refused);
+        assert!(text.contains("Removal refused"));
+        assert!(text.contains("Coverage: incomplete"));
+        assert!(text.contains("owner_unconfirmed"));
+        assert!(text.contains("migration_associated"));
+        assert!(!text.contains("--apply"));
+        assert!(!text.contains("WITHOUT --dry-run"));
+        assert!(
+            render_removal_human(&removal_report("removed", true, true))
+                .starts_with("Removed selected job artifacts")
+        );
+        let completed = render_removal_human(&removal_report("already_removed", true, true));
+        assert!(completed.starts_with("Already removed (completed removal journal)"));
+        assert!(completed.contains("do not guarantee reclaimed disk space or secure erasure"));
+        assert!(!completed.contains("process succeeded"));
+    }
+
+    #[test]
+    fn partial_removal_retains_transaction_data_and_escapes_untrusted_metadata() {
+        let mut report = removal_report("partial", true, false);
+        report["phase"] = json!("retired");
+        report["progress"]["unlinked_objects"] = json!(2);
+        report["selected"]["location"] = json!("/data/\x1b]52;\x07\n\u{202e}");
+        report["reason"] = json!("interrupted\r\u{85}");
+        report["warnings"] = json!(["preserve\u{2028}remaining\u{2029}data"]);
+        report["answer"] = json!("PRIVATE_ARTIFACT_BODY");
+        report["control"] = json!({"pid":123,"instance_id":"PRIVATE_CONTROL"});
+        let original = report.clone();
+        let text = render_removal_human(&report);
+        assert!(text.starts_with("Removal pending/partial"));
+        assert!(text.contains("retired from normal lookup while data remains retained"));
+        assert!(text.contains("same known safe operation"));
+        assert!(text.contains("same central ID WITHOUT --dry-run"));
+        assert!(!text.contains("--apply"));
+        assert!(text.contains("Progress: 2 objects unlinked"));
+        assert!(text.contains("/data/\\u{1b}]52;\\u{7}\\n\\u{202e}"));
+        for bad in [
+            '\x1b', '\x07', '\r', '\u{202e}', '\u{85}', '\u{2028}', '\u{2029}',
+        ] {
+            assert!(!text.contains(bad));
+        }
+        assert!(!text.contains("PRIVATE_ARTIFACT_BODY"));
+        assert!(!text.contains("PRIVATE_CONTROL"));
+        assert!(!text.contains("Action:"));
+        assert_eq!(report, original);
+        assert!(!text.ends_with('\n'));
+    }
+
+    #[test]
+    fn removal_display_cap_preserves_safety_footer_and_metadata_without_raw_escapes() {
+        let mut report = removal_report("refused", false, false);
+        report["warnings"] = json!(vec!["\u{202e}".repeat(200); 1500]);
+        assert!(serde_json::to_vec(&report).unwrap().len() <= 1024 * 1024);
+        let original = report.clone();
+        let text = render_removal_human(&report);
+        assert!(text.len() <= DISPLAY_LIMIT);
+        assert!(text.contains("Human display truncated"));
+        assert!(text.contains("no force, cascade or automatic cancellation"));
+        assert!(text.contains("secure erasure"));
+        assert!(!text.contains('\u{202e}'));
+        assert_eq!(report, original);
+    }
 
     fn report(status: &str, answer: Option<&str>) -> RunReport {
         RunReport {

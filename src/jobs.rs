@@ -12,6 +12,8 @@ mod context_input;
 #[cfg(target_os = "linux")]
 mod control;
 #[cfg(target_os = "linux")]
+mod history_admission;
+#[cfg(target_os = "linux")]
 mod implement_review;
 #[cfg(target_os = "linux")]
 mod lineage;
@@ -21,6 +23,10 @@ mod managed;
 mod managed_process;
 mod presentation;
 #[cfg(target_os = "linux")]
+mod removal;
+#[cfg(target_os = "linux")]
+mod retirement;
+#[cfg(target_os = "linux")]
 mod review_changes;
 #[cfg(target_os = "linux")]
 mod store;
@@ -28,7 +34,8 @@ mod store;
 mod workspace_changes;
 pub use presentation::{
     StderrProgress, render_cancel_human, render_children_human, render_human,
-    render_lineage_warning, render_list_human, render_migration_human, render_status_human,
+    render_lineage_warning, render_list_human, render_migration_human, render_removal_human,
+    render_status_human,
 };
 
 /// Optional, unauthenticated association data inherited at the CLI run boundary.
@@ -101,6 +108,25 @@ pub struct RunOptions {
 pub struct ManagedRunOptions {
     pub leaf: RunOptions,
     pub coven_executable: PathBuf,
+}
+
+pub struct RemoveOptions {
+    pub store_root: PathBuf,
+    pub attempt_store_root: PathBuf,
+    pub job_id: String,
+    pub apply: bool,
+}
+
+pub fn remove(options: &RemoveOptions) -> Result<Value> {
+    #[cfg(target_os = "linux")]
+    {
+        removal::run(options)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = options;
+        Err(Error("jobs_require_linux"))
+    }
 }
 
 pub struct RunReport {
@@ -894,7 +920,23 @@ mod linux {
         store::JobStore::from_root(store_root)?.allocate()
     }
 
+    fn publication_history(summary: &Value) -> Result<Option<history_admission::HistoryLease>> {
+        // Attempt publication is covered by its caller's outer admission lease.
+        if summary["contract"] == "coven.attempt.v1" {
+            return Ok(None);
+        }
+        if let Some(root) = summary["job_store"].as_str() {
+            store::JobStore::from_root(Path::new(root))?
+                .history_shared(std::time::Instant::now() + Duration::from_secs(5), &|| {
+                    false
+                })
+        } else {
+            Ok(None)
+        }
+    }
+
     pub(super) fn publish_initial(directory: &Path, summary: &Value) -> Result<()> {
+        let _history = publication_history(summary)?;
         let initial = serde_json::to_vec_pretty(summary)?;
         write_new(&directory.join("running.json"), &initial)?;
         fs::hard_link(
@@ -1118,6 +1160,7 @@ mod linux {
     }
 
     pub(super) fn persist_final(directory: &Path, summary: &Value) -> Result<()> {
+        let _history = publication_history(summary)?;
         let persist = || -> Result<()> {
             write_new(
                 &directory.join("result.pending"),

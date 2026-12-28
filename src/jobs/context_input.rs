@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 const RECORD_LIMIT: usize = 1024 * 1024;
 const PROMPT_LIMIT: usize = 65536;
@@ -54,6 +55,11 @@ pub(super) fn prepare(
     if task_text.trim().is_empty() {
         return Err(Error("job_context_new_task_blank"));
     }
+    // Read-only admission: absent history remains absent. This function captures
+    // all source bytes before returning; no lease survives into allocation/run.
+    let history = store
+        .history_shared(Instant::now() + Duration::from_millis(250), &|| false)?
+        .ok_or(Error("job_context_source_job_missing"))?;
     let source = store.open_job(source_id).map_err(|error| {
         Error(if error.code() == "job_entry_missing" {
             "job_context_source_job_missing"
@@ -134,6 +140,8 @@ pub(super) fn prepare(
     if answer_text.trim().is_empty() {
         return Err(Error("job_context_source_answer_empty"));
     }
+    drop(source);
+    drop(history);
     let mut effective_prompt =
         Vec::with_capacity(header.len() + source_answer.len() + task_header.len() + new_task.len());
     effective_prompt.extend_from_slice(header.as_bytes());

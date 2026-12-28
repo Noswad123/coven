@@ -1736,6 +1736,16 @@ enum Job {
         #[arg(long)]
         json: bool,
     },
+    /// Remove one central job's retained artifacts by default; use --dry-run for a read-only preview.
+    Remove {
+        #[arg(value_name = "JOB_ID", value_parser = job_removal_id)]
+        job_id: String,
+        /// Preview only: do not retire or purge the selected job.
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Move historical workspace job directories into the selected central store.
     Migrate {
         workspace: PathBuf,
@@ -1744,6 +1754,19 @@ enum Job {
         #[arg(long)]
         json: bool,
     },
+}
+
+fn job_removal_id(value: &str) -> std::result::Result<String, &'static str> {
+    if (5..=80).contains(&value.len())
+        && value.starts_with("job-")
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        Ok(value.to_owned())
+    } else {
+        Err("removal requires one central job ID (job-...), not a path, attempt ID, or selector")
+    }
 }
 
 fn run(cli: Cli) -> Result<TaskOutput> {
@@ -1942,6 +1965,37 @@ fn run(cli: Cli) -> Result<TaskOutput> {
                         serde_json::to_string_pretty(&summary)?
                     } else {
                         coven::jobs::render_cancel_human(&summary)
+                    };
+                    (stdout, exit_code)
+                }
+                Job::Remove {
+                    job_id,
+                    dry_run,
+                    json,
+                } => {
+                    let report = match coven::jobs::remove(&coven::jobs::RemoveOptions {
+                        store_root,
+                        attempt_store_root: coven::jobs::attempts::default_store_root()?,
+                        job_id,
+                        apply: !dry_run,
+                    }) {
+                        Ok(report) => report,
+                        Err(error) => {
+                            return match job_removal_failure(error.code()) {
+                                Some(output) => Ok(output),
+                                None => Err(error),
+                            };
+                        }
+                    };
+                    let exit_code = if report["cli_exit_code"].as_u64() == Some(0) {
+                        0
+                    } else {
+                        1
+                    };
+                    let stdout = if json {
+                        serde_json::to_string_pretty(&report)?
+                    } else {
+                        coven::jobs::render_removal_human(&report)
                     };
                     (stdout, exit_code)
                 }
@@ -3571,6 +3625,41 @@ fn attempt_failure(code: &str) -> Option<TaskOutput> {
     })
 }
 
+fn job_removal_failure(code: &str) -> Option<TaskOutput> {
+    if !code.starts_with("job_remove_")
+        || !code
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        return None;
+    }
+    let cause = match code {
+        "job_remove_migration_reference" => {
+            "Migration evidence is unsupported, incomplete or ambiguous. Completed consistent associations can qualify only with exact verified legacy alias entries; a migration reference alone is not deletion authority."
+        }
+        "job_remove_migration_alias_conflict"
+        | "job_remove_migration_scope_changed"
+        | "job_remove_migration_identity"
+        | "job_remove_migration_identity_conflict" => {
+            "A migration alias entry, target, parent or identity conflicts with the validated removal scope. Preserve the entry and evidence; do not unlink it just because a journal names its path."
+        }
+        "job_remove_migration_incomplete" => {
+            "Migration evidence is incomplete or unsettled. Preserve legacy aliases, shared journals and recovery evidence rather than assuming migration completed."
+        }
+        "job_remove_migration_busy" => {
+            "Migration/removal state is busy or cannot be safely coordinated. Preserve both locations and journals; do not bypass ownership or locking checks."
+        }
+        _ => "Job removal could not complete or establish safe eligibility.",
+    };
+    Some(TaskOutput {
+        stdout: String::new(),
+        exit_code: 1,
+        warnings: vec![format!(
+            "[ERROR] {code}: {cause} Inspect the selected store and any retained removal transaction/evidence. After a removal failure the ID may already be retired while artifacts remain; do not replace the directory or automatically roll back, purge, retry, or clean up the store. Only validated explicit resumption of the same known safe operation is supported; a refusal is not permission to bypass checks or proceed destructively. Active or unconfirmed owners/socket entries, unsettled/conflicting migration evidence, and incomplete/malformed scans are refused. Only verified known associated legacy alias entries may be unlinked alongside selected job data; aliases are never followed to delete their targets. Source-workspace files, legacy directories, unrelated aliases/jobs and shared journals are retained. Reappearing aliases after completion require review, not automatic unlink. Removal never cancels processes, follows stored PIDs, cascades to related jobs/attempts, or removes a checkout/worktree. Logical bytes are not guaranteed reclaimed disk space or secure erasure; retained audit journals may contain historical paths."
+        )],
+    })
+}
+
 fn job_inspection_exit(summary: &serde_json::Value) -> u8 {
     if summary["inspection"]["suggested_exit_code"].as_u64() == Some(0) {
         0
@@ -4184,6 +4273,137 @@ fn collection_exit(delivery: Delivery) -> u8 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn job_remove_defaults_to_removal_with_explicit_dry_run_preview_and_no_apply_alias() {
+        let cli = Cli::try_parse_from(["coven", "job", "remove", "job-target"]).unwrap();
+        assert!(
+            matches!(cli.command, Command::Job { command: Job::Remove { job_id, dry_run:false, json:false } } if job_id == "job-target")
+        );
+        let cli = Cli::try_parse_from([
+            "coven",
+            "job",
+            "remove",
+            "job-target",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        assert!(
+            matches!(cli.command, Command::Job { command: Job::Remove { job_id, dry_run:true, json:true } } if job_id == "job-target")
+        );
+        for args in [
+            vec!["coven", "job", "remove"],
+            vec!["coven", "job", "remove", "job-a", "job-b"],
+            vec!["coven", "job", "remove", "/data/jobs/job-a"],
+            vec!["coven", "job", "remove", ".coven/jobs/job-a"],
+            vec![
+                "coven",
+                "job",
+                "remove",
+                "attempt-12345678-1234-4234-8234-123456789abc",
+            ],
+            vec!["coven", "job", "remove", "job-"],
+            vec!["coven", "job", "remove", "job-target", "--apply"],
+            vec![
+                "coven",
+                "job",
+                "remove",
+                "job-target",
+                "--dry-run",
+                "--apply",
+            ],
+            vec![
+                "coven",
+                "job",
+                "remove",
+                "job-target",
+                "--dry-run",
+                "--dry-run",
+            ],
+            vec!["coven", "job", "remove", "job-target", "--json", "--json"],
+        ] {
+            assert_eq!(
+                Cli::try_parse_from(args)
+                    .err()
+                    .expect("invalid removal input")
+                    .exit_code(),
+                2
+            );
+        }
+        for option in [
+            "--force",
+            "--cascade",
+            "--cancel",
+            "--execute",
+            "--budget",
+            "--store-root",
+        ] {
+            assert_eq!(
+                Cli::try_parse_from(["coven", "job", "remove", "job-target", option])
+                    .err()
+                    .expect("no removal override")
+                    .exit_code(),
+                2
+            );
+        }
+        assert!(Cli::try_parse_from(["coven", "attempt", "remove", "attempt-example"]).is_err());
+    }
+
+    #[test]
+    fn removal_infrastructure_hints_preserve_partial_retirement_and_never_echo_content() {
+        for code in [
+            "job_remove_store_unavailable",
+            "job_remove_identity_conflict",
+            "job_remove_purge_interrupted",
+            "job_remove_future_io_failure",
+        ] {
+            let output = job_removal_failure(code).unwrap();
+            assert!(output.stdout.is_empty());
+            assert_eq!(output.exit_code, 1);
+            assert!(
+                output.warnings[0].contains("ID may already be retired while artifacts remain")
+            );
+            assert!(
+                output.warnings[0]
+                    .contains("validated explicit resumption of the same known safe operation")
+            );
+            assert!(!output.warnings[0].contains("WITHOUT --dry-run"));
+            assert!(!output.warnings[0].contains("--apply"));
+            assert!(output.warnings[0].contains(
+                "Logical bytes are not guaranteed reclaimed disk space or secure erasure"
+            ));
+            assert!(!output.warnings[0].contains("No agent was started"));
+            assert!(!output.warnings[0].contains("no job directory was created"));
+        }
+        assert!(job_removal_failure("job_remove_bad\x1bPRIVATE_CONTENT").is_none());
+        assert!(job_removal_failure("input_or_storage_unavailable").is_none());
+        for code in [
+            "job_remove_migration_reference",
+            "job_remove_migration_alias_conflict",
+            "job_remove_migration_scope_changed",
+            "job_remove_migration_identity_conflict",
+            "job_remove_migration_incomplete",
+            "job_remove_migration_busy",
+        ] {
+            let output = job_removal_failure(code).unwrap();
+            assert!(output.stdout.is_empty());
+            assert_eq!(output.exit_code, 1);
+            let text = &output.warnings[0];
+            assert!(text.contains("unsettled/conflicting migration evidence"));
+            assert!(text.contains("Only verified known associated legacy alias entries"));
+            assert!(text.contains("ID may already be retired while artifacts remain"));
+            assert!(text.contains("Reappearing aliases after completion require review"));
+            assert!(!text.contains("migration associations, and"));
+            assert!(!text.contains("WITHOUT --dry-run"));
+        }
+        assert!(
+            job_removal_failure("job_remove_migration_reference")
+                .unwrap()
+                .warnings[0]
+                .contains("Migration evidence is unsupported, incomplete or ambiguous")
+        );
+    }
+
     #[test]
     fn attempt_plan_requires_full_commit_and_absolute_target_with_no_runtime_overrides() {
         let base = "a".repeat(40);

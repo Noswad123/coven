@@ -63,6 +63,15 @@ pub(in crate::jobs) fn collect(
         if used_ids.iter().any(|used| used == id) {
             return Err("duplicate_child_id");
         }
+        // The closure is bounded record/answer capture only; no callback or
+        // process wait runs while this admission descriptor is held.
+        let _history = store
+            .history_shared(
+                std::time::Instant::now() + std::time::Duration::from_millis(250),
+                &|| false,
+            )
+            .map_err(|_| "store_unreadable")?
+            .ok_or("store_unreadable")?;
         let root = jobs_root(store.root())?;
         let mut budget = Budget { read: 0 };
         let coordinator_id = coordinator["lineage"]["job_id"]

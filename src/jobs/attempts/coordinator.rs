@@ -250,7 +250,8 @@ pub(super) fn run(
     if !(1024..=16 * 1024 * 1024).contains(&options.max_output_bytes) {
         return Err(Error("attempt_invalid_limits"));
     }
-    let mut supervisor = Supervisor::new(start, deadline(start, options.timeout_seconds)?)?;
+    let run_deadline = deadline(start, options.timeout_seconds)?;
+    let mut supervisor = Supervisor::new(start, run_deadline)?;
     let approved = Approved::parse(
         crate::strict_json::decode(&store::read_plan_file(&options.plan_file)?)
             .map_err(|_| transport::invalid())?,
@@ -357,6 +358,10 @@ pub(super) fn run(
     if supervisor.remaining_seconds().is_none() {
         return Err(Error("attempt_preparation_stopped"));
     }
+    // Fence the JOB root, not the attempt root, until the target workspace is
+    // durably visible to removal. None is read-only absence, never initialization.
+    let allocation_history =
+        selected_jobs.history_shared(run_deadline, &|| supervisor.stop_reason().is_some())?;
     let directory = attempts.allocate(&approved.operation)?;
     store::write(&directory.fd, "approved.plan.json", &approved_bytes)?;
     store::write(
@@ -372,6 +377,8 @@ pub(super) fn run(
     let id = format!("attempt-{}", approved.operation);
     let owner = control::Owner::bind_attempt(directory.fd.try_clone()?, &id)?;
     let mut scope = ManagedOwnerScope { owner, supervisor };
+    // On publication failure, release admission before Scope's cleanup callback.
+    let publication_history = allocation_history;
     let (supervisor, owner) = scope.parts();
     summary["control"] = owner.registration();
     summary["attempt_directory"] = json!(directory.path);
@@ -388,7 +395,17 @@ pub(super) fn run(
         summary["artifacts"]["task"] = json!(directory.path.join("task.txt"));
         summary["artifacts"]["context_answer"] = json!(directory.path.join("context.answer.txt"));
     }
-    linux::publish_initial(&store::anchored(&directory.fd), &summary)?;
+    // Same immutable write/link/sync protocol as linux::publish_initial, without
+    // recursively acquiring its automatic history admission inside our lease.
+    store::write(
+        &directory.fd,
+        "running.json",
+        &serde_json::to_vec_pretty(&summary)?,
+    )?;
+    let anchored = store::anchored(&directory.fd);
+    fs::hard_link(anchored.join("running.json"), anchored.join("result.json"))?;
+    directory.fd.sync_all()?;
+    drop(publication_history);
     owner.ready();
     if let Some(observer) = observer.as_deref_mut() {
         observer(Progress::Prepared {
@@ -573,6 +590,40 @@ pub(super) fn run(
                 "--json".into(),
             ],
         };
+        let admission = (|| -> Result<()> {
+            // Bounded local capture only. Release before workflow process/native
+            // I/O; the published nonterminal target protects future child jobs.
+            let _history = selected_jobs
+                .history_shared(run_deadline, &|| supervisor.stop_reason().is_some())?;
+            let first = crate::strict_json::decode(&store::read(
+                &directory.fd,
+                "running.json",
+                store::RECORD_CAP,
+            )?)?;
+            let current = crate::strict_json::decode(&store::read(
+                &directory.fd,
+                "result.json",
+                store::RECORD_CAP,
+            )?)?;
+            if first != current
+                || current["contract"] != "coven.attempt.v1"
+                || current["schema_version"] != 1
+                || current["status"] != "preparing"
+                || current["attempt_id"] != id
+                || current["attempt_directory"].as_str() != directory.path.to_str()
+                || current["target_directory"].as_str() != approved.target.to_str()
+                || current["source_directory"].as_str() != approved.source.to_str()
+                || current["control"] != summary["control"]
+                || current["task_verification"] != "not_performed"
+            {
+                return Err(Error("attempt_record_not_running"));
+            }
+            Ok(())
+        })();
+        if let Err(error) = admission {
+            reason = error.code();
+            break 'attempt;
+        }
         let mut result = supervisor.run_phase(
             &[invocation],
             &mut |event| {
@@ -662,6 +713,34 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn history_publication_scope_ends_before_callbacks_native_io_and_dispatch() {
+        // Logical source ordering only; process/lock interleavings belong to QA.
+        let source = include_str!("coordinator.rs")
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap();
+        let run = source.split_once("pub(super) fn run(").unwrap().1;
+        let admission = run.find("let allocation_history =").unwrap();
+        let allocation = run.find("attempts.allocate(").unwrap();
+        let scope = run.find("let mut scope = ManagedOwnerScope").unwrap();
+        let unwind_order = run
+            .find("let publication_history = allocation_history;")
+            .unwrap();
+        let publication = run.find("\"running.json\"").unwrap();
+        let link = run.find("fs::hard_link(").unwrap();
+        let release = run.find("drop(publication_history);").unwrap();
+        let ready = run.find("owner.ready();").unwrap();
+        assert!(admission < allocation && allocation < scope && scope < unwind_order);
+        assert!(unwind_order < publication && publication < link && link < release);
+        assert!(release < ready && ready < run.find("YggCall::Apply").unwrap());
+        let capture = run.find("// Bounded local capture only.").unwrap();
+        let dispatch = run.find("let mut result = supervisor.run_phase(").unwrap();
+        assert!(run[capture..dispatch].contains(".history_shared("));
+        assert!(run[capture..dispatch].trim_end().ends_with('}'));
+        assert!(!run.contains("linux::publish_initial("));
+    }
+
     #[test]
     fn storage_overlap_is_component_aware_and_bidirectional() {
         assert!(overlap(Path::new("/x/store"), Path::new("/x/store/child")));

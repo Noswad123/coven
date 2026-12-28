@@ -1,6 +1,8 @@
 //! One fresh read-only review request over a complete retained change bundle.
 use super::lineage::managed_reader::{self, ANSWER_CAP, CollectedChild};
-use super::managed::{ManagedOwnerScope, coordinator_executable, invocation, role_record};
+use super::managed::{
+    ManagedOwnerScope, admit_dispatch, coordinator_executable, invocation, role_record,
+};
 use super::managed_process::{Event, Supervisor};
 use super::workspace_changes::{BUNDLE_CAP, Capture, Git, digest};
 use super::{
@@ -233,6 +235,9 @@ pub(super) fn run(
     let (supervisor, owner) = scope.parts();
     summary["control"] = owner.registration();
     linux::publish_initial(&directory, &summary)?;
+    admit_dispatch(&selected, &workspace, &summary, deadline, &|| {
+        supervisor.stop_reason().is_some()
+    })?;
     owner.ready();
     if let Some(observer) = observer.as_deref_mut() {
         observer(Progress::Prepared {

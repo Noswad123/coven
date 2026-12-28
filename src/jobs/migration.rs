@@ -2,6 +2,8 @@
 //! Locks cover cooperating writers only; the operator must stop legacy writers and
 //! freshly check local users of the directories before applying a reviewed plan.
 use super::*;
+use crate::jobs::retirement::{self, RetirementEvidence, RetirementState};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Write;
@@ -25,7 +27,7 @@ struct Identity {
     bytes: u64,
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
     id: String,
@@ -54,9 +56,9 @@ struct Journal {
 
 struct Candidate {
     entry: Entry,
-    // original, absent (interrupted rename), or aliased
+    // Live relocation state or qualified intentional retirement; never a fake record.
     state: &'static str,
-    record: Value,
+    record: Option<Value>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -502,6 +504,36 @@ fn same_filesystem(source: u64, destination: u64) -> Result<()> {
     Ok(())
 }
 
+fn journal_document(value: Value) -> Result<Document> {
+    let doc: Document =
+        serde_json::from_value(value).map_err(|_| Error("job_migration_journal_invalid"))?;
+    if doc.contract != JOURNAL_CONTRACT
+        || doc.entries.len() > JOBS
+        || !canonical_path(&doc.workspace)
+        || !canonical_path(&doc.root)
+    {
+        return Err(Error("job_migration_journal_invalid"));
+    }
+    let mut unique_ids = BTreeSet::new();
+    for entry in &doc.entries {
+        if !valid_id(&entry.id)
+            || !canonical_path(&entry.src)
+            || !canonical_path(&entry.dest)
+            || entry.src != doc.workspace.join(".coven/jobs").join(&entry.id)
+            || entry.dest != doc.root.join(&entry.id)
+            || !matches!(entry.phase.as_str(), "planned" | "moved" | "aliased")
+            || entry.identity.mode & libc::S_IFMT != libc::S_IFDIR
+            || entry.identity.objects > OBJECTS as u64
+            || entry.identity.mode & 0o077 != 0
+            || entry.identity.objects == 0
+            || !unique_ids.insert(&entry.id)
+        {
+            return Err(Error("job_migration_journal_paths_invalid"));
+        }
+    }
+    Ok(doc)
+}
+
 fn load_journals(
     root: Option<&File>,
     store: &JobStore,
@@ -513,57 +545,28 @@ fn load_journals(
     let Some(root) = root else {
         return Ok(journals);
     };
-    let dir = match open_at(root, OsStr::new(".migrations"), true) {
-        Ok(dir) => dir,
-        Err(e) if e.code() == "job_entry_missing" => return Ok(journals),
-        Err(e) => return Err(e),
-    };
-    private(&dir)?;
     let mut budget = READ_BUDGET;
-    for name in names(&dir, JOURNALS)? {
-        let text = name
-            .to_str()
-            .ok_or(Error("job_migration_journal_name_invalid"))?;
-        if text.starts_with(".stage-") {
-            continue;
-        }
-        if !text.starts_with("batch-") || !text.ends_with(".json") {
-            return Err(Error("job_migration_journal_name_invalid"));
-        }
-        let meta = stat(&dir, &name)?.ok_or(Error("job_migration_journal_changed"))?;
-        owned(&meta)?;
-        if meta.st_mode & libc::S_IFMT != libc::S_IFREG
-            || meta.st_mode & 0o777 != 0o600
-            || meta.st_nlink != 1
-        {
-            return Err(Error("job_migration_journal_unsafe"));
-        }
-        let value = record(&dir, text, &mut budget)?;
-        let doc: Document =
-            serde_json::from_value(value).map_err(|_| Error("job_migration_journal_invalid"))?;
-        if doc.contract != JOURNAL_CONTRACT
-            || doc.entries.len() > JOBS
-            || !absolute(&doc.workspace)
-            || !absolute(&doc.root)
-        {
-            return Err(Error("job_migration_journal_invalid"));
-        }
+    let all = removal_journals(
+        root,
+        Instant::now() + Duration::from_secs(30),
+        &|| false,
+        &mut budget,
+    )
+    .map_err(|code| {
+        Error(match code {
+            "job_remove_migration_journal_paths_invalid" => "job_migration_journal_paths_invalid",
+            "job_remove_migration_journal_invalid" => "job_migration_journal_invalid",
+            "job_remove_migration_recovery_unknown" => "job_migration_journal_name_invalid",
+            "job_remove_migration_identity_conflict" => "job_migration_journal_identity_conflict",
+            "job_remove_read_budget" => "job_migration_read_budget",
+            "job_remove_migration_record_limit" => "job_migration_journal_limit",
+            "job_remove_migration_inventory_incomplete" => "job_migration_journal_changed",
+            _ => "job_migration_journal_unsafe",
+        })
+    })?;
+    for journal in all {
+        let doc = &journal.document;
         // Foreign journals are bounded/read but never used to open a workspace.
-        let mut unique_ids = BTreeSet::new();
-        for entry in &doc.entries {
-            if !valid_id(&entry.id)
-                || entry.src != doc.workspace.join(".coven/jobs").join(&entry.id)
-                || entry.dest != doc.root.join(&entry.id)
-                || !matches!(entry.phase.as_str(), "planned" | "moved" | "aliased")
-                || entry.identity.mode & libc::S_IFMT != libc::S_IFDIR
-                || entry.identity.objects > OBJECTS as u64
-                || entry.identity.mode & 0o077 != 0
-                || entry.identity.objects == 0
-                || !unique_ids.insert(&entry.id)
-            {
-                return Err(Error("job_migration_journal_paths_invalid"));
-            }
-        }
         if doc.workspace != workspace {
             continue;
         }
@@ -575,7 +578,7 @@ fn load_journals(
                 return Err(Error("job_migration_journal_paths_invalid"));
             }
             if let Some(prior) = entries.get(&entry.id) {
-                if prior.identity != entry.identity {
+                if prior != entry {
                     return Err(Error("job_migration_journal_identity_conflict"));
                 }
             }
@@ -584,13 +587,473 @@ fn load_journals(
                 return Err(Error("job_migration_inventory_limit"));
             }
         }
-        journals.push(Journal {
-            name,
-            document: doc,
-            inode: Some((meta.st_dev, meta.st_ino)),
-        });
+        journals.push(journal);
     }
     Ok(journals)
+}
+
+fn removal_check(
+    deadline: Instant,
+    interrupted: &dyn Fn() -> bool,
+) -> std::result::Result<(), &'static str> {
+    if interrupted() {
+        Err("job_remove_interrupted")
+    } else if Instant::now() >= deadline {
+        Err("job_remove_deadline")
+    } else {
+        Ok(())
+    }
+}
+
+fn journal_unchanged(
+    directory: &File,
+    name: &OsStr,
+    before: &fs::Metadata,
+) -> std::result::Result<(), &'static str> {
+    let file =
+        open_at(directory, name, false).map_err(|_| "job_remove_migration_inventory_incomplete")?;
+    let current = file
+        .metadata()
+        .map_err(|_| "job_remove_migration_unavailable")?;
+    if current.dev() != before.dev()
+        || current.ino() != before.ino()
+        || current.mode() != before.mode()
+        || current.uid() != before.uid()
+        || current.nlink() != before.nlink()
+        || current.len() != before.len()
+        || current.mtime() != before.mtime()
+        || current.mtime_nsec() != before.mtime_nsec()
+        || current.ctime() != before.ctime()
+        || current.ctime_nsec() != before.ctime_nsec()
+    {
+        return Err("job_remove_migration_inventory_incomplete");
+    }
+    Ok(())
+}
+
+/// Bounded nonlocking capture shared by migration and removal. Mutating callers
+/// recheck under admission. Journal paths remain data: never opened or followed.
+fn removal_journals(
+    root: &File,
+    deadline: Instant,
+    interrupted: &dyn Fn() -> bool,
+    remaining_bytes: &mut usize,
+) -> std::result::Result<Vec<Journal>, &'static str> {
+    removal_check(deadline, interrupted)?;
+    private(root).map_err(|_| "job_remove_migration_unavailable")?;
+    let directory = match open_at(root, OsStr::new(".migrations"), true) {
+        Ok(directory) => directory,
+        Err(error) if error.code() == "job_entry_missing" => {
+            removal_check(deadline, interrupted)?;
+            return Ok(Vec::new());
+        }
+        Err(_) => return Err("job_remove_migration_unavailable"),
+    };
+    private(&directory).map_err(|_| "job_remove_migration_unavailable")?;
+    let inventory =
+        names(&directory, JOURNALS).map_err(|_| "job_remove_migration_inventory_incomplete")?;
+    let mut identities = BTreeMap::new();
+    let mut nodes = BTreeMap::new();
+    let mut journals = Vec::new();
+    let mut stamps = Vec::new();
+    for name in &inventory {
+        removal_check(deadline, interrupted)?;
+        if !name
+            .to_str()
+            .is_some_and(|text| text.starts_with("batch-") && text.ends_with(".json"))
+        {
+            return Err("job_remove_migration_recovery_unknown");
+        }
+        let entry = stat(&directory, name)
+            .map_err(|_| "job_remove_migration_unavailable")?
+            .ok_or("job_remove_migration_inventory_incomplete")?;
+        let mut file =
+            open_at(&directory, name, false).map_err(|_| "job_remove_migration_unavailable")?;
+        let before = file
+            .metadata()
+            .map_err(|_| "job_remove_migration_unavailable")?;
+        if before.dev() != entry.st_dev
+            || before.ino() != entry.st_ino
+            || before.uid() != unsafe { libc::geteuid() }
+            || before.mode() & 0o777 != 0o600
+            || before.nlink() != 1
+        {
+            return Err("job_remove_migration_unavailable");
+        }
+        if before.len() > RECORD_LIMIT as u64 {
+            return Err("job_remove_migration_record_limit");
+        }
+        if before.len() > *remaining_bytes as u64 {
+            return Err("job_remove_read_budget");
+        }
+        let mut bytes = Vec::new();
+        let mut buffer = [0; 8192];
+        loop {
+            removal_check(deadline, interrupted)?;
+            let available = (RECORD_LIMIT + 1)
+                .saturating_sub(bytes.len())
+                .min(*remaining_bytes)
+                .min(buffer.len());
+            if available == 0 {
+                break;
+            }
+            let count = match file.read(&mut buffer[..available]) {
+                Ok(count) => count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err("job_remove_migration_unavailable"),
+            };
+            // Charge only bytes actually read, including bytes before a later
+            // malformed/changed-file refusal. Never charge a synthetic sentinel.
+            *remaining_bytes -= count;
+            bytes.extend_from_slice(&buffer[..count]);
+            if bytes.len() > RECORD_LIMIT {
+                return Err("job_remove_migration_record_limit");
+            }
+            if count == 0 {
+                break;
+            }
+        }
+        let after = file
+            .metadata()
+            .map_err(|_| "job_remove_migration_unavailable")?;
+        if bytes.len() as u64 != before.len()
+            || before.len() != after.len()
+            || before.mtime() != after.mtime()
+            || before.mtime_nsec() != after.mtime_nsec()
+            || before.ctime() != after.ctime()
+            || before.ctime_nsec() != after.ctime_nsec()
+        {
+            return Err("job_remove_migration_inventory_incomplete");
+        }
+        let doc = journal_document(
+            crate::strict_json::decode(&bytes)
+                .map_err(|_| "job_remove_migration_journal_invalid")?,
+        )
+        .map_err(|error| {
+            if error.code() == "job_migration_journal_paths_invalid" {
+                "job_remove_migration_journal_paths_invalid"
+            } else {
+                "job_remove_migration_journal_invalid"
+            }
+        })?;
+        for entry in &doc.entries {
+            let key = (doc.workspace.clone(), doc.root.clone(), entry.id.clone());
+            if identities.get(&key).is_some_and(|prior| prior != entry) {
+                return Err("job_remove_migration_identity_conflict");
+            }
+            let node = (entry.identity.dev, entry.identity.ino);
+            let namespace = (doc.root.clone(), entry.id.clone(), entry.identity.clone());
+            if nodes.get(&node).is_some_and(|prior| prior != &namespace) {
+                return Err("job_remove_migration_identity_conflict");
+            }
+            nodes.insert(node, namespace);
+            identities.insert(key, entry.clone());
+        }
+        journals.push(Journal {
+            name: name.clone(),
+            document: doc,
+            inode: Some((before.dev(), before.ino())),
+        });
+        stamps.push((name.clone(), before));
+    }
+    removal_check(deadline, interrupted)?;
+    if names(&directory, JOURNALS).map_err(|_| "job_remove_migration_inventory_incomplete")?
+        != inventory
+    {
+        return Err("job_remove_migration_inventory_incomplete");
+    }
+    for (name, stamp) in stamps {
+        removal_check(deadline, interrupted)?;
+        journal_unchanged(&directory, &name, &stamp)?;
+    }
+    removal_check(deadline, interrupted)?;
+    Ok(journals)
+}
+
+fn canonical_path(path: &Path) -> bool {
+    absolute(path) && path.components().collect::<PathBuf>().as_os_str() == path.as_os_str()
+}
+
+#[derive(serde::Serialize)]
+struct AliasScope<'a> {
+    contract: &'static str,
+    workspace: &'a Path,
+    legacy_root: &'a Path,
+    alias_name: &'a str,
+    expected_target: &'a Path,
+    original_device: u64,
+    original_inode: u64,
+}
+
+fn scope_digest(spec: &MigrationAliasSpec) -> std::result::Result<String, &'static str> {
+    let bytes = serde_json::to_vec(&AliasScope {
+        contract: "coven.job-removal-migration-scope.v1",
+        workspace: &spec.workspace,
+        legacy_root: &spec.legacy_root,
+        alias_name: &spec.alias_name,
+        expected_target: &spec.expected_target,
+        original_device: spec.original_device,
+        original_inode: spec.original_inode,
+    })
+    .map_err(|_| "job_remove_migration_scope_invalid")?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+fn alias_spec(
+    workspace: &Path,
+    selected_root: &Path,
+    entry: &Entry,
+    original: &JobIdentity,
+) -> std::result::Result<MigrationAliasSpec, &'static str> {
+    let legacy_root = workspace.join(".coven/jobs");
+    if !canonical_path(workspace)
+        || !canonical_path(selected_root)
+        || selected_root.starts_with(&legacy_root)
+        || legacy_root.starts_with(selected_root)
+        || !valid_id(&entry.id)
+        || entry.phase != "aliased"
+        || entry.src != workspace.join(".coven/jobs").join(&entry.id)
+        || entry.dest != selected_root.join(&entry.id)
+    {
+        return Err("job_remove_migration_namespace_conflict");
+    }
+    // Journal dev is Linux's packed st_dev, exactly MetadataExt::dev(), not a
+    // major/minor pair. No identity of any historical ancestor was recorded.
+    if entry.identity.mode & libc::S_IFMT != libc::S_IFDIR
+        || entry.identity.dev != original.device
+        || entry.identity.ino != original.inode
+    {
+        return Err("job_remove_migration_identity_conflict");
+    }
+    let mut spec = MigrationAliasSpec {
+        scope_digest: String::new(),
+        workspace: workspace.into(),
+        legacy_root,
+        alias_name: entry.id.clone(),
+        expected_target: selected_root.join(&entry.id),
+        original_device: original.device,
+        original_inode: original.inode,
+    };
+    spec.scope_digest = scope_digest(&spec)?;
+    Ok(spec)
+}
+
+/// Read-only completed owning batches. The caller owns central removal admission.
+pub(super) fn removal_plan(
+    root: &File,
+    selected_root: &Path,
+    id: &str,
+    original: JobIdentity,
+    deadline: Instant,
+    intr: &dyn Fn() -> bool,
+    remaining_bytes: &mut usize,
+) -> std::result::Result<RemovalMigration, &'static str> {
+    if !valid_id(id) || !canonical_path(selected_root) {
+        return Err("job_remove_id_invalid");
+    }
+    let journals = removal_journals(root, deadline, intr, remaining_bytes)?;
+    // Coverage/limits count the whole inventory, not only owning documents.
+    let journal_count = journals.len();
+    let mut aliases = BTreeMap::new();
+    for journal in journals {
+        removal_check(deadline, intr)?;
+        let doc = journal.document;
+        let Some(entry) = doc.entries.iter().find(|entry| entry.id == id) else {
+            continue;
+        };
+        if doc.root != selected_root {
+            return Err("job_remove_migration_namespace_conflict");
+        }
+        if doc.entries.iter().any(|entry| entry.phase != "aliased") {
+            return Err("job_remove_migration_batch_incomplete");
+        }
+        let spec = alias_spec(&doc.workspace, selected_root, entry, &original)?;
+        aliases.entry(spec.scope_digest.clone()).or_insert(spec);
+    }
+    removal_check(deadline, intr)?;
+    Ok(RemovalMigration {
+        journal_count,
+        aliases: aliases.into_values().collect(),
+    })
+}
+
+/// Current private legacy descriptors only, not historical ancestor identity or
+/// permission to touch arbitrary workspace contents. Closing the file releases flock.
+pub(in crate::jobs) struct LegacyRemovalLock {
+    _file: File,
+    _root: File,
+}
+
+fn lock_legacy(
+    source: &File,
+    deadline: Instant,
+    intr: &dyn Fn() -> bool,
+) -> std::result::Result<LegacyRemovalLock, &'static str> {
+    removal_check(deadline, intr)?;
+    private(source).map_err(|_| "job_remove_migration_legacy_unavailable")?;
+    let flags = libc::O_RDWR | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let mut fd = unsafe {
+        libc::openat(
+            source.as_raw_fd(),
+            c".store.lock".as_ptr(),
+            flags | libc::O_CREAT | libc::O_EXCL,
+            0o600,
+        )
+    };
+    let created = fd >= 0;
+    if fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) {
+        fd = unsafe { libc::openat(source.as_raw_fd(), c".store.lock".as_ptr(), flags) };
+    }
+    if fd < 0 {
+        return Err("job_remove_migration_legacy_lock_unavailable");
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    if created {
+        if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+            return Err("job_remove_migration_legacy_lock_unavailable");
+        }
+        file.sync_all()
+            .and_then(|_| source.sync_all())
+            .map_err(|_| "job_remove_migration_legacy_lock_unavailable")?;
+    }
+    let meta = file
+        .metadata()
+        .map_err(|_| "job_remove_migration_legacy_lock_unavailable")?;
+    if !meta.is_file()
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.mode() & 0o777 != 0o600
+        || meta.nlink() != 1
+    {
+        return Err("job_remove_migration_legacy_lock_unavailable");
+    }
+    let until = deadline.min(Instant::now() + Duration::from_secs(5));
+    loop {
+        removal_check(until, intr)?;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            break;
+        }
+        if !matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EWOULDBLOCK) | Some(libc::EINTR)
+        ) {
+            return Err("job_remove_migration_legacy_lock_unavailable");
+        }
+        std::thread::sleep(
+            Duration::from_millis(10).min(until.saturating_duration_since(Instant::now())),
+        );
+    }
+    let current = stat(source, OsStr::new(".store.lock"))
+        .map_err(|_| "job_remove_migration_legacy_lock_unavailable")?
+        .ok_or("job_remove_migration_legacy_lock_unavailable")?;
+    if current.st_dev != meta.dev()
+        || current.st_ino != meta.ino()
+        || current.st_mode & libc::S_IFMT != libc::S_IFREG
+        || current.st_mode & 0o777 != 0o600
+        || current.st_nlink != 1
+        || current.st_uid != unsafe { libc::geteuid() }
+    {
+        return Err("job_remove_migration_legacy_lock_unavailable");
+    }
+    Ok(LegacyRemovalLock {
+        _file: file,
+        _root: source
+            .try_clone()
+            .map_err(|_| "job_remove_migration_legacy_unavailable")?,
+    })
+}
+
+/// APPLY only, after central history EX and .store.lock. No auto-root admission,
+/// no missing-directory initialization, and no lock-file deletion on release.
+pub(super) fn lock_removal_aliases(
+    specs: &[MigrationAliasSpec],
+    deadline: Instant,
+    intr: &dyn Fn() -> bool,
+) -> std::result::Result<Vec<LegacyRemovalLock>, &'static str> {
+    let deadline = deadline.min(Instant::now() + Duration::from_secs(30));
+    if specs.len() > JOURNALS {
+        return Err("job_remove_migration_inventory_incomplete");
+    }
+    let mut roots = BTreeMap::new();
+    for spec in specs {
+        if spec.legacy_root.as_os_str().as_bytes().len() > 4096
+            || spec
+                .legacy_root
+                .components()
+                .filter(|component| matches!(component, Component::Normal(_)))
+                .count()
+                > 128
+        {
+            return Err("job_remove_migration_alias_limit");
+        }
+        let target_root = spec
+            .expected_target
+            .parent()
+            .ok_or("job_remove_migration_scope_invalid")?;
+        if !canonical_path(&spec.workspace)
+            || !canonical_path(&spec.legacy_root)
+            || !canonical_path(&spec.expected_target)
+            || !canonical_path(target_root)
+            || target_root.starts_with(&spec.legacy_root)
+            || spec.legacy_root.starts_with(target_root)
+            || spec.legacy_root != spec.workspace.join(".coven/jobs")
+            || !valid_id(&spec.alias_name)
+            || spec.expected_target != target_root.join(&spec.alias_name)
+            || scope_digest(spec)? != spec.scope_digest
+        {
+            return Err("job_remove_migration_scope_invalid");
+        }
+        if roots
+            .get(&spec.legacy_root)
+            .is_some_and(|prior: &&MigrationAliasSpec| prior.scope_digest != spec.scope_digest)
+        {
+            return Err("job_remove_migration_scope_invalid");
+        }
+        roots.insert(spec.legacy_root.clone(), spec);
+    }
+    let mut locks = Vec::new();
+    let mut nodes = BTreeSet::new();
+    for spec in roots.into_values() {
+        removal_check(deadline, intr)?;
+        let source = (|| -> Result<File> {
+            let mut workspace =
+                File::open("/").map_err(|_| Error("job_remove_migration_legacy_unavailable"))?;
+            for component in spec.workspace.components() {
+                if let Component::Normal(name) = component {
+                    removal_check(deadline, intr).map_err(Error)?;
+                    workspace = open_at(&workspace, name, true)?;
+                }
+            }
+            removal_check(deadline, intr).map_err(Error)?;
+            let app = open_at(&workspace, OsStr::new(".coven"), true)?;
+            private(&app)?;
+            removal_check(deadline, intr).map_err(Error)?;
+            let source = open_at(&app, OsStr::new("jobs"), true)?;
+            private(&source)?;
+            Ok(source)
+        })();
+        let source = match source {
+            Ok(source) => source,
+            Err(error) if error.code() == "job_entry_missing" => continue,
+            Err(error)
+                if matches!(
+                    error.code(),
+                    "job_remove_deadline" | "job_remove_interrupted"
+                ) =>
+            {
+                return Err(error.code());
+            }
+            Err(_) => return Err("job_remove_migration_legacy_unavailable"),
+        };
+        let meta = source
+            .metadata()
+            .map_err(|_| "job_remove_migration_legacy_unavailable")?;
+        if !nodes.insert((meta.dev(), meta.ino())) {
+            return Err("job_remove_migration_namespace_conflict");
+        }
+        locks.push(lock_legacy(&source, deadline, intr)?);
+    }
+    removal_check(deadline, intr)?;
+    Ok(locks)
 }
 
 fn journal_entries(
@@ -598,12 +1061,124 @@ fn journal_entries(
     store: &JobStore,
     workspace: &Path,
     legacy: &Path,
-) -> Result<BTreeMap<String, Entry>> {
-    Ok(load_journals(root, store, workspace, legacy)?
-        .into_iter()
-        .flat_map(|journal| journal.document.entries)
-        .map(|entry| (entry.id.clone(), entry))
-        .collect())
+) -> Result<(BTreeMap<String, Entry>, BTreeSet<String>)> {
+    let mut entries = BTreeMap::new();
+    let mut incomplete = BTreeSet::new();
+    for journal in load_journals(root, store, workspace, legacy)? {
+        let completed = journal
+            .document
+            .entries
+            .iter()
+            .all(|entry| entry.phase == "aliased");
+        for entry in journal.document.entries {
+            if !completed {
+                incomplete.insert(entry.id.clone());
+            }
+            entries.insert(entry.id.clone(), entry);
+        }
+    }
+    let completed = entries
+        .keys()
+        .filter(|id| !incomplete.contains(*id))
+        .cloned()
+        .collect();
+    Ok((entries, completed))
+}
+
+fn bound_retirement(evidence: &RetirementEvidence, digest: &str) -> Result<Option<&'static str>> {
+    let status = match evidence.state {
+        RetirementState::Prepared => return Ok(None),
+        RetirementState::Retired | RetirementState::Purging => "intentionally_retired",
+        RetirementState::Removed => "intentionally_removed",
+    };
+    if !evidence
+        .migration_scopes
+        .iter()
+        .any(|scope| scope == digest)
+    {
+        return Err(Error(
+            "job_migration_retirement_scope_missing_manual_review",
+        ));
+    }
+    Ok(Some(status))
+}
+
+struct RetirementScope<'a> {
+    root: &'a File,
+    store: &'a JobStore,
+    workspace: &'a Path,
+}
+
+fn retired_status(
+    scope: RetirementScope<'_>,
+    entry: &Entry,
+    completed: bool,
+    legacy_entry: Option<(&File, &libc::stat)>,
+    deadline: Instant,
+    budget: &mut usize,
+) -> Result<Option<&'static str>> {
+    let RetirementScope {
+        root,
+        store,
+        workspace,
+    } = scope;
+    let expected = JobIdentity {
+        device: entry.identity.dev,
+        inode: entry.identity.ino,
+    };
+    let evidence =
+        retirement::probe(root, &entry.id, expected, deadline, &|| false, budget).map_err(Error)?;
+    let Some(evidence) = evidence else {
+        return Ok(None);
+    };
+    if matches!(evidence.state, RetirementState::Prepared) {
+        return Ok(None);
+    }
+    if !completed {
+        return Err(Error("job_migration_retirement_batch_incomplete"));
+    }
+    let spec = alias_spec(
+        workspace,
+        &store.root,
+        entry,
+        &JobIdentity {
+            device: entry.identity.dev,
+            inode: entry.identity.ino,
+        },
+    )
+    .map_err(Error)?;
+    let status = bound_retirement(&evidence, &spec.scope_digest)?;
+    if let Some((directory, node)) = legacy_entry {
+        // A pending removal may have retired .data before unlinking this link.
+        // Recognize central retirement, never repair/unlink it or invent a
+        // historical symlink/ancestor identity. Removed requires full absence.
+        if matches!(evidence.state, RetirementState::Removed)
+            || node.st_mode & libc::S_IFMT != libc::S_IFLNK
+            || node.st_uid != unsafe { libc::geteuid() }
+            || link(directory, OsStr::new(&entry.id))?.as_os_str() != entry.dest.as_os_str()
+        {
+            return Err(Error(
+                "job_migration_retirement_alias_conflict_manual_review",
+            ));
+        }
+        let after = stat(directory, OsStr::new(&entry.id))?.ok_or(Error(
+            "job_migration_retirement_alias_conflict_manual_review",
+        ))?;
+        if after.st_dev != node.st_dev
+            || after.st_ino != node.st_ino
+            || after.st_mode != node.st_mode
+            || after.st_uid != node.st_uid
+        {
+            return Err(Error(
+                "job_migration_retirement_alias_conflict_manual_review",
+            ));
+        }
+    }
+    Ok(status)
+}
+
+fn needs_work(candidate: &Candidate) -> bool {
+    matches!(candidate.state, "original" | "absent")
 }
 
 fn inventory(
@@ -619,7 +1194,7 @@ fn inventory(
         .map_err(|_| Error("job_migration_metadata_unavailable"))?
         .dev();
     same_filesystem(source_dev, nearest_device(&store.root)?)?;
-    let remembered = journal_entries(root, store, workspace, legacy)?;
+    let (remembered, completed) = journal_entries(root, store, workspace, legacy)?;
     let mut ids = BTreeSet::new();
     for name in names(source, JOBS + 2)? {
         if name == ".store.lock" || name == ".migration.lock" {
@@ -645,16 +1220,40 @@ fn inventory(
     }
     let mut objects = OBJECTS;
     let mut budget = READ_BUDGET;
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut candidates = Vec::new();
     for id in ids {
         let src = legacy.join(&id);
         let dest = store.root.join(&id);
         let src_meta = stat(source, OsStr::new(&id))?;
+        let prior = remembered.get(&id);
+        // The scoped central probe runs before any destination-missing branch.
+        // It performs no migration lookup or locking, so there is no cycle.
+        if let (Some(root), Some(prior)) = (root, prior) {
+            if let Some(state) = retired_status(
+                RetirementScope {
+                    root,
+                    store,
+                    workspace,
+                },
+                prior,
+                completed.contains(&id),
+                src_meta.as_ref().map(|node| (source, node)),
+                deadline,
+                &mut budget,
+            )? {
+                candidates.push(Candidate {
+                    entry: prior.clone(),
+                    state,
+                    record: None,
+                });
+                continue;
+            }
+        }
         let dst_meta = match root {
             Some(root) => stat(root, OsStr::new(&id))?,
             None => None,
         };
-        let prior = remembered.get(&id);
         let (state, directory) = match src_meta {
             Some(m) if m.st_mode & libc::S_IFMT == libc::S_IFDIR => {
                 if dst_meta.is_some() {
@@ -703,54 +1302,74 @@ fn inventory(
                 phase: "planned".into(),
             },
             state,
-            record: last,
+            record: Some(last),
         });
     }
-    // Associations are observational, but a registered active/missing/ambiguous
-    // parent or child makes the entire selected workspace ineligible.
+    check_lineage(&candidates)?;
+    Ok(candidates)
+}
+
+fn check_lineage(candidates: &[Candidate]) -> Result<()> {
+    // Missing associations require an already-qualified retirement candidate;
+    // no historical record/header is synthesized from removal metadata.
     let records: BTreeMap<_, _> = candidates
         .iter()
-        .map(|c| (c.entry.id.as_str(), &c.record))
+        .filter_map(|c| {
+            c.record
+                .as_ref()
+                .map(|record| (c.entry.id.as_str(), record))
+        })
         .collect();
-    for c in &candidates {
-        if let Some(l) = c.record.get("lineage") {
+    let retired: BTreeSet<_> = candidates
+        .iter()
+        .filter(|c| {
+            c.record.is_none()
+                && matches!(c.state, "intentionally_retired" | "intentionally_removed")
+        })
+        .map(|c| c.entry.id.as_str())
+        .collect();
+    for c in candidates {
+        let Some(record) = &c.record else { continue };
+        if let Some(l) = record.get("lineage") {
             if let Some(parent) = l["parent_job_id"].as_str() {
-                let p = records
-                    .get(parent)
-                    .ok_or(Error("job_migration_registered_parent_missing"))?;
-                if p["lineage"]["root_job_id"] != l["root_job_id"]
-                    || p["lineage"]["depth"]
-                        .as_u64()
-                        .and_then(|d| d.checked_add(1))
-                        != l["depth"].as_u64()
-                {
-                    return Err(Error("job_migration_lineage_inconsistent"));
+                if let Some(p) = records.get(parent) {
+                    if p["lineage"]["root_job_id"] != l["root_job_id"]
+                        || p["lineage"]["depth"]
+                            .as_u64()
+                            .and_then(|d| d.checked_add(1))
+                            != l["depth"].as_u64()
+                    {
+                        return Err(Error("job_migration_lineage_inconsistent"));
+                    }
+                } else if !retired.contains(parent) {
+                    return Err(Error("job_migration_registered_parent_missing"));
                 }
             }
             let root_id = l["root_job_id"]
                 .as_str()
                 .ok_or(Error("job_migration_lineage_invalid"))?;
-            if !records.contains_key(root_id) {
+            if !records.contains_key(root_id) && !retired.contains(root_id) {
                 return Err(Error("job_migration_registered_root_missing"));
             }
         }
-        if c.record["record_kind"].as_str() == Some("managed_run") {
-            for role in c.record["workflow"]["roles"]
+        if record["record_kind"].as_str() == Some("managed_run") {
+            for role in record["workflow"]["roles"]
                 .as_array()
                 .ok_or(Error("job_migration_roles_invalid"))?
             {
                 if let Some(child) = role["job_id"].as_str() {
-                    let child = records
-                        .get(child)
-                        .ok_or(Error("job_migration_registered_child_missing"))?;
-                    if child["lineage"]["parent_job_id"].as_str() != Some(c.entry.id.as_str()) {
-                        return Err(Error("job_migration_roles_lineage_inconsistent"));
+                    if let Some(child) = records.get(child) {
+                        if child["lineage"]["parent_job_id"].as_str() != Some(c.entry.id.as_str()) {
+                            return Err(Error("job_migration_roles_lineage_inconsistent"));
+                        }
+                    } else if !retired.contains(child) {
+                        return Err(Error("job_migration_registered_child_missing"));
                     }
                 }
             }
         }
     }
-    Ok(candidates)
+    Ok(())
 }
 
 fn rename_noreplace(source: &File, from: &OsStr, dest: &File, to: &OsStr) -> Result<()> {
@@ -875,7 +1494,7 @@ fn report(
     diagnostic: Option<&str>,
     applied: bool,
 ) -> Value {
-    let mut counts = json!({"planned":0,"migrated":0,"already_present":0,"conflict":0,"failed":0,"skipped":0,"partial":0});
+    let mut counts = json!({"planned":0,"migrated":0,"already_present":0,"intentionally_retired":0,"intentionally_removed":0,"conflict":0,"failed":0,"skipped":0,"partial":0});
     for row in &rows {
         if let Some(key) = row["status"].as_str() {
             if let Some(n) = counts.get_mut(key) {
@@ -897,8 +1516,8 @@ fn report(
 
 fn rows(candidates: &[Candidate], dry_run: bool) -> Vec<Value> {
     candidates.iter().map(|c| json!({"id":c.entry.id,
-        "status":if c.state == "aliased" {"already_present"} else {"planned"},
-        "diagnostic":if c.state == "aliased" {"already_migrated"} else if c.state == "absent" {"journal_owned_alias_repair_planned"} else if dry_run {"terminal_local_history_eligible"} else {"awaiting_move"}})).collect()
+        "status":if c.record.is_none() {c.state} else if c.state == "aliased" {"already_present"} else {"planned"},
+        "diagnostic":if c.record.is_none() {"migration_scope_retirement_confirmed"} else if c.state == "aliased" {"already_migrated"} else if c.state == "absent" {"journal_owned_alias_repair_planned"} else if dry_run {"terminal_local_history_eligible"} else {"awaiting_move"}})).collect()
 }
 
 fn blocked(store: &JobStore, workspace: &Path, source: &File, dry_run: bool, code: &str) -> Value {
@@ -953,31 +1572,58 @@ fn execute(
     let source = match source {
         Ok(source) => source,
         Err(e) if e.code() == "job_entry_missing" => {
-            let journals = match load_journals(root.as_ref(), store, &workspace, &legacy) {
-                Ok(journals) => journals,
-                Err(e) => {
-                    return Ok(report(
-                        store,
-                        &workspace,
-                        dry_run,
-                        vec![],
-                        Some(e.code()),
-                        false,
-                    ));
-                }
-            };
-            if !journals.is_empty() {
-                let ids: BTreeSet<_> = journals
-                    .into_iter()
-                    .flat_map(|journal| journal.document.entries)
-                    .map(|entry| entry.id)
-                    .collect();
+            let (entries, completed) =
+                match journal_entries(root.as_ref(), store, &workspace, &legacy) {
+                    Ok(entries) => entries,
+                    Err(e) => {
+                        return Ok(report(
+                            store,
+                            &workspace,
+                            dry_run,
+                            vec![],
+                            Some(e.code()),
+                            false,
+                        ));
+                    }
+                };
+            if !entries.is_empty() {
                 let code = "job_migration_legacy_root_missing_manual_review";
-                let rows = ids
-                    .into_iter()
-                    .map(|id| json!({"id":id,"status":"skipped","diagnostic":code}))
-                    .collect();
-                return Ok(report(store, &workspace, dry_run, rows, Some(code), false));
+                let mut output = Vec::new();
+                let mut unexplained = false;
+                let mut budget = READ_BUDGET;
+                let deadline = Instant::now() + Duration::from_secs(30);
+                for (id, entry) in entries {
+                    let status = root.as_ref().ok_or(Error(code)).and_then(|root| {
+                        retired_status(
+                            RetirementScope {
+                                root,
+                                store,
+                                workspace: &workspace,
+                            },
+                            &entry,
+                            completed.contains(&id),
+                            None,
+                            deadline,
+                            &mut budget,
+                        )
+                    });
+                    match status {
+                        Ok(Some(state)) => output.push(json!({"id":id,"status":state,"diagnostic":"migration_scope_retirement_confirmed"})),
+                        other => {
+                            unexplained = true;
+                            let diagnostic = other.err().map_or(code, |error| error.code());
+                            output.push(json!({"id":id,"status":"skipped","diagnostic":diagnostic}));
+                        }
+                    }
+                }
+                return Ok(report(
+                    store,
+                    &workspace,
+                    dry_run,
+                    output,
+                    unexplained.then_some(code),
+                    false,
+                ));
             }
             return Ok(report(store, &workspace, dry_run, vec![], None, false));
         }
@@ -996,7 +1642,7 @@ fn execute(
         Ok(plan) => plan,
         Err(e) => return Ok(blocked(store, &workspace, &source, dry_run, e.code())),
     };
-    if dry_run || preflight.is_empty() {
+    if dry_run || preflight.iter().all(|candidate| !needs_work(candidate)) {
         return Ok(report(
             store,
             &workspace,
@@ -1006,15 +1652,18 @@ fn execute(
             false,
         ));
     }
-    // Fixed order shared with allocation: central first, then existing legacy root.
-    let (root, _central_guard) = store.ensure_root_locked()?;
-    let _legacy_guard = lock_root(&source)?;
+    // Fixed order: history EX, central .store.lock, then legacy migration lock.
+    // Central owns history/store admission; legacy is only its existing lock
+    // protocol, never a second automatic history-admission acquisition.
+    let (root, _central_guard) = store.ensure_root_locked_exclusive()?;
+    let _legacy_guard =
+        lock_legacy(&source, Instant::now() + Duration::from_secs(5), &|| false).map_err(Error)?;
     let candidates = match inventory(&source, Some(&root), store, &workspace, &legacy) {
         Ok(plan) => plan,
         Err(e) => return Ok(blocked(store, &workspace, &source, false, e.code())),
     };
     let mut output = rows(&candidates, false);
-    if candidates.iter().all(|c| c.state == "aliased") {
+    if candidates.iter().all(|candidate| !needs_work(candidate)) {
         return Ok(report(store, &workspace, false, output, None, false));
     }
     let journals = ensure_directory(&root, OsStr::new(".migrations"))?;
@@ -1027,7 +1676,7 @@ fn execute(
                 entry.phase != "aliased"
                     || candidates
                         .iter()
-                        .any(|c| c.entry.id == entry.id && c.state != "aliased")
+                        .any(|c| c.entry.id == entry.id && needs_work(c))
             })
         });
     let prior = resumable.next();
@@ -1074,7 +1723,8 @@ fn execute(
     };
     // Full workspace preflight has already validated every known entry. Keep
     // historical entry order/identity/completion phases; append only new IDs.
-    for candidate in &candidates {
+    let mut journal_changed = journal.inode.is_none();
+    for candidate in candidates.iter().filter(|candidate| needs_work(candidate)) {
         if !journal
             .document
             .entries
@@ -1091,16 +1741,17 @@ fn execute(
                     false,
                 ));
             }
-            let mut entry = candidate.entry.clone();
-            if candidate.state == "aliased" {
-                entry.phase = "aliased".into();
-            }
-            journal.document.entries.push(entry);
+            journal.document.entries.push(candidate.entry.clone());
+            journal_changed = true;
         }
     }
     // The planned identity must be durable before the first rename, including
     // the crash window where rename succeeds but its phase update does not.
-    if let Err(e) = save(&journals, &mut journal) {
+    if let Err(e) = if journal_changed {
+        save(&journals, &mut journal)
+    } else {
+        Ok(())
+    } {
         return Ok(report(
             store,
             &workspace,
@@ -1112,7 +1763,7 @@ fn execute(
     }
     let mut applied = false;
     for (index, candidate) in candidates.iter().enumerate() {
-        if candidate.state == "aliased" {
+        if !needs_work(candidate) {
             continue;
         }
         let journal_index = journal
@@ -1143,16 +1794,21 @@ fn execute(
             }
             sync(&root)?;
             sync(&source)?;
-            if journal.document.entries[journal_index].phase == "planned" {
+            let changed = journal.document.entries[journal_index].phase == "planned";
+            if changed {
                 journal.document.entries[journal_index].phase = "moved".into();
             }
             fault(Point::BeforeJournal, injected)?;
-            save(&journals, &mut journal)?;
+            if changed {
+                save(&journals, &mut journal)?;
+            }
             fault(Point::BeforeAlias, injected)?;
             alias(&source, &candidate.entry)?;
             fault(Point::AfterAlias, injected)?;
-            journal.document.entries[journal_index].phase = "aliased".into();
-            save(&journals, &mut journal)?;
+            if journal.document.entries[journal_index].phase != "aliased" {
+                journal.document.entries[journal_index].phase = "aliased".into();
+                save(&journals, &mut journal)?;
+            }
             Ok(())
         })();
         if let Err(e) = result {
@@ -1215,6 +1871,550 @@ mod tests {
         }
         let store = JobStore::from_root(&temp.path().join("central/jobs")).unwrap();
         (temp, store, workspace)
+    }
+
+    fn plan_alias_count(
+        root: &File,
+        id: &str,
+        deadline: Instant,
+        intr: &dyn Fn() -> bool,
+        budget: &mut usize,
+    ) -> std::result::Result<usize, &'static str> {
+        // Only these private TempDir fixtures use the synthetic reference node.
+        let selected = fs::read_link(format!("/proc/self/fd/{}", root.as_raw_fd())).unwrap();
+        removal_plan(
+            root,
+            &selected,
+            id,
+            JobIdentity {
+                device: 1,
+                inode: 2,
+            },
+            deadline,
+            intr,
+            budget,
+        )
+        .map(|plan| plan.aliases.len())
+    }
+
+    fn reference_journal(store: &JobStore, workspace: &Path) -> Journal {
+        Journal {
+            name: "batch-reference.json".into(),
+            inode: None,
+            document: Document {
+                contract: JOURNAL_CONTRACT.into(),
+                workspace: workspace.into(),
+                root: store.root.clone(),
+                created_at_unix_seconds: Some(1),
+                entries: vec![Entry {
+                    id: "job-referenced".into(),
+                    src: workspace.join(".coven/jobs/job-referenced"),
+                    dest: store.root.join("job-referenced"),
+                    phase: "aliased".into(),
+                    identity: Identity {
+                        dev: 1,
+                        ino: 2,
+                        mode: libc::S_IFDIR | 0o700,
+                        size: 0,
+                        objects: 1,
+                        files: 0,
+                        bytes: 0,
+                    },
+                }],
+            },
+        }
+    }
+
+    #[test]
+    fn removal_journal_reference_is_descriptor_only_and_charges_actual_bytes() {
+        let (_temp, store, _workspace) = fixture();
+        let (root, _guard) = store.ensure_root_locked_exclusive().unwrap();
+        let mut budget = READ_BUDGET;
+        assert_eq!(
+            plan_alias_count(
+                &root,
+                "job-other",
+                Instant::now() + Duration::from_secs(5),
+                &|| false,
+                &mut budget
+            ),
+            Ok(0)
+        );
+        assert_eq!(budget, READ_BUDGET);
+        assert!(!store.root.join(".migrations").exists());
+        let directory = ensure_directory(&root, OsStr::new(".migrations")).unwrap();
+        // This source never exists and must never be opened from journal metadata.
+        let mut journal = reference_journal(&store, Path::new("/not-opened/removal-reference"));
+        save(&directory, &mut journal).unwrap();
+        let length = serde_json::to_vec(&journal.document).unwrap().len();
+        assert_eq!(
+            plan_alias_count(
+                &root,
+                "job-referenced",
+                Instant::now() + Duration::from_secs(5),
+                &|| false,
+                &mut budget
+            ),
+            Ok(1)
+        );
+        assert_eq!(budget, READ_BUDGET - length);
+        let mut exact = length;
+        assert_eq!(
+            plan_alias_count(
+                &root,
+                "job-other",
+                Instant::now() + Duration::from_secs(5),
+                &|| false,
+                &mut exact
+            ),
+            Ok(0)
+        );
+        assert_eq!(exact, 0);
+        let mut short = length - 1;
+        assert_eq!(
+            plan_alias_count(
+                &root,
+                "job-other",
+                Instant::now() + Duration::from_secs(5),
+                &|| false,
+                &mut short
+            ),
+            Err("job_remove_read_budget")
+        );
+        assert_eq!(short, length - 1);
+    }
+
+    #[test]
+    fn removal_journal_invalid_recovery_and_limits_fail_closed() {
+        let (_temp, store, workspace) = fixture();
+        let (root, _guard) = store.ensure_root_locked_exclusive().unwrap();
+        let directory = ensure_directory(&root, OsStr::new(".migrations")).unwrap();
+        let mut journal = reference_journal(&store, &workspace);
+        save(&directory, &mut journal).unwrap();
+        let path = store.root.join(".migrations/batch-reference.json");
+        fs::write(&path, b"{bad}").unwrap();
+        let mut budget = READ_BUDGET;
+        assert_eq!(
+            plan_alias_count(
+                &root,
+                "job-other",
+                Instant::now() + Duration::from_secs(5),
+                &|| false,
+                &mut budget
+            ),
+            Err("job_remove_migration_journal_invalid")
+        );
+        assert_eq!(budget, READ_BUDGET - 5);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(RECORD_LIMIT as u64 + 1)
+            .unwrap();
+        let before_limit = budget;
+        assert_eq!(
+            plan_alias_count(
+                &root,
+                "job-other",
+                Instant::now() + Duration::from_secs(5),
+                &|| false,
+                &mut budget
+            ),
+            Err("job_remove_migration_record_limit")
+        );
+        assert_eq!(budget, before_limit);
+        fs::remove_file(&path).unwrap();
+        symlink("/not-opened", &path).unwrap();
+        assert_eq!(
+            plan_alias_count(
+                &root,
+                "job-other",
+                Instant::now() + Duration::from_secs(5),
+                &|| false,
+                &mut budget
+            ),
+            Err("job_remove_migration_unavailable")
+        );
+        fs::remove_file(&path).unwrap();
+        fs::write(store.root.join(".migrations/.stage-unknown"), b"").unwrap();
+        assert_eq!(
+            plan_alias_count(
+                &root,
+                "job-other",
+                Instant::now() + Duration::from_secs(5),
+                &|| false,
+                &mut budget
+            ),
+            Err("job_remove_migration_recovery_unknown")
+        );
+    }
+
+    #[test]
+    fn removal_journal_inventory_and_stop_budgets_are_bounded() {
+        let (_temp, store, workspace) = fixture();
+        let padding = fill_journals(&store, &workspace, JOURNALS);
+        let (root, _guard) = store.ensure_root_locked_exclusive().unwrap();
+        let mut budget = READ_BUDGET;
+        assert_eq!(
+            plan_alias_count(
+                &root,
+                "job-other",
+                Instant::now() + Duration::from_secs(5),
+                &|| false,
+                &mut budget
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            budget,
+            READ_BUDGET - padding.values().map(Vec::len).sum::<usize>()
+        );
+        assert_eq!(
+            plan_alias_count(&root, "job-other", Instant::now(), &|| false, &mut budget),
+            Err("job_remove_deadline")
+        );
+        assert_eq!(
+            plan_alias_count(
+                &root,
+                "job-other",
+                Instant::now() + Duration::from_secs(5),
+                &|| true,
+                &mut budget
+            ),
+            Err("job_remove_interrupted")
+        );
+        fs::write(store.root.join(".migrations/batch-overflow.json"), b"{}").unwrap();
+        assert_eq!(
+            plan_alias_count(
+                &root,
+                "job-other",
+                Instant::now() + Duration::from_secs(5),
+                &|| false,
+                &mut budget
+            ),
+            Err("job_remove_migration_inventory_incomplete")
+        );
+    }
+
+    #[test]
+    fn completed_seven_job_batch_binds_a_physical_node_without_changing_journals() {
+        let (_temp, store, workspace) = fixture();
+        for index in 0..7 {
+            leaf(&workspace, &format!("job-{index}"));
+        }
+        assert_eq!(
+            run(&store, &workspace, false).unwrap()["counts"]["migrated"],
+            7
+        );
+        let root = store.open_root().unwrap();
+        let node = open_at(&root, OsStr::new("job-0"), true)
+            .unwrap()
+            .metadata()
+            .unwrap();
+        let original = JobIdentity {
+            device: node.dev(),
+            inode: node.ino(),
+        };
+        let directory = open_at(&root, OsStr::new(".migrations"), true).unwrap();
+        let files = names(&directory, JOURNALS).unwrap();
+        let before: Vec<_> = files
+            .iter()
+            .map(|name| read_file(&directory, name.to_str().unwrap(), RECORD_LIMIT).unwrap())
+            .collect();
+        let mut budget = READ_BUDGET;
+        let plan = removal_plan(
+            &root,
+            store.root(),
+            "job-0",
+            original,
+            Instant::now() + Duration::from_secs(5),
+            &|| false,
+            &mut budget,
+        )
+        .unwrap();
+        assert_eq!(plan.journal_count, 1);
+        assert_eq!(plan.aliases.len(), 1);
+        assert_eq!(plan.aliases[0].original_device, node.dev());
+        assert_eq!(plan.aliases[0].original_inode, node.ino());
+        assert_eq!(plan.aliases[0].expected_target, store.root.join("job-0"));
+        assert_eq!(plan.aliases[0].legacy_root, workspace.join(".coven/jobs"));
+        assert_eq!(
+            budget,
+            READ_BUDGET - before.iter().map(Vec::len).sum::<usize>()
+        );
+        assert_eq!(names(&directory, JOURNALS).unwrap(), files);
+        for (name, bytes) in files.iter().zip(before) {
+            assert_eq!(
+                read_file(&directory, name.to_str().unwrap(), RECORD_LIMIT).unwrap(),
+                bytes
+            );
+        }
+        assert_eq!(
+            removal_plan(
+                &root,
+                store.root(),
+                "job-0",
+                JobIdentity {
+                    device: original.device,
+                    inode: original.inode + 1
+                },
+                Instant::now() + Duration::from_secs(5),
+                &|| false,
+                &mut budget
+            ),
+            Err("job_remove_migration_identity_conflict")
+        );
+    }
+
+    #[test]
+    fn selected_owning_batch_must_be_complete_and_namespace_duplicates_consistent() {
+        let (_temp, store, workspace) = fixture();
+        let (root, _guard) = store.ensure_root_locked_exclusive().unwrap();
+        let directory = ensure_directory(&root, OsStr::new(".migrations")).unwrap();
+        let mut journal = reference_journal(&store, &workspace);
+        let mut other = journal.document.entries[0].clone();
+        other.id = "job-other".into();
+        other.src = workspace.join(".coven/jobs/job-other");
+        other.dest = store.root.join("job-other");
+        other.identity.ino = 3;
+        other.phase = "planned".into();
+        journal.document.entries.push(other);
+        save(&directory, &mut journal).unwrap();
+        let mut budget = READ_BUDGET;
+        assert_eq!(
+            plan_alias_count(
+                &root,
+                "job-referenced",
+                Instant::now() + Duration::from_secs(5),
+                &|| false,
+                &mut budget
+            ),
+            Err("job_remove_migration_batch_incomplete")
+        );
+        journal.document.entries[1].phase = "aliased".into();
+        save(&directory, &mut journal).unwrap();
+        // An unrelated valid partial batch is not ownership of this selected ID.
+        let mut unrelated = reference_journal(&store, &workspace);
+        unrelated.name = "batch-unrelated.json".into();
+        unrelated.document.entries[0].id = "job-unrelated".into();
+        unrelated.document.entries[0].src = workspace.join(".coven/jobs/job-unrelated");
+        unrelated.document.entries[0].dest = store.root.join("job-unrelated");
+        unrelated.document.entries[0].identity.ino = 4;
+        unrelated.document.entries[0].phase = "planned".into();
+        save(&directory, &mut unrelated).unwrap();
+        let duplicate = store.root.join(".migrations/batch-duplicate.json");
+        fs::write(&duplicate, serde_json::to_vec(&journal.document).unwrap()).unwrap();
+        fs::set_permissions(&duplicate, fs::Permissions::from_mode(0o600)).unwrap();
+        budget = READ_BUDGET;
+        let plan = removal_plan(
+            &root,
+            store.root(),
+            "job-referenced",
+            JobIdentity {
+                device: 1,
+                inode: 2,
+            },
+            Instant::now() + Duration::from_secs(5),
+            &|| false,
+            &mut budget,
+        )
+        .unwrap();
+        assert_eq!((plan.journal_count, plan.aliases.len()), (3, 1));
+        let mut forged = serde_json::to_value(&journal.document).unwrap();
+        forged["entries"][0]["identity"]["ino"] = json!(3);
+        fs::write(&duplicate, serde_json::to_vec(&forged).unwrap()).unwrap();
+        assert_eq!(
+            plan_alias_count(
+                &root,
+                "job-referenced",
+                Instant::now() + Duration::from_secs(5),
+                &|| false,
+                &mut budget
+            ),
+            Err("job_remove_migration_identity_conflict")
+        );
+        fs::remove_file(&duplicate).unwrap();
+        journal.document.root = "/not-opened/foreign-store".into();
+        for entry in &mut journal.document.entries {
+            entry.dest = journal.document.root.join(&entry.id);
+        }
+        save(&directory, &mut journal).unwrap();
+        assert_eq!(
+            plan_alias_count(
+                &root,
+                "job-referenced",
+                Instant::now() + Duration::from_secs(5),
+                &|| false,
+                &mut budget
+            ),
+            Err("job_remove_migration_namespace_conflict")
+        );
+    }
+
+    #[test]
+    fn scope_digest_is_typed_stable_and_retirement_requires_that_exact_scope() {
+        let entry = Entry {
+            id: "job-a".into(),
+            src: "/workspace/.coven/jobs/job-a".into(),
+            dest: "/central/jobs/job-a".into(),
+            phase: "aliased".into(),
+            identity: Identity {
+                dev: 1,
+                ino: 2,
+                mode: libc::S_IFDIR | 0o700,
+                size: 0,
+                objects: 1,
+                files: 0,
+                bytes: 0,
+            },
+        };
+        let spec = alias_spec(
+            Path::new("/workspace"),
+            Path::new("/central/jobs"),
+            &entry,
+            &JobIdentity {
+                device: 1,
+                inode: 2,
+            },
+        )
+        .unwrap();
+        let bytes = br#"{"contract":"coven.job-removal-migration-scope.v1","workspace":"/workspace","legacy_root":"/workspace/.coven/jobs","alias_name":"job-a","expected_target":"/central/jobs/job-a","original_device":1,"original_inode":2}"#;
+        assert_eq!(spec.scope_digest, format!("{:x}", Sha256::digest(bytes)));
+        for state in [
+            RetirementState::Retired,
+            RetirementState::Purging,
+            RetirementState::Removed,
+        ] {
+            let mut evidence = RetirementEvidence {
+                state,
+                migration_scopes: Vec::new(),
+            };
+            assert_eq!(
+                bound_retirement(&evidence, &spec.scope_digest)
+                    .unwrap_err()
+                    .code(),
+                "job_migration_retirement_scope_missing_manual_review"
+            );
+            evidence.migration_scopes.push(spec.scope_digest.clone());
+            assert_eq!(
+                bound_retirement(&evidence, &spec.scope_digest).unwrap(),
+                Some(if state == RetirementState::Removed {
+                    "intentionally_removed"
+                } else {
+                    "intentionally_retired"
+                })
+            );
+        }
+        assert_eq!(
+            bound_retirement(
+                &RetirementEvidence {
+                    state: RetirementState::Prepared,
+                    migration_scopes: Vec::new()
+                },
+                &spec.scope_digest
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn retired_rows_are_not_work_or_fake_records_and_missing_lineage_still_fails() {
+        let candidate = |id: &str, state, record| Candidate {
+            entry: Entry {
+                id: id.into(),
+                src: PathBuf::from("/workspace/.coven/jobs").join(id),
+                dest: PathBuf::from("/central/jobs").join(id),
+                phase: "aliased".into(),
+                identity: Identity {
+                    dev: 1,
+                    ino: 2,
+                    mode: libc::S_IFDIR | 0o700,
+                    size: 0,
+                    objects: 1,
+                    files: 0,
+                    bytes: 0,
+                },
+            },
+            state,
+            record,
+        };
+        let child = || {
+            candidate(
+                "job-child",
+                "aliased",
+                Some(json!({"lineage":{
+            "parent_job_id":"job-root","root_job_id":"job-root","depth":1}})),
+            )
+        };
+        assert_eq!(
+            check_lineage(&[child()]).unwrap_err().code(),
+            "job_migration_registered_parent_missing"
+        );
+        for state in ["intentionally_retired", "intentionally_removed"] {
+            let retired = candidate("job-root", state, None);
+            assert!(!needs_work(&retired));
+            assert!(retired.record.is_none());
+            let candidates = [retired, child()];
+            check_lineage(&candidates).unwrap();
+            let rows = rows(&candidates, false);
+            assert_eq!(rows[0]["status"], state);
+            assert_eq!(rows[1]["status"], "already_present");
+            let report = report(
+                &JobStore {
+                    root: "/central/jobs".into(),
+                },
+                Path::new("/workspace"),
+                false,
+                rows,
+                None,
+                false,
+            );
+            assert_eq!(report["counts"][state], 1);
+            assert_eq!(report["counts"]["already_present"], 1);
+            assert_eq!(report["counts"]["planned"], 0);
+            assert_eq!(report["counts"]["migrated"], 0);
+        }
+        let source = include_str!("migration.rs")
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap();
+        let lock = source
+            .split_once("fn lock_legacy(")
+            .unwrap()
+            .1
+            .split_once("fn journal_entries(")
+            .unwrap()
+            .0;
+        assert!(!lock.contains("history_shared(") && !lock.contains("lock_root_exclusive("));
+        let inventory = source
+            .split_once("fn inventory(")
+            .unwrap()
+            .1
+            .split_once("fn check_lineage(")
+            .unwrap()
+            .0;
+        assert!(
+            inventory.find("retired_status(").unwrap() < inventory.find("let dst_meta").unwrap()
+        );
+    }
+
+    #[test]
+    fn repairing_a_live_completed_alias_preserves_original_journal_bytes() {
+        let (_temp, store, workspace) = fixture();
+        leaf(&workspace, "job-a");
+        run(&store, &workspace, false).unwrap();
+        let root = store.open_root().unwrap();
+        let directory = open_at(&root, OsStr::new(".migrations"), true).unwrap();
+        let name = names(&directory, JOURNALS).unwrap().pop().unwrap();
+        let path = store.root.join(".migrations").join(name);
+        let doc: Document = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let bytes = serde_json::to_vec_pretty(&doc).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        fs::remove_file(workspace.join(".coven/jobs/job-a")).unwrap();
+        let result = run(&store, &workspace, false).unwrap();
+        assert_eq!(result["counts"]["migrated"], 1);
+        assert_eq!(fs::read(path).unwrap(), bytes);
     }
 
     fn leaf(workspace: &Path, id: &str) -> PathBuf {
@@ -1367,7 +2567,7 @@ mod tests {
         let (_temp, store, workspace) = fixture();
         leaf(&workspace, "job-a");
         let old = leaf(&workspace, "job-z");
-        let (_root, _guard) = store.ensure_root_locked().unwrap();
+        let (_root, _guard) = store.ensure_root_locked_exclusive().unwrap();
         fs::create_dir(store.root.join("job-z")).unwrap();
         fs::write(
             store.root.join("job-z/result.json"),
@@ -1630,7 +2830,7 @@ mod tests {
         workspace: &Path,
         count: usize,
     ) -> BTreeMap<PathBuf, Vec<u8>> {
-        let (root, _guard) = store.ensure_root_locked().unwrap();
+        let (root, _guard) = store.ensure_root_locked_exclusive().unwrap();
         ensure_directory(&root, OsStr::new(".migrations")).unwrap();
         (0..count)
             .map(|index| {
